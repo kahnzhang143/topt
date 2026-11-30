@@ -36,6 +36,7 @@ src/
   UI/Theme.ps1         ANSI 主题与能力检测
   UI/Render.ps1        流式 Markdown、代码块、diff、状态行
   UI/Input.ps1         PSReadLine 集成、多行、@文件、历史
+  UI/Connect.ps1       交互式 provider 向导
   UI/Commands.ps1      slash 命令
 tests/
   run-tests.ps1

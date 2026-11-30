@@ -36,6 +36,7 @@
 | `src/UI/Theme.ps1` | ANSI 能力、颜色、状态行 |
 | `src/UI/Render.ps1` | 流式 Markdown、代码块、diff、banner |
 | `src/UI/Input.ps1` | PSReadLine、多行、@文件、Tab 补全、历史 |
+| `src/UI/Connect.ps1` | 交互式 provider 向导、密钥存储、模型选择 |
 | `src/UI/Commands.ps1` | slash 命令 |
 | `tests/run-tests.ps1` | 单元与集成测试 |
 | `tests/mock-server.ps1` | OpenAI/Anthropic SSE mock |

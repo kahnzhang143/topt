@@ -19,7 +19,7 @@ foreach ($name in $coreOrder) {
     $file = Join-Path $root "src\Core\$name.ps1"
     if (Test-Path -LiteralPath $file) { . $file }
 }
-$uiOrder = @('Theme', 'Render', 'Input', 'Commands')
+$uiOrder = @('Theme', 'Render', 'Input', 'Connect', 'Commands')
 foreach ($name in $uiOrder) {
     $file = Join-Path $root "src\UI\$name.ps1"
     if (Test-Path -LiteralPath $file) { . $file }
@@ -567,6 +567,41 @@ Run-Test 'databricks: CLI token parsing' {
     }
 }
 
+Run-Test 'wizard: create custom provider interactively' {
+    $project = New-OcTestProject 'wizard-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:Session = $null
+
+    $script:OcConnectAnswers = New-Object System.Collections.Queue
+    foreach ($answer in @('n', 'wizard-test', 'Wizard Test', '1', 'http://127.0.0.1:9/v1', 'n', 'wizard-model', '32000', '4096', 'y', 'y', '1')) {
+        $script:OcConnectAnswers.Enqueue($answer)
+    }
+    $script:OcConnectPromptOverride = {
+        param($prompt, $secret)
+        if ($script:OcConnectAnswers.Count -eq 0) { return '' }
+        return [string]$script:OcConnectAnswers.Dequeue()
+    }
+
+    try {
+        Connect-OcProviderInteractive
+    }
+    finally {
+        $script:OcConnectPromptOverride = $null
+    }
+
+    Assert-Equal 0 $script:OcConnectAnswers.Count
+    $config = Get-OcConfig
+    Assert-True ($config.providers.ContainsKey('wizard-test'))
+    Assert-Equal 'http://127.0.0.1:9/v1' $config.providers['wizard-test'].baseURL
+    Assert-False ([bool]$config.providers['wizard-test'].requiresKey)
+    Assert-True ($config.providers['wizard-test'].models.ContainsKey('wizard-model'))
+    Assert-Equal 'wizard-test/wizard-model' $config.model
+
+    $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
+    Assert-True ($saved.providers.ContainsKey('wizard-test'))
+    Assert-Equal 'wizard-test/wizard-model' $saved.model
+}
+
 # ---------------------------------------------------------------------------
 # Mock server integration
 # ---------------------------------------------------------------------------
@@ -789,6 +824,42 @@ try {
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
         $script:CurrentAgent = 'build'
         return $project
+    }
+
+    Run-Test 'wizard: configure existing provider and choose model' {
+        $project = New-OcMockProject 'wizard-existing-project'
+        $script:Session = $null
+        $config = Get-OcConfig
+        $baseURL = "http://127.0.0.1:$($mockServer.Port)/v1"
+        $config.providers['ollama'].baseURL = $baseURL
+        $config.providers['ollama'].models = @{}
+        $config.providers['ollama'].requiresKey = $false
+
+        $script:OcConnectAnswers = New-Object System.Collections.Queue
+        foreach ($answer in @($baseURL, '1')) {
+            $script:OcConnectAnswers.Enqueue($answer)
+        }
+        $script:OcConnectPromptOverride = {
+            param($prompt, $secret)
+            if ($script:OcConnectAnswers.Count -eq 0) { return '' }
+            return [string]$script:OcConnectAnswers.Dequeue()
+        }
+
+        try {
+            Connect-OcProviderInteractive -ProviderId 'ollama'
+        }
+        finally {
+            $script:OcConnectPromptOverride = $null
+        }
+
+        Assert-Equal 0 $script:OcConnectAnswers.Count
+        $config = Get-OcConfig
+        Assert-Equal 'ollama/mock-text' $config.model
+        Assert-True ($config.providers['ollama'].models.ContainsKey('mock-text'))
+
+        $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
+        Assert-Equal 'ollama/mock-text' $saved.model
+        Assert-Equal $baseURL $saved.providers['ollama'].baseURL
     }
 
     Run-Test 'agent: compaction summarizes old messages' {

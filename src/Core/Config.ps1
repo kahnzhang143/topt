@@ -768,6 +768,10 @@ function Update-OcProviderModels {
     }
     $provider = $config.providers[$ProviderId]
 
+    if ($provider.type -eq 'anthropic') {
+        return @($provider.models.Keys | Sort-Object)
+    }
+
     if ($provider.type -eq 'databricks') {
         $discovered = Get-OcDatabricksModels -Provider $provider
     }

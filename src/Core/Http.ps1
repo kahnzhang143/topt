@@ -78,7 +78,16 @@ function Invoke-OcHttp {
     $linked = [System.Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken)
     try {
         $sendTask = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $linked.Token)
-        if (-not $sendTask.Wait([Math]::Max(1, $HeaderTimeout) * 1000, $linked.Token)) {
+        try {
+            $completed = $sendTask.Wait([Math]::Max(1, $HeaderTimeout) * 1000, $linked.Token)
+        }
+        catch {
+            $inner = $_.Exception
+            while ($inner.InnerException) { $inner = $inner.InnerException }
+            if ($inner -is [System.OperationCanceledException]) { throw $inner }
+            throw ("Unable to connect to " + $Url + ": " + $inner.Message)
+        }
+        if (-not $completed) {
             $linked.Cancel()
             throw "Request timed out after $HeaderTimeout seconds while waiting for response headers."
         }
@@ -88,7 +97,7 @@ function Invoke-OcHttp {
         }
         catch {
             $inner = $_.Exception
-            if ($inner.InnerException) { $inner = $inner.InnerException }
+            while ($inner.InnerException) { $inner = $inner.InnerException }
             throw "Request failed: $($inner.Message)"
         }
 

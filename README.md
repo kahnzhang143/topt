@@ -60,7 +60,7 @@ notepad .\opencode.json
 启动后：
 
 ```text
-/connect deepseek      # 交互式保存 key
+/connect deepseek      # 配置 key（交互式向导）
 /models                # 列出可用模型
 /model deepseek/deepseek-chat
 /status
@@ -129,6 +129,35 @@ notepad .\opencode.json
 
 密钥支持 `{env:VAR}` 模板、provider 的 `env` 数组，以及默认 `<PROVIDER>_API_KEY`。密钥不会写入调试日志。
 
+## 交互式 Provider 向导
+
+直接运行 `/connect`（不带参数）会打开编号式向导：
+
+```text
+Providers
+  [1] anthropic     needs key  https://api.anthropic.com
+  [2] databricks    OAuth      https://your-workspace.cloud.databricks.com
+  [3] deepseek      ready      https://api.deepseek.com/v1
+  ...
+  [n] New custom provider
+Select provider number/id:
+```
+
+流程：
+
+1. 选择内置 provider，或输入 `n` 新建自定义 provider。
+2. 内置 provider：可以修改 baseURL（代理/网关），输入 API key；如果环境变量里已经有 key，留空即沿用。
+3. 自定义 provider：输入 id、显示名、协议（OpenAI-compatible / Anthropic）、baseURL、模型 id、上下文窗口、输出上限、是否支持 tool calling。
+4. 密钥存储方式：
+   - `[1]` 写入用户配置（明文，默认）
+   - `[2]` 仅当前会话
+   - `[3]` 不存储，显示对应的环境变量名
+5. OpenAI-compatible provider 会自动请求 `/models` 发现模型；失败会警告，但保留手工输入的模型。
+6. 从编号列表选择默认模型；如果 provider 已保存，模型也会写入用户配置。
+7. `/connect deepseek` 可以跳过菜单直接配置指定 provider；`/connect databricks` 进入 OAuth 流程。
+
+只切换模型时仍然可以直接用 `/model`。
+
 ## Databricks CLI 授权
 
 推荐使用 Databricks CLI 的浏览器 OAuth：
@@ -181,7 +210,7 @@ databricks auth token --profile DEFAULT --output json
 | `/help` | 命令与快捷键 |
 | `/model [p/m]` | 查看/切换模型 |
 | `/models [refresh]` | 列出模型；刷新动态发现 |
-| `/connect [provider]` | 交互式配置 provider；`databricks` 走 OAuth |
+| `/connect [provider]` | 交互式向导：选择/新建 provider、baseURL、密钥、模型 |
 | `/agent [build\|plan\|explore]` | 切换 agent |
 | `/new` | 新会话 |
 | `/sessions` | 列出并恢复会话 |
@@ -409,9 +438,9 @@ True_Opencode_Powershell_Terminal.ps1                入口
 src/
   OpenCodePS.psm1           模块加载
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
-  UI/                       主题、渲染、输入、命令
+  UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             43 项单元/集成测试
+  run-tests.ps1             45 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
 opencode.example.json       配置示例
@@ -449,6 +478,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - Databricks CLI token 解析、endpoint 发现、env 模式调用
 - 工具读写/编辑/glob/grep/bash/todo
 - 权限规则、会话保存/恢复/undo
+- 交互式 provider 向导（自定义 provider、密钥存储、模型选择）
 - 记忆、Skill、插件、子代理、MCP
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
@@ -467,7 +497,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
 - 不要在不信任的仓库中自动加载项目插件；本项目默认不加载
-- `/connect` 会把 API key 以明文写入用户配置；更安全的做法是使用环境变量
+- `/connect` 默认会把 API key 以明文写入用户配置；向导提供“仅本次会话”和“环境变量”两种替代方式
 - 不要把密钥写进项目里的 `opencode.json`
 
 ## 故障排查

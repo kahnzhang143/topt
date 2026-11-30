@@ -1,0 +1,482 @@
+# Interactive provider setup wizard.
+
+$script:OcConnectPromptOverride = $null
+
+function Read-OcConnectInput {
+    param([string]$Prompt, [switch]$Secret)
+
+    if ($script:OcConnectPromptOverride) {
+        return [string](& $script:OcConnectPromptOverride $Prompt ([bool]$Secret))
+    }
+
+    $redirected = $false
+    try { $redirected = [Console]::IsInputRedirected } catch { }
+
+    if ($Secret -and -not $redirected) {
+        $secure = Read-Host -Prompt $Prompt -AsSecureString
+        if (-not $secure) { return '' }
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+        finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    }
+
+    $value = Read-Host -Prompt $Prompt
+    if ($null -eq $value) { return '' }
+    return [string]$value
+}
+
+function Get-OcProviderConnectStatus {
+    param($Provider)
+
+    if ($Provider.id -eq 'databricks') {
+        if ($Provider.host) { return 'OAuth' }
+        return 'needs host'
+    }
+    if ($Provider.id -in @('ollama', 'lmstudio', 'vllm')) { return 'local' }
+    if (Test-OcProviderAvailable -Provider $Provider) { return 'ready' }
+    if ($Provider.requiresKey -eq $false) { return 'no key' }
+    return 'needs key'
+}
+
+function Select-OcProviderForConnect {
+    $config = Get-OcConfig
+    $ids = @($config.providers.Keys | Sort-Object)
+    $current = [string]$config.model
+    if ($script:Session -and $script:Session.model) { $current = [string]$script:Session.model }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Providers' -Color 'accent' -Bold
+    $map = @{}
+    for ($index = 0; $index -lt $ids.Count; $index++) {
+        $id = $ids[$index]
+        $provider = $config.providers[$id]
+        $number = $index + 1
+        $map[[string]$number] = $id
+
+        $mark = ' '
+        if ($current -match ('^' + [regex]::Escape($id) + '/')) { $mark = '*' }
+        $status = Get-OcProviderConnectStatus -Provider $provider
+        $location = [string]$provider.baseURL
+        if (-not $location) { $location = [string]$provider.host }
+
+        Write-OcColor -Text ("  $mark[$number] " + $id.PadRight(14)) -Color 'prompt'
+        Write-OcColorLine -Text ($status.PadRight(10) + ' ' + $location) -Color 'muted'
+    }
+    Write-OcColorLine -Text '  [n] New custom provider' -Color 'prompt'
+
+    $answer = Read-OcConnectInput -Prompt 'Select provider number/id (empty cancels)'
+    $answer = $answer.Trim()
+    if (-not $answer) { return $null }
+    if ($answer -match '^(n|new)$') { return @{ Kind = 'new'; Id = '' } }
+
+    if ($answer -match '^\d+$') {
+        $key = [string][int]$answer
+        if ($map.ContainsKey($key)) { return @{ Kind = 'existing'; Id = $map[$key] } }
+    }
+    foreach ($id in $ids) {
+        if ($id -ieq $answer) { return @{ Kind = 'existing'; Id = $id } }
+    }
+
+    Write-OcError "Unknown provider: $answer"
+    return $null
+}
+
+function Select-OcConnectKeyStorage {
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Store the API key?' -Color 'accent' -Bold
+    Write-OcColorLine -Text '  [1] User config (plain text)  [default]' -Color 'muted'
+    Write-OcColorLine -Text '  [2] This session only' -Color 'muted'
+    Write-OcColorLine -Text '  [3] Do not store; show environment variable' -Color 'muted'
+
+    $choice = (Read-OcConnectInput -Prompt 'Choice [1]').Trim().ToLowerInvariant()
+    switch ($choice) {
+        '2' { return 'session' }
+        'session' { return 'session' }
+        '3' { return 'env' }
+        'env' { return 'env' }
+        default { return 'config' }
+    }
+}
+
+function Get-OcConnectEnvName {
+    param([string]$ProviderId)
+    return (($ProviderId.ToUpperInvariant() -replace '[^A-Z0-9]', '_') + '_API_KEY')
+}
+
+function Select-OcModelForProvider {
+    param(
+        [string]$ProviderId,
+        [string]$DefaultModel = '',
+        [bool]$Persist = $false
+    )
+
+    $config = Get-OcConfig
+    $provider = $config.providers[$ProviderId]
+    if ($null -eq $provider) { return $null }
+
+    $keys = @($provider.models.Keys | Sort-Object)
+    $displayKeys = @($keys | Select-Object -First 50)
+    if ($displayKeys.Count -gt 0) {
+        Write-OcBlankLine
+        Write-OcColorLine -Text '  Models' -Color 'accent' -Bold
+        for ($index = 0; $index -lt $displayKeys.Count; $index++) {
+            $key = $displayKeys[$index]
+            $definition = $provider.models[$key]
+            $mark = ' '
+            if ($config.model -eq "$ProviderId/$key") { $mark = '*' }
+            Write-OcColor -Text ("  $mark[" + ($index + 1) + "] " + $key.PadRight(30)) -Color 'prompt'
+            Write-OcColorLine -Text ("ctx=" + $definition.context + "  tools=" + $definition.tools) -Color 'muted'
+        }
+        if ($keys.Count -gt $displayKeys.Count) {
+            Write-OcInfo "Showing first $($displayKeys.Count) of $($keys.Count) models; you can type another id."
+        }
+        Write-OcColorLine -Text '  [m] Enter a model id manually' -Color 'prompt'
+    }
+    else {
+        Write-OcInfo 'No model list is available; enter a model id manually.'
+    }
+
+    $prompt = 'Model number/id'
+    if ($DefaultModel) { $prompt += " [$DefaultModel]" }
+    $prompt += ' (empty skips)'
+    $answer = (Read-OcConnectInput -Prompt $prompt).Trim()
+
+    if (-not $answer) {
+        if (-not $DefaultModel) { return $null }
+        $answer = $DefaultModel
+    }
+
+    $modelId = $answer
+    if ($answer -match '^\d+$') {
+        $selected = [int]$answer - 1
+        if ($selected -ge 0 -and $selected -lt $displayKeys.Count) {
+            $modelId = $displayKeys[$selected]
+        }
+        else {
+            Write-OcWarning "Invalid model number: $answer"
+            return $null
+        }
+    }
+    elseif ($answer -match '^(m|manual)$') {
+        $modelId = (Read-OcConnectInput -Prompt 'Model id').Trim()
+        if (-not $modelId) { return $null }
+    }
+
+    if (-not $provider.models.ContainsKey($modelId)) {
+        $provider.models[$modelId] = @{
+            id          = $modelId
+            modelID     = $modelId
+            name        = $modelId
+            context     = 128000
+            output      = 8192
+            tools       = $true
+            reasoning   = $false
+            temperature = 0.2
+            headers     = @{}
+            body        = @{}
+        }
+    }
+
+    $display = "$ProviderId/$modelId"
+    $config.model = $display
+    if ($script:Session) {
+        $script:Session.model = $display
+        Save-OcSession
+    }
+    if ($Persist) {
+        $definition = $provider.models[$modelId]
+        [void](Save-OcUserConfig -Patch @{
+                model     = $display
+                providers = @{
+                    $ProviderId = @{
+                        models = @{
+                            $modelId = $definition
+                        }
+                    }
+                }
+            })
+    }
+    Write-OcSuccess "Default model: $display"
+    return $modelId
+}
+
+function Connect-OcExistingProvider {
+    param([string]$ProviderId)
+
+    $config = Get-OcConfig
+    if (-not $config.providers.ContainsKey($ProviderId)) {
+        Write-OcError "Unknown provider: $ProviderId"
+        return
+    }
+    $provider = $config.providers[$ProviderId]
+    if ($ProviderId -eq 'databricks') {
+        Connect-OcDatabricks -Provider $provider
+        return
+    }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text ("  Configure " + $ProviderId) -Color 'accent' -Bold
+    Write-OcColorLine -Text ("  " + $provider.name + "  [" + $provider.type + "]") -Color 'muted'
+    Write-OcColorLine -Text ("  " + $provider.baseURL) -Color 'muted'
+
+    $baseInput = (Read-OcConnectInput -Prompt ("Base URL [" + $provider.baseURL + "] (empty keeps)")).Trim()
+    $baseURL = [string]$provider.baseURL
+    if ($baseInput) {
+        if ($baseInput -notmatch '^https?://') {
+            Write-OcError 'Base URL must start with http:// or https://'
+            return
+        }
+        $baseURL = $baseInput.TrimEnd('/')
+    }
+
+    $key = ''
+    $keyProvided = $false
+    $store = 'keep'
+    $requiresKey = $provider.requiresKey -ne $false
+
+    if ($requiresKey) {
+        $existingKey = Get-OcProviderApiKey -Provider $provider
+        if ($existingKey) {
+            Write-OcInfo 'A credential is already available from config or environment.'
+        }
+        $secret = Read-OcConnectInput -Prompt 'API key (empty keeps current, "-" cancels)' -Secret
+        if ($secret -eq '-') {
+            Write-OcInfo 'Cancelled.'
+            return
+        }
+        if ($secret) {
+            $key = $secret
+            $keyProvided = $true
+            $store = Select-OcConnectKeyStorage
+        }
+        elseif (-not $existingKey) {
+            Write-OcError 'No API key is available. Cancelled.'
+            return
+        }
+    }
+    else {
+        Write-OcInfo 'This provider does not require an API key.'
+    }
+
+    $raw = @{
+        type    = $provider.type
+        baseURL = $baseURL
+        models  = $provider.models
+        headers = $provider.headers
+        body    = $provider.body
+    }
+    if ($keyProvided) { $raw.apiKey = $key }
+    elseif ($provider.apiKey) { $raw.apiKey = $provider.apiKey }
+
+    $builtins = Get-OcBuiltinProviders
+    $builtin = $null
+    if ($builtins.ContainsKey($ProviderId)) { $builtin = $builtins[$ProviderId] }
+    $newProvider = Normalize-OcProvider -Id $ProviderId -Raw $raw -Builtin $builtin
+    $config.providers[$ProviderId] = $newProvider
+
+    $persistProvider = $false
+    if ($store -eq 'config' -or $store -eq 'env') { $persistProvider = $true }
+    elseif ($store -eq 'session') { $persistProvider = $false }
+    elseif ($baseInput) { $persistProvider = $true }
+    $persistModel = $persistProvider -or ($store -eq 'keep')
+
+    if ($persistProvider) {
+        $patch = @{
+            type    = $newProvider.type
+            baseURL = $baseURL
+        }
+        if ($newProvider.requiresKey -eq $false) { $patch.requiresKey = $false }
+        if ($store -eq 'config' -and $keyProvided) { $patch.apiKey = $key }
+        $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patch } }
+        Write-OcSuccess "Saved provider to $path"
+    }
+    elseif ($store -eq 'session' -and $keyProvided) {
+        Write-OcInfo 'The new key is active for this session only.'
+    }
+
+    if ($store -eq 'env' -and $keyProvided) {
+        $envName = Get-OcConnectEnvName -ProviderId $ProviderId
+        Write-OcInfo ('Set this in your PowerShell profile: $env:' + $envName + ' = ''<your-key>''')
+    }
+
+    if ($newProvider.type -eq 'anthropic') {
+        Write-OcInfo 'Anthropic does not expose a model list; choose a built-in model or enter an id.'
+    }
+    else {
+        try {
+            $count = @(Update-OcProviderModels -ProviderId $ProviderId).Count
+            Write-OcSuccess "Discovered $count model(s)."
+        }
+        catch {
+            Write-OcWarning ("Model discovery failed: " + $_.Exception.Message)
+        }
+    }
+
+    [void](Select-OcModelForProvider -ProviderId $ProviderId -Persist $persistModel)
+}
+
+function Connect-OcCustomProvider {
+    $config = Get-OcConfig
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  New custom provider' -Color 'accent' -Bold
+
+    $id = (Read-OcConnectInput -Prompt 'Provider id (lowercase letters, digits, _ or -)').Trim().ToLowerInvariant()
+    if ($id -notmatch '^[a-z0-9][a-z0-9_-]*$') {
+        Write-OcError 'Invalid provider id.'
+        return
+    }
+    if ($config.providers.ContainsKey($id)) {
+        Write-OcWarning "Provider '$id' already exists. Use /connect $id to edit it."
+        return
+    }
+
+    $name = (Read-OcConnectInput -Prompt "Display name [$id]").Trim()
+    if (-not $name) { $name = $id }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Protocol' -Color 'accent' -Bold
+    Write-OcColorLine -Text '  [1] OpenAI-compatible  [default]' -Color 'muted'
+    Write-OcColorLine -Text '  [2] Anthropic Messages' -Color 'muted'
+    $protocol = (Read-OcConnectInput -Prompt 'Choice [1]').Trim()
+    if ($protocol -eq '2') {
+        $type = 'anthropic'
+        $defaultBase = 'https://api.anthropic.com'
+    }
+    else {
+        $type = 'openai'
+        $defaultBase = ''
+    }
+
+    $basePrompt = 'Base URL'
+    if ($defaultBase) { $basePrompt += " [$defaultBase]" }
+    $baseURL = (Read-OcConnectInput -Prompt $basePrompt).Trim()
+    if (-not $baseURL) { $baseURL = $defaultBase }
+    if (-not $baseURL -or $baseURL -notmatch '^https?://') {
+        Write-OcError 'Base URL must start with http:// or https://'
+        return
+    }
+    $baseURL = $baseURL.TrimEnd('/')
+
+    $requiresKey = $true
+    $key = ''
+    $keyProvided = $false
+    $store = 'keep'
+
+    $keyAnswer = (Read-OcConnectInput -Prompt 'Does this endpoint require an API key? [Y/n]').Trim()
+    if ($keyAnswer -match '^(n|no)$') {
+        $requiresKey = $false
+    }
+    else {
+        $key = Read-OcConnectInput -Prompt 'API key (empty to set later via environment)' -Secret
+        if ($key -eq '-') {
+            Write-OcInfo 'Cancelled.'
+            return
+        }
+        if ($key) {
+            $keyProvided = $true
+            $store = Select-OcConnectKeyStorage
+        }
+        else {
+            Write-OcInfo 'No key entered; you can set an environment variable later.'
+        }
+    }
+
+    $modelId = (Read-OcConnectInput -Prompt 'Model id').Trim()
+    if (-not $modelId) {
+        Write-OcError 'Model id is required.'
+        return
+    }
+
+    $context = 128000
+    $contextInput = (Read-OcConnectInput -Prompt 'Context window [128000]').Trim()
+    if ($contextInput -match '^\d+$') { $context = [int]$contextInput }
+
+    $output = 8192
+    $outputInput = (Read-OcConnectInput -Prompt 'Max output tokens [8192]').Trim()
+    if ($outputInput -match '^\d+$') { $output = [int]$outputInput }
+
+    $tools = $true
+    $toolsInput = (Read-OcConnectInput -Prompt 'Supports tool calling? [Y/n]').Trim()
+    if ($toolsInput -match '^(n|no)$') { $tools = $false }
+
+    $saveInput = (Read-OcConnectInput -Prompt 'Save provider to user config? [Y/n]').Trim()
+    $saveProvider = -not ($saveInput -match '^(n|no)$')
+
+    $patch = @{
+        type        = $type
+        name        = $name
+        baseURL     = $baseURL
+        requiresKey = $requiresKey
+        models      = @{
+            $modelId = @{
+                name    = $modelId
+                context = $context
+                output  = $output
+                tools   = $tools
+            }
+        }
+    }
+    if ($store -eq 'config' -and $keyProvided) { $patch.apiKey = $key }
+
+    $config.providers[$id] = Normalize-OcProvider -Id $id -Raw $patch -Builtin $null
+
+    if ($saveProvider) {
+        $path = Save-OcUserConfig -Patch @{ providers = @{ $id = $patch } }
+        Write-OcSuccess "Saved provider to $path"
+    }
+    else {
+        Write-OcInfo 'Provider is active for this session only.'
+        if ($store -eq 'config' -and $keyProvided) {
+            Write-OcWarning 'Because the provider is session-only, the key will not be written to config.'
+        }
+    }
+
+    if ($store -eq 'session' -and $keyProvided) {
+        Write-OcInfo 'The new key is active for this session only.'
+    }
+
+    if ($store -eq 'env' -and $keyProvided) {
+        $envName = Get-OcConnectEnvName -ProviderId $id
+        Write-OcInfo ('Set this in your PowerShell profile: $env:' + $envName + ' = ''<your-key>''')
+    }
+
+    if ($type -ne 'anthropic') {
+        try {
+            $count = @(Update-OcProviderModels -ProviderId $id).Count
+            Write-OcSuccess "Discovered $count model(s)."
+        }
+        catch {
+            Write-OcWarning ("Model discovery failed: " + $_.Exception.Message)
+        }
+    }
+
+    [void](Select-OcModelForProvider -ProviderId $id -DefaultModel $modelId -Persist $saveProvider)
+}
+
+function Connect-OcProviderInteractive {
+    param([string]$ProviderId = '')
+
+    $config = Get-OcConfig
+    if (-not $ProviderId) {
+        $selection = Select-OcProviderForConnect
+        if ($null -eq $selection) { return }
+        if ($selection.Kind -eq 'new') {
+            Connect-OcCustomProvider
+            return
+        }
+        $ProviderId = [string]$selection.Id
+    }
+
+    if (-not $ProviderId) { return }
+    if ($ProviderId -eq 'databricks') {
+        Connect-OcDatabricks -Provider $config.providers['databricks']
+        return
+    }
+    if (-not $config.providers.ContainsKey($ProviderId)) {
+        Write-OcError "Unknown provider: $ProviderId"
+        return
+    }
+
+    Connect-OcExistingProvider -ProviderId $ProviderId
+}

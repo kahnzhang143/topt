@@ -30,7 +30,7 @@ foreach ($name in $coreOrder) {
     . $file
 }
 
-$uiOrder = @('Theme', 'Render', 'Input', 'Commands')
+$uiOrder = @('Theme', 'Render', 'Input', 'Connect', 'Commands')
 foreach ($name in $uiOrder) {
     $file = Join-Path (Join-Path $PSScriptRoot 'UI') "$name.ps1"
     if (-not (Test-Path -LiteralPath $file)) {

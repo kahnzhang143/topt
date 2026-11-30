@@ -5,7 +5,7 @@ function Get-OcSlashCommandList {
         @{ name = '/help'; description = 'Show commands and tips' },
         @{ name = '/model'; description = 'Show or switch the current model' },
         @{ name = '/models'; description = 'List models; add refresh to discover' },
-        @{ name = '/connect'; description = 'Configure a provider or Databricks OAuth' },
+        @{ name = '/connect'; description = 'Interactive provider wizard' },
         @{ name = '/agent'; description = 'Switch build, plan or explore agent' },
         @{ name = '/new'; description = 'Start a new session' },
         @{ name = '/sessions'; description = 'List and resume sessions' },
@@ -103,76 +103,6 @@ function Write-OcModelList {
         }
     }
     Write-OcBlankLine
-}
-
-function Connect-OcProviderInteractive {
-    param([string]$ProviderId = '')
-
-    $config = Get-OcConfig
-    if (-not $ProviderId) {
-        $ids = @($config.providers.Keys | Sort-Object)
-        Write-OcInfo ('Providers: ' + ($ids -join ', '))
-        $ProviderId = Read-Host 'Provider id'
-    }
-    if (-not $ProviderId) { return }
-    if ($ProviderId -eq 'databricks') {
-        Connect-OcDatabricks -Provider $config.providers['databricks']
-        return
-    }
-    if (-not $config.providers.ContainsKey($ProviderId)) {
-        Write-OcError "Unknown provider: $ProviderId"
-        return
-    }
-
-    $provider = $config.providers[$ProviderId]
-    if ($provider.requiresKey -eq $false) {
-        Write-OcSuccess "$ProviderId does not require an API key."
-        Write-OcInfo ("baseURL: " + $provider.baseURL)
-        try {
-            $count = @(Update-OcProviderModels -ProviderId $ProviderId).Count
-            Write-OcSuccess "Discovered $count model(s)."
-        }
-        catch {
-            Write-OcWarning $_.Exception.Message
-        }
-        return
-    }
-
-    Write-OcInfo ("Provider: " + $provider.name + "  (" + $provider.baseURL + ")")
-    Write-OcInfo 'The key will be stored in your user config file in plain text.'
-    Write-OcInfo 'For better security, set the provider environment variable instead.'
-    $secure = Read-Host 'API key (empty to cancel)' -AsSecureString
-    $key = ''
-    if ($secure) {
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-        try { $key = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-        finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    }
-    if ([string]::IsNullOrWhiteSpace($key)) {
-        Write-OcInfo 'Cancelled; no key saved.'
-        return
-    }
-
-    $patchProvider = @{
-        type    = $provider.type
-        baseURL = $provider.baseURL
-        apiKey  = $key
-    }
-    $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patchProvider } }
-    Write-OcSuccess "Saved $ProviderId to $path"
-
-    $builtin = $null
-    $builtins = Get-OcBuiltinProviders
-    if ($builtins.ContainsKey($ProviderId)) { $builtin = $builtins[$ProviderId] }
-    $config.providers[$ProviderId] = Normalize-OcProvider -Id $ProviderId -Raw $patchProvider -Builtin $builtin
-
-    try {
-        $count = @(Update-OcProviderModels -ProviderId $ProviderId).Count
-        Write-OcSuccess "Configured $ProviderId; $count model(s) available. Use /models and /model."
-    }
-    catch {
-        Write-OcWarning ("Key saved, but model discovery failed: " + $_.Exception.Message)
-    }
 }
 
 function Invoke-OcSlashCommand {
