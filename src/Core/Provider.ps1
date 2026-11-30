@@ -89,7 +89,26 @@ function ConvertTo-OcOpenAiMessages {
             if ($message.name) { $item.name = [string]$message.name }
         }
         else {
-            $item.content = if ($null -ne $message.content) { [string]$message.content } else { '' }
+            if ($role -eq 'user' -and $message.attachments) {
+                $parts = @()
+                if ($null -ne $message.content -and [string]$message.content -ne '') {
+                    $parts += @{ type = 'text'; text = [string]$message.content }
+                }
+                foreach ($attachment in @($message.attachments)) {
+                    if ($null -eq $attachment -or $attachment.type -ne 'image') { continue }
+                    $parts += @{
+                        type      = 'image_url'
+                        image_url = @{
+                            url = "data:$($attachment.mediaType);base64,$($attachment.data)"
+                        }
+                    }
+                }
+                if ($parts.Count -gt 0) { $item.content = $parts }
+                else { $item.content = '' }
+            }
+            else {
+                $item.content = if ($null -ne $message.content) { [string]$message.content } else { '' }
+            }
         }
 
         [void]$wire.Add($item)
@@ -346,7 +365,23 @@ function ConvertTo-OcAnthropicPayload {
                 if ($message.content) { [void]$systemParts.Add([string]$message.content) }
             }
             'user' {
-                Add-OcAnthropicMessage -List $list -Role 'user' -Blocks @(@{ type = 'text'; text = [string]$message.content })
+                $blocks = @()
+                if ($null -ne $message.content -and [string]$message.content -ne '') {
+                    $blocks += @{ type = 'text'; text = [string]$message.content }
+                }
+                foreach ($attachment in @($message.attachments)) {
+                    if ($null -eq $attachment -or $attachment.type -ne 'image') { continue }
+                    $blocks += @{
+                        type   = 'image'
+                        source = @{
+                            type       = 'base64'
+                            media_type = [string]$attachment.mediaType
+                            data       = [string]$attachment.data
+                        }
+                    }
+                }
+                if ($blocks.Count -eq 0) { $blocks += @{ type = 'text'; text = '' } }
+                Add-OcAnthropicMessage -List $list -Role 'user' -Blocks $blocks
             }
             'assistant' {
                 $blocks = @()

@@ -234,7 +234,7 @@ function Read-OcPasteInput {
 function Expand-OcFileMentions {
     param([string]$Text)
 
-    $result = @{ Text = $Text; Original = $Text; Files = @() }
+    $result = @{ Text = $Text; Original = $Text; Files = @(); Attachments = @() }
     if ([string]::IsNullOrEmpty($Text)) { return $result }
 
     $pattern = '(?<![\w])@(?:"([^"]+)"|''([^'']+)''|(\S+))'
@@ -242,9 +242,11 @@ function Expand-OcFileMentions {
     if ($matches.Count -eq 0) { return $result }
 
     $projectRoot = Get-OcProjectRoot
-    $attachments = @()
+    $fileBlocks = @()
+    $images = @()
     $files = @()
     $budget = 200000
+    $imageExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.webp')
 
     foreach ($match in $matches) {
         $pathValue = ''
@@ -263,8 +265,6 @@ function Expand-OcFileMentions {
         if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
         $item = Get-Item -LiteralPath $path
         if ($item.PSIsContainer) { continue }
-        if (Test-OcBinaryFile -Path $path) { continue }
-        if ($item.Length -gt 100KB) { continue }
         if ($budget -le 0) { break }
 
         if (Test-OcSensitivePath -Path $path) {
@@ -276,6 +276,36 @@ function Expand-OcFileMentions {
             }
         }
 
+        $relative = Format-OcPath -Path $path -Root $projectRoot
+        $extension = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
+        if ($extension -in $imageExtensions) {
+            if ($item.Length -gt 5MB) {
+                Write-OcWarning "Skipped image larger than 5 MB: $relative"
+                continue
+            }
+            $mediaType = switch ($extension) {
+                '.png' { 'image/png' }
+                '.jpg' { 'image/jpeg' }
+                '.jpeg' { 'image/jpeg' }
+                '.gif' { 'image/gif' }
+                '.webp' { 'image/webp' }
+                default { 'application/octet-stream' }
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $images += @{
+                type      = 'image'
+                mediaType = $mediaType
+                data      = [Convert]::ToBase64String($bytes)
+                name      = $relative
+            }
+            $files += $relative
+            $budget -= [Math]::Min($item.Length, 100KB)
+            continue
+        }
+
+        if (Test-OcBinaryFile -Path $path) { continue }
+        if ($item.Length -gt 100KB) { continue }
+
         try {
             $info = Read-OcTextFile -Path $path
         }
@@ -286,15 +316,15 @@ function Expand-OcFileMentions {
         if ($content.Length -gt $budget) { $content = $content.Substring(0, $budget) + "`n[truncated]" }
         $budget -= $content.Length
         $content = $content.Replace('</file>', '<\/file>')
-        $relative = Format-OcPath -Path $path -Root $projectRoot
-        $attachments += "<file path=`"$relative`">`n$content`n</file>"
+        $fileBlocks += "<file path=`"$relative`">`n$content`n</file>"
         $files += $relative
     }
 
-    if ($attachments.Count -gt 0) {
-        $result.Text = $Text + "`n`n" + ($attachments -join "`n")
-        $result.Files = $files
+    if ($fileBlocks.Count -gt 0) {
+        $result.Text = $Text + "`n`n" + ($fileBlocks -join "`n")
     }
+    $result.Files = $files
+    $result.Attachments = $images
     return $result
 }
 

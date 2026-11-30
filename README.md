@@ -13,7 +13,7 @@
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
 | Databricks | 复用 `databricks auth login` 的 OAuth 会话，自动取 token / 刷新 / 发现 endpoints |
-| 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、todo、子代理、skill、记忆 |
+| 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、todo、子代理、skill、记忆、图片输入 |
 | 权限 | `allow / ask / deny` 通配符规则，编辑前 diff，命令确认，`-ReadOnly` |
 | 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/compact` |
 | 扩展 | MCP stdio、PowerShell 插件、SKILL.md、项目/全局记忆 |
@@ -234,6 +234,7 @@ databricks auth token --profile DEFAULT --output json
 输入技巧：
 
 - `@path/to/file`：把文件内容附加到下一条消息（支持 `@"path with space"`）
+- `@image.png`：附加图片（PNG/JPEG/GIF/WebP，最大 5MB，需模型支持视觉）
 - `!command`：直接在当前项目执行 PowerShell，不经过模型
 - 输入 `/`：在提示符下方列出全部命令
 - 输入前缀后按 `Tab`：列出匹配的命令、模型、provider 或 `@文件`
@@ -257,11 +258,14 @@ databricks auth token --profile DEFAULT --output json
 | `webfetch` | 抓取 HTTP(S) 并转可读文本 |
 | `todowrite` / `todoread` | 会话 todo |
 | `task` | 派发只读 `explore` 或 `review` 子代理 |
+| `tasks` | 并行运行最多 4 个只读子代理并汇总结果 |
 | `skill` | 按需加载 SKILL.md 正文 |
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问 |
 
 工具输出超过 50KB / 2000 行会截断，并把完整内容保存到 `outputs/`；`bash` 默认超时 120 秒，最大 10 分钟。
+
+图片输入使用 `@image.png`，会以 base64 图片块发送给模型；OpenAI-compatible 需要模型支持 `image_url`，Anthropic 使用原生 image block。
 
 ## 权限
 
@@ -318,7 +322,7 @@ CLI 开关：
 
 ## 子代理
 
-主 agent 可以调用 `task` 派发只读子代理：
+主 agent 可以调用 `task` 派发只读子代理，或用 `tasks` 并行运行多个子代理：
 
 - `explore`：探索代码、定位文件与调用链
 - `review`：审查 bug、安全风险、回归和缺失测试
@@ -469,7 +473,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             55 项单元/集成测试
+  run-tests.ps1             58 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
 opencode.example.json       配置示例
@@ -512,13 +516,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 模型选择器、Provider 连接测试、首启向导
 - 多文件 patch、结构化 Git 工具
 - 自定义 Markdown 命令、review 子代理
+- 并行子代理、图片附件
 - 记忆、Skill、插件、子代理、MCP
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
 ## 已知限制
 
 - 不做全屏 TUI（alt-screen），使用滚动式 REPL，保证复制/粘贴、IME 和 PS 5.1 兼容
-- 不支持图片输入、LSP 诊断、websearch、worktree、JS 插件、Code Mode、浏览器集成
+- 不支持 LSP 诊断、websearch、worktree、JS 插件、Code Mode、浏览器集成
 - MCP 仅 stdio，不支持 HTTP/SSE transport
 - `bash` 工具运行在干净 runspace，不继承你当前会话的函数/别名；交互式程序（如 `git rebase -i`、`vim`）不支持
 - 工具输出会截断，完整输出未落盘

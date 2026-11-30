@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
+$script:ModuleRoot = Join-Path $root 'src'
 $script:Tests = 0
 $script:Failures = 0
 $script:CurrentTest = ''
@@ -720,6 +721,34 @@ Please review $ARGUMENTS and report findings.
     Assert-Equal 'explore' $result.Agent
 }
 
+Run-Test 'input: image attachments' {
+    $project = New-OcTestProject 'image-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $png = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+    [System.IO.File]::WriteAllBytes((Join-Path $project 'pixel.png'), $png)
+
+    $expanded = Expand-OcFileMentions -Text 'look @pixel.png'
+    Assert-Equal 1 @($expanded.Attachments).Count
+    Assert-Equal 'image/png' $expanded.Attachments[0].mediaType
+    Assert-True (([string]$expanded.Attachments[0].data).Length -gt 0)
+}
+
+Run-Test 'provider: image content blocks' {
+    $messages = @(@{
+            role        = 'user'
+            content     = 'look'
+            attachments = @(@{ type = 'image'; mediaType = 'image/png'; data = 'AAAA' })
+        })
+
+    $wire = @(ConvertTo-OcOpenAiMessages -Messages $messages)
+    Assert-Equal 'image_url' $wire[0].content[1].type
+    Assert-Match 'data:image/png;base64,AAAA' $wire[0].content[1].image_url.url
+
+    $payload = ConvertTo-OcAnthropicPayload -Messages $messages
+    Assert-Equal 'image' $payload.messages[0].content[1].type
+    Assert-Equal 'image/png' $payload.messages[0].content[1].source.media_type
+}
+
 # ---------------------------------------------------------------------------
 # Mock server integration
 # ---------------------------------------------------------------------------
@@ -1048,6 +1077,23 @@ try {
         $result = Invoke-OcSubagent -Description 'review note' -Prompt 'review note.txt and report' -AgentName 'review'
         Assert-Match 'MOCK_TOOL_OK' ([string]$result)
         Assert-Match 'alpha beta' ([string]$result)
+    }
+
+    Run-Test 'agent: parallel tasks' {
+        $project = New-OcMockProject 'parallel-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+
+        $result = Invoke-OcTool -Name 'tasks' -Arguments @{
+            tasks = @(
+                @{ description = 'explore-note'; prompt = 'read note.txt'; agent = 'explore' },
+                @{ description = 'review-note'; prompt = 'read note.txt'; agent = 'review' }
+            )
+        } -SkipPermission
+
+        $text = [string]$result
+        Assert-Match '### explore-note' $text
+        Assert-Match '### review-note' $text
+        Assert-True (([regex]::Matches($text, 'MOCK_TOOL_OK')).Count -ge 2)
     }
 
     Run-Test 'mcp: initialize, list and call tool' {

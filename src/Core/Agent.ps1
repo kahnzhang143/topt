@@ -253,17 +253,18 @@ function Invoke-OcAgentTurn {
     $wireText = $expanded.Text
 
     $userMessage = @{
-        role    = 'user'
-        content = $wireText
-        display = $displayText
-        at      = Get-OcNowIso
+        role        = 'user'
+        content     = $wireText
+        display     = $displayText
+        attachments = @($expanded.Attachments)
+        at          = Get-OcNowIso
     }
     Add-OcSessionMessage -Message $userMessage | Out-Null
     Update-OcSessionTitle -Text $displayText
     Save-OcSession
 
     if ($Json) {
-        Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files) }
+        Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = @($expanded.Attachments).Count }
     }
 
     $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText

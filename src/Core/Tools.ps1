@@ -341,6 +341,25 @@ function Register-OcBuiltinTools {
         required = @('description', 'prompt')
     } -Resource { param($a) if ($a.agent) { [string]$a.agent } else { 'explore' } } -Handler { param($a) Invoke-OcTaskTool -Arguments $a }
 
+    Register-OcTool -Name 'tasks' -Description 'Run multiple read-only subagents in parallel and return their combined findings.' -Permission 'task' -Resource { param($a) 'parallel' } -Parameters @{
+        type = 'object'
+        properties = @{
+            tasks = @{
+                type = 'array'
+                items = @{
+                    type = 'object'
+                    properties = @{
+                        description = @{ type = 'string' }
+                        prompt      = @{ type = 'string' }
+                        agent       = @{ type = 'string' }
+                    }
+                    required = @('prompt')
+                }
+            }
+        }
+        required = @('tasks')
+    } -Handler { param($a) Invoke-OcParallelTasks -Arguments $a }
+
     Register-OcTool -Name 'skill' -Description 'Load the full instructions of an available skill by name.' -Permission 'skill' -Parameters @{
         type = 'object'
         properties = @{
@@ -1048,4 +1067,71 @@ function Invoke-OcPatchTool {
         }
     }
     return ($lines -join "`n")
+}
+
+function Invoke-OcParallelTasks {
+    param($Arguments)
+
+    $tasks = @($Arguments.tasks)
+    if ($tasks.Count -eq 0) { throw 'tasks must contain at least one task.' }
+    if ($tasks.Count -gt 4) { throw 'At most 4 parallel tasks are supported.' }
+
+    $moduleRoot = $script:ModuleRoot
+    if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
+    $projectRoot = Get-OcProjectRoot
+    $jobs = @()
+
+    foreach ($task in $tasks) {
+        if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
+        $agentName = 'explore'
+        if ($task.agent) { $agentName = [string]$task.agent }
+        $description = [string]$task.description
+        if (-not $description) { $description = $agentName }
+
+        $powerShell = [powershell]::Create()
+        [void]$powerShell.AddScript({
+                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName)
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
+                Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+                Initialize-OcTools
+                Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName
+            })
+        [void]$powerShell.AddArgument($moduleRoot)
+        [void]$powerShell.AddArgument($projectRoot)
+        [void]$powerShell.AddArgument($description)
+        [void]$powerShell.AddArgument([string]$task.prompt)
+        [void]$powerShell.AddArgument($agentName)
+
+        $handle = $powerShell.BeginInvoke()
+        $jobs += @{
+            Description = $description
+            PowerShell  = $powerShell
+            Handle      = $handle
+        }
+    }
+
+    $results = @()
+    foreach ($job in $jobs) {
+        $text = ''
+        try {
+            $output = @($job.PowerShell.EndInvoke($job.Handle))
+            $text = (@($output) | ForEach-Object { [string]$_ }) -join "`n"
+            $errors = @($job.PowerShell.Streams.Error | ForEach-Object { $_.ToString() })
+            if ($errors.Count -gt 0) {
+                $text += "`n[errors]`n" + ($errors -join "`n")
+            }
+        }
+        catch {
+            $text = "Task failed: $($_.Exception.Message)"
+        }
+        finally {
+            $job.PowerShell.Dispose()
+        }
+
+        if ([string]::IsNullOrWhiteSpace($text)) { $text = '(no output)' }
+        $results += "### $($job.Description)`n$text"
+    }
+
+    return ($results -join "`n`n")
 }
