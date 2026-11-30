@@ -163,12 +163,37 @@ function Handle-AnthropicMessages {
     $hasToolResult = Test-AnthropicToolResult -Messages $body.messages
     $hasTools = $false
     if ($null -ne $body.tools) { $hasTools = @($body.tools).Count -gt 0 }
+
+    # Count prompt-cache breakpoints so tests can assert the client sends them.
+    $cacheBreakpoints = 0
+    if ($null -ne $body.system -and -not ($body.system -is [string])) {
+        foreach ($block in @($body.system)) {
+            if ($null -ne $block -and $null -ne $block.cache_control) { $cacheBreakpoints++ }
+        }
+    }
+    foreach ($tool in @($body.tools)) {
+        if ($null -ne $tool -and $null -ne $tool.cache_control) { $cacheBreakpoints++ }
+    }
+    foreach ($message in @($body.messages)) {
+        foreach ($block in @($message.content)) {
+            if ($null -ne $block -and $null -ne $block.cache_control) { $cacheBreakpoints++ }
+        }
+    }
+
     $writer = Start-SseResponse -Context $Context
 
     try {
         Send-Sse -Writer $writer -EventName 'message_start' -Data @{
             type    = 'message_start'
-            message = @{ id = 'msg_mock'; type = 'message'; role = 'assistant'; usage = @{ input_tokens = 10; output_tokens = 0 } }
+            message = @{
+                id = 'msg_mock'; type = 'message'; role = 'assistant'
+                usage = @{
+                    input_tokens                = 10
+                    output_tokens               = 0
+                    cache_read_input_tokens     = 7
+                    cache_creation_input_tokens = 3
+                }
+            }
         }
 
         if ($hasTools -and -not $hasToolResult) {
@@ -178,7 +203,7 @@ function Handle-AnthropicMessages {
             }
             Send-Sse -Writer $writer -EventName 'content_block_delta' -Data @{
                 type = 'content_block_delta'; index = 0
-                delta = @{ type = 'input_json_delta'; partial_json = '{"path":"note.txt"}' }
+                delta = @{ type = 'input_json_delta'; partial_json = ('{"path":"note.txt","cache":' + $cacheBreakpoints + '}') }
             }
             Send-Sse -Writer $writer -EventName 'content_block_stop' -Data @{ type = 'content_block_stop'; index = 0 }
             Send-Sse -Writer $writer -EventName 'message_delta' -Data @{
@@ -188,6 +213,7 @@ function Handle-AnthropicMessages {
         else {
             $text = 'Hello from Anthropic mock.'
             if ($hasToolResult) { $text = 'MOCK_ANTHROPIC_TOOL_OK: ' + (Get-NoteText) }
+            elseif ($cacheBreakpoints -gt 0 -and $null -ne $body.system) { $text = "MOCK_ANTHROPIC_CACHE_OK: $cacheBreakpoints" }
             Send-Sse -Writer $writer -EventName 'content_block_start' -Data @{
                 type = 'content_block_start'; index = 0
                 content_block = @{ type = 'text'; text = '' }

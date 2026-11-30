@@ -1,0 +1,139 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Installs OpenCode-PS into a local folder and creates an opencode-ps launcher.
+
+.DESCRIPTION
+    Copies the runtime files to InstallDir, then writes opencode-ps.cmd and
+    opencode-ps.ps1. Runtime data (config, sessions, memory) stays in
+    %USERPROFILE%\.opencode-ps and is never touched by this script.
+
+.EXAMPLE
+    .\install.ps1
+
+.EXAMPLE
+    .\install.ps1 -AddToPath
+
+.EXAMPLE
+    .\install.ps1 -Uninstall
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'OpenCode-PS'),
+    [switch]$AddToPath,
+    [switch]$Uninstall
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Write-InstallStep {
+    param([string]$Text)
+    Write-Host ('== ' + $Text) -ForegroundColor Cyan
+}
+
+function Write-InstallOk {
+    param([string]$Text)
+    Write-Host ('+  ' + $Text) -ForegroundColor Green
+}
+
+function Write-InstallNote {
+    param([string]$Text)
+    Write-Host ('!  ' + $Text) -ForegroundColor Yellow
+}
+
+function Get-UserPathEntries {
+    $value = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ([string]::IsNullOrEmpty($value)) { return @() }
+    return @($value -split ';' | Where-Object { $_ })
+}
+
+function Add-UserPath {
+    param([string]$Directory)
+
+    $entries = @(Get-UserPathEntries)
+    if ($entries -contains $Directory) {
+        Write-InstallOk ('PATH already contains ' + $Directory)
+        return
+    }
+    $updated = (@($entries) + $Directory) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+    Write-InstallOk ('Added to user PATH: ' + $Directory)
+    Write-InstallNote 'Restart your terminal (or log off) to use the opencode-ps command.'
+}
+
+function Remove-UserPath {
+    param([string]$Directory)
+
+    $entries = @(Get-UserPathEntries | Where-Object { $_ -ne $Directory })
+    $updated = $entries -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+    Write-InstallOk ('Removed from user PATH: ' + $Directory)
+}
+
+$sourceRoot = $PSScriptRoot
+$entryName = 'True_Opencode_Powershell_Terminal.ps1'
+$entryPath = Join-Path $sourceRoot $entryName
+if (-not (Test-Path -LiteralPath $entryPath)) {
+    throw "Cannot find $entryName next to install.ps1. Run install.ps1 from the repository root."
+}
+
+if ($Uninstall) {
+    Write-InstallStep ('Uninstalling OpenCode-PS from ' + $InstallDir)
+    if (Test-Path -LiteralPath $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+        Write-InstallOk ('Removed ' + $InstallDir)
+    }
+    else {
+        Write-InstallNote ('Nothing to remove at ' + $InstallDir)
+    }
+    if ($AddToPath) { Remove-UserPath -Directory $InstallDir }
+    Write-InstallNote 'Your data in %USERPROFILE%\.opencode-ps was not touched.'
+    return
+}
+
+Write-InstallStep ('Installing OpenCode-PS to ' + $InstallDir)
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+$items = @($entryName, 'README.md', 'opencode.example.json', 'src')
+foreach ($item in $items) {
+    $sourceItem = Join-Path $sourceRoot $item
+    if (-not (Test-Path -LiteralPath $sourceItem)) { continue }
+    $targetItem = Join-Path $InstallDir $item
+    if (Test-Path -LiteralPath $targetItem) {
+        Remove-Item -LiteralPath $targetItem -Recurse -Force
+    }
+    Copy-Item -LiteralPath $sourceItem -Destination $targetItem -Recurse -Force
+    Write-InstallOk ('Copied ' + $item)
+}
+
+$launcherCmd = @'
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershell_Terminal.ps1" %*
+'@
+$cmdPath = Join-Path $InstallDir 'opencode-ps.cmd'
+Set-Content -LiteralPath $cmdPath -Value $launcherCmd -Encoding ASCII -Force
+Write-InstallOk ('Wrote ' + $cmdPath)
+
+$launcherPs1 = @'
+#requires -Version 5.1
+& (Join-Path $PSScriptRoot 'True_Opencode_Powershell_Terminal.ps1') @args
+'@
+$ps1Path = Join-Path $InstallDir 'opencode-ps.ps1'
+Set-Content -LiteralPath $ps1Path -Value $launcherPs1 -Encoding UTF8 -Force
+Write-InstallOk ('Wrote ' + $ps1Path)
+
+if ($AddToPath) { [void](Add-UserPath -Directory $InstallDir) }
+
+Write-Host ''
+Write-InstallOk ('OpenCode-PS installed at ' + $InstallDir)
+Write-Host '   Run it with:' -ForegroundColor Gray
+Write-Host ('     ' + (Join-Path $InstallDir 'opencode-ps.cmd')) -ForegroundColor Gray
+if ($AddToPath) {
+    Write-Host '   or after restarting the terminal:' -ForegroundColor Gray
+    Write-Host '     opencode-ps' -ForegroundColor Gray
+}
+else {
+    Write-Host '   Add it to PATH with: .\install.ps1 -AddToPath' -ForegroundColor Gray
+}
+Write-Host ''
+Write-Host '   Uninstall with: .\install.ps1 -Uninstall' -ForegroundColor Gray

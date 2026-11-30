@@ -94,7 +94,7 @@ function Get-OcPermissionDecision {
         $decision = Resolve-OcRuleDecision -Rules $config.permissions[$actionKey] -Resource $Resource
     }
     if (-not $decision) {
-        if ($actionKey -in @('read', 'grep', 'glob', 'list', 'task', 'skill', 'memory', 'todowrite', 'todoread', 'question')) {
+        if ($actionKey -in @('read', 'grep', 'glob', 'list', 'task', 'skill', 'memory', 'todowrite', 'todoread', 'question', 'lint')) {
             $decision = 'allow'
         }
         else {
@@ -297,6 +297,7 @@ function Get-OcToolPermissionAction {
         'grep' { return 'grep' }
         'bash' { return 'bash' }
         'webfetch' { return 'webfetch' }
+        'websearch' { return 'websearch' }
         'task' { return 'task' }
         'skill' { return 'skill' }
         'memory' { return 'memory' }
@@ -317,6 +318,7 @@ function Get-OcToolPermissionResource {
     if ($Arguments.path) { return [string]$Arguments.path }
     if ($Arguments.command) { return [string]$Arguments.command }
     if ($Arguments.url) { return [string]$Arguments.url }
+    if ($Arguments.query) { return [string]$Arguments.query }
     if ($Arguments.name) { return [string]$Arguments.name }
     if ($Arguments.agent) { return [string]$Arguments.agent }
     if ($Arguments.action) { return [string]$Arguments.action }

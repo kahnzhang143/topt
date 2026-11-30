@@ -401,7 +401,8 @@ function Invoke-OcAgentTurn {
             }
             $messages += $assistantMessage
             Add-OcSessionMessage -Message $assistantMessage | Out-Null
-            Add-OcSessionUsage -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output)
+            Add-OcSessionUsage -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) `
+                -CacheReadTokens ([int]$response.usage.cacheRead) -CacheWriteTokens ([int]$response.usage.cacheWrite)
             Save-OcSession
 
             if (-not $response.toolCalls -or @($response.toolCalls).Count -eq 0) {
@@ -415,9 +416,15 @@ function Invoke-OcAgentTurn {
                 if (-not $Quiet -and $config.ui.showUsage -ne $false) {
                     Write-OcStatusLine -Model $model.display -ContextUsed (Get-OcMessagesTokens -Messages $messages) `
                         -ContextLimit ([int]$model.context) -Seconds (((Get-Date) - $startTime).TotalSeconds) `
-                        -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) -SessionId $session.id
+                        -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) `
+                        -CacheReadTokens ([int]$response.usage.cacheRead) -SessionId $session.id
                 }
                 return $response.text
+            }
+
+            $parallelResults = @{}
+            if (-not $Json -and @($response.toolCalls).Count -gt 1) {
+                $parallelResults = Get-OcParallelToolResults -Calls @($response.toolCalls) -AgentName $script:CurrentAgent
             }
 
             foreach ($call in @($response.toolCalls)) {
@@ -450,14 +457,20 @@ function Invoke-OcAgentTurn {
                     if (-not $Quiet) {
                         Write-OcToolStart -Name $toolName -Arguments $toolArguments -Source $source
                     }
-                    $allowed = Invoke-OcPluginToolBefore -ToolName $toolName -Arguments $toolArguments
-                    if (-not $allowed) {
-                        $toolResult = 'Blocked by a plugin.'
+                    $callId = [string]$call.id
+                    if ($parallelResults.ContainsKey($callId)) {
+                        $toolResult = $parallelResults[$callId]
                     }
                     else {
-                        $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments
+                        $allowed = Invoke-OcPluginToolBefore -ToolName $toolName -Arguments $toolArguments
+                        if (-not $allowed) {
+                            $toolResult = 'Blocked by a plugin.'
+                        }
+                        else {
+                            $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments
+                        }
+                        Invoke-OcPluginToolAfter -ToolName $toolName -Arguments $toolArguments -Result $toolResult
                     }
-                    Invoke-OcPluginToolAfter -ToolName $toolName -Arguments $toolArguments -Result $toolResult
                 }
 
                 if (-not $Quiet) {
@@ -494,6 +507,56 @@ function Invoke-OcAgentTurn {
         $cancelSource.Dispose()
         try { Invoke-OcPluginHook -Name 'OnTurnEnd' -Arguments @($session) | Out-Null } catch { }
     }
+}
+
+function Get-OcCompactionFacts {
+    param($Messages)
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $session = Get-OcSession
+
+    if ($session) {
+        $files = @()
+        $projectRoot = Get-OcProjectRoot
+        foreach ($entry in @($session.snapshots)) {
+            if ($null -eq $entry -or -not $entry.path) { continue }
+            $relative = Format-OcPath -Path $entry.path -Root $projectRoot
+            if ($files -notcontains $relative) { $files += $relative }
+        }
+        if ($files.Count -gt 0) {
+            [void]$lines.Add('Files changed this session:')
+            foreach ($file in $files) { [void]$lines.Add("- $file") }
+        }
+
+        $todos = @($session.todos)
+        if ($todos.Count -gt 0) {
+            [void]$lines.Add('Todo state:')
+            foreach ($todo in $todos) {
+                if ($null -eq $todo) { continue }
+                $status = 'pending'
+                if ($todo.status) { $status = [string]$todo.status }
+                [void]$lines.Add("- [$status] $($todo.content)")
+            }
+        }
+    }
+
+    # The latest user requests are the most reliable statement of intent.
+    $requests = @()
+    $items = @($Messages)
+    for ($index = $items.Count - 1; $index -ge 0; $index--) {
+        if ($items[$index].role -ne 'user') { continue }
+        $content = [string]$items[$index].content
+        if (-not $content) { continue }
+        if ($content.Length -gt 200) { $content = $content.Substring(0, 200) + '...' }
+        $requests = @($content) + $requests
+        if ($requests.Count -ge 3) { break }
+    }
+    if ($requests.Count -gt 0) {
+        [void]$lines.Add('Recent user requests:')
+        foreach ($request in $requests) { [void]$lines.Add("- $request") }
+    }
+
+    return ($lines -join "`n")
 }
 
 function Invoke-OcCompaction {
@@ -571,11 +634,27 @@ function Invoke-OcCompaction {
         if ($summaryInput.Length -gt 24000) { break }
     }
 
+    $facts = Get-OcCompactionFacts -Messages $working
+
     $summary = ''
     try {
+        $summarySystem = @'
+You compact a coding session so work can continue with less context.
+Reply with exactly these sections and short concrete bullets:
+
+## Goal
+## Decisions
+## Files changed
+## Commands and errors
+## Open tasks
+
+Rules: keep file paths, command names and error text verbatim; keep unresolved problems; do not invent new work; do not paste raw tool output.
+'@
+        $summaryContent = $summaryInput.ToString()
+        if ($facts) { $summaryContent = "<known_facts>`n$facts`n</known_facts>`n`n" + $summaryContent }
         $summaryMessages = @(
-            @{ role = 'system'; content = 'You summarize a coding session for continuation. Preserve user goals, decisions, file paths changed, commands run, errors, and open tasks. Be concise and concrete. Do not add new work.' },
-            @{ role = 'user'; content = $summaryInput.ToString() }
+            @{ role = 'system'; content = $summarySystem },
+            @{ role = 'user'; content = $summaryContent }
         )
         $summaryResult = Invoke-OcChat -Provider $Model.providerConfig -Model $Model -Messages $summaryMessages -Tools @() `
             -Options @{
@@ -593,7 +672,9 @@ function Invoke-OcCompaction {
     if ($summary) {
         $compacted = New-Object System.Collections.Generic.List[object]
         foreach ($message in $systemMessages) { [void]$compacted.Add($message) }
-        [void]$compacted.Add(@{ role = 'system'; content = "<conversation_summary>`n$summary`n</conversation_summary>" })
+        $summaryBody = "<conversation_summary>`n$summary`n</conversation_summary>"
+        if ($facts) { $summaryBody += "`n`n<session_facts>`n$facts`n</session_facts>" }
+        [void]$compacted.Add(@{ role = 'system'; content = $summaryBody })
         foreach ($message in $recent) { [void]$compacted.Add($message) }
         $result = $compacted.ToArray()
         $afterTokens = Get-OcMessagesTokens -Messages $result
@@ -609,7 +690,9 @@ function Invoke-OcCompaction {
 
     $fallback = New-Object System.Collections.Generic.List[object]
     foreach ($message in $systemMessages) { [void]$fallback.Add($message) }
-    [void]$fallback.Add(@{ role = 'system'; content = '[Earlier conversation was truncated to fit the context window.]' })
+    $truncatedBody = '[Earlier conversation was truncated to fit the context window.]'
+    if ($facts) { $truncatedBody += "`n`n<session_facts>`n$facts`n</session_facts>" }
+    [void]$fallback.Add(@{ role = 'system'; content = $truncatedBody })
     foreach ($message in $recent) { [void]$fallback.Add($message) }
     $result = $fallback.ToArray()
     $afterTokens = Get-OcMessagesTokens -Messages $result
@@ -618,4 +701,88 @@ function Invoke-OcCompaction {
         Save-OcSession
     }
     return $result
+}
+
+function Get-OcParallelToolResults {
+    param(
+        [object[]]$Calls,
+        [string]$AgentName = 'build'
+    )
+
+    # Only side-effect free, path-scoped tools are safe to run concurrently.
+    $allowedNames = @('read', 'grep', 'glob', 'list', 'lint')
+    $results = @{}
+    if ($Calls.Count -lt 2 -or $Calls.Count -gt 4) { return $results }
+
+    # Plugin hooks are script blocks and cannot cross runspace boundaries safely.
+    if (@(Get-OcPluginList).Count -gt 0) { return $results }
+
+    $items = @()
+    foreach ($call in $Calls) {
+        $toolName = [string]$call.function.name
+        if ($toolName -notin $allowedNames) { return @{} }
+        if ($null -eq (Get-OcTool -Name $toolName)) { return @{} }
+
+        $arguments = @{}
+        try {
+            if ($call.function.arguments) {
+                $arguments = ConvertFrom-OcJsonc -Text ([string]$call.function.arguments)
+            }
+            if ($null -eq $arguments) { $arguments = @{} }
+        }
+        catch {
+            return @{}
+        }
+
+        # Permission is settled before any worker starts, so no prompt can appear mid-batch.
+        $actionKey = Get-OcToolPermissionAction -ToolName $toolName -Arguments $arguments
+        $resource = Get-OcToolPermissionResource -ToolName $toolName -Arguments $arguments
+        if ((Get-OcPermissionDecision -Action $actionKey -Resource $resource) -ne 'allow') { return @{} }
+
+        $items += @{ id = [string]$call.id; name = $toolName; arguments = $arguments }
+    }
+
+    $moduleRoot = $script:ModuleRoot
+    if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
+    $projectRoot = Get-OcProjectRoot
+
+    $jobs = @()
+    try {
+        foreach ($item in $items) {
+            $powerShell = [powershell]::Create()
+            [void]$powerShell.AddScript({
+                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments)
+                    Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                    [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $AgentName })
+                    Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+                    $script:CurrentAgent = $AgentName
+                    Initialize-OcTools
+                    return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
+                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments)
+            $handle = $powerShell.BeginInvoke()
+            $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
+        }
+
+        foreach ($job in $jobs) {
+            try {
+                $output = $job.powerShell.EndInvoke($job.handle)
+            }
+            catch {
+                $output = "Tool '$($job.item.name)' failed: $($_.Exception.Message)"
+            }
+            if ($null -eq $output) {
+                $results[$job.item.id] = ''
+            }
+            else {
+                $results[$job.item.id] = (@($output) | ForEach-Object { [string]$_ }) -join "`n"
+            }
+        }
+    }
+    finally {
+        foreach ($job in $jobs) {
+            try { $job.powerShell.Dispose() } catch { }
+        }
+    }
+
+    return $results
 }

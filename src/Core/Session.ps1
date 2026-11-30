@@ -211,12 +211,16 @@ function Update-OcSessionTitle {
 }
 
 function Add-OcSessionUsage {
-    param([int]$InputTokens, [int]$OutputTokens)
+    param([int]$InputTokens, [int]$OutputTokens, [int]$CacheReadTokens = 0, [int]$CacheWriteTokens = 0)
 
     $session = Get-OcSession
-    if (-not $session.usage) { $session.usage = @{ input = 0; output = 0 } }
+    if (-not $session.usage) { $session.usage = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 } }
+    if ($null -eq $session.usage.cacheRead) { $session.usage.cacheRead = 0 }
+    if ($null -eq $session.usage.cacheWrite) { $session.usage.cacheWrite = 0 }
     $session.usage.input = [int]$session.usage.input + [Math]::Max(0, $InputTokens)
     $session.usage.output = [int]$session.usage.output + [Math]::Max(0, $OutputTokens)
+    $session.usage.cacheRead = [int]$session.usage.cacheRead + [Math]::Max(0, $CacheReadTokens)
+    $session.usage.cacheWrite = [int]$session.usage.cacheWrite + [Math]::Max(0, $CacheWriteTokens)
 }
 
 function Add-OcSnapshot {

@@ -9,15 +9,19 @@
 | 能力 | 说明 |
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
+| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\OpenCode-PS` 并生成 `opencode-ps` 启动器 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
 | Databricks | 复用 `databricks auth login` 的 OAuth 会话，自动取 token / 刷新 / 发现 endpoints |
-| 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、todo、子代理、skill、记忆、图片输入 |
+| 成本优化 | Anthropic prompt caching 三处断点；OpenAI/DeepSeek 自动前缀缓存命中统计 |
+| 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、**websearch**、**lint**、todo、子代理、skill、记忆、图片输入 |
+| 代码质量 | `lint` 工具优先 PSScriptAnalyzer，缺失时用 PS 语法解析；改完 `.ps1` 自动提示语法错误 |
 | 权限 | `allow / ask / deny` 通配符规则，编辑前 diff，命令确认，`-ReadOnly` |
-| 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/compact` |
-| 扩展 | MCP stdio、PowerShell 插件、SKILL.md、项目/全局记忆 |
-| 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd` |
+| 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/undo all`、`/compact` 结构化压缩 |
+| 工作流 | `/diff` 改动汇总、`/review` 评审子代理、`/commit` 生成 message 并提交 |
+| 扩展 | MCP stdio + Streamable HTTP、PowerShell 插件、SKILL.md、项目/全局记忆 |
+| 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd`、只读工具并行 |
 
 界面文案为英文，是为了让所有 `.ps1` 保持纯 ASCII，避免 Windows PowerShell 5.1 的 GBK 乱码；README 与文档为中文。
 
@@ -39,7 +43,13 @@ cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
 
 # 方式二：执行策略受限时
 powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
+
+# 方式三：安装到 %LOCALAPPDATA%\OpenCode-PS，生成 opencode-ps 启动器并（可选）加入 PATH
+.\install.ps1 -AddToPath
+opencode-ps
 ```
+
+`install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.opencode-ps`，卸载用 `.\install.ps1 -Uninstall`。
 
 首次使用需要配置一个 provider。两种方式：
 
@@ -217,7 +227,10 @@ databricks auth token --profile DEFAULT --output json
 | `/new` | 新会话 |
 | `/sessions` | 列出并恢复会话 |
 | `/compact` | 手动压缩上下文 |
-| `/undo` | 恢复最近一次文件修改 |
+| `/diff [path]` | 本会话改动文件 + `git status`/`git diff`（超长自动截断） |
+| `/review [path]` | 派 review 子代理评审改动或指定文件 |
+| `/commit [message]` | 生成/指定 commit message，确认后 `git add -A` 并提交 |
+| `/undo [all]` | 恢复最近一次文件修改；`/undo all` 回滚本会话全部快照 |
 | `/todo` | 查看 todo |
 | `/memory [list\|search\|get\|forget]` | 记忆管理 |
 | `/remember <text>` | 保存一条项目记忆 |
@@ -256,6 +269,8 @@ databricks auth token --profile DEFAULT --output json
 | `patch` | 一次应用多个精确替换，跨文件；全部校验通过后才写入 |
 | `git` | status/diff/log/show/branch/commit；commit 只提交已暂存内容 |
 | `webfetch` | 抓取 HTTP(S) 并转可读文本 |
+| `websearch` | 联网搜索：默认 DuckDuckGo，可切 Brave / Bing / SearXNG |
+| `lint` | PowerShell 静态检查：优先 PSScriptAnalyzer，缺失时内置语法解析 |
 | `todowrite` / `todoread` | 会话 todo |
 | `task` | 派发只读 `explore` 或 `review` 子代理 |
 | `tasks` | 并行运行最多 4 个只读子代理并汇总结果 |
@@ -271,8 +286,8 @@ databricks auth token --profile DEFAULT --output json
 
 默认：
 
-- `read` / `grep` / `glob` / `list` / `task` / `skill` / `memory` / `todo`：允许
-- `edit` / `write` / `bash` / `webfetch`：询问
+- `read` / `grep` / `glob` / `list` / `lint` / `task` / `skill` / `memory` / `todo`：允许
+- `edit` / `write` / `bash` / `webfetch` / `websearch`：询问
 - 项目外路径：询问
 
 配置示例：
@@ -314,8 +329,8 @@ CLI 开关：
 - `-Continue` 恢复当前项目最近会话
 - `-Session <id前缀>` 恢复指定会话
 - `/sessions` 列表选择
-- 每次 `write`/`edit` 前自动快照原文件；`/undo` 逐步恢复
-- 上下文超过模型窗口 85% 时：先裁剪旧工具输出，再用模型摘要旧对话；摘要失败则硬截断
+- 每次 `write`/`edit`/`patch` 前自动快照原文件；`/undo` 逐步恢复，`/undo all` 一次回滚全部
+- 上下文超过模型窗口 85% 时：先裁剪旧工具输出，再按固定五段（Goal / Decisions / Files changed / Commands and errors / Open tasks）摘要旧对话，并附加会话事实块（改动文件、todo、最近请求）；摘要失败则硬截断，但仍保留事实块
 - `/compact` 手动触发
 
 `bash` 对文件的副作用无法撤销，请用 git 或自行备份。
@@ -334,7 +349,7 @@ CLI 开关：
 
 ## MCP
 
-只支持 **stdio** MCP server。配置示例：
+支持 **stdio** 与 **Streamable HTTP** 两种 transport。配置示例：
 
 ```json
 {
@@ -344,18 +359,30 @@ CLI 开关：
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\work"],
       "timeout": 30000,
       "enabled": true
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer {env:MCP_TOKEN}" },
+      "timeout": 30000,
+      "enabled": true
     }
   }
 }
 ```
 
+- 有 `command` 走 stdio；有 `url`/`serverUrl` 或 `type: "http"` 走 Streamable HTTP
+- HTTP 支持 `application/json` 与 `text/event-stream` 两种响应，自动维护 `Mcp-Session-Id`
+- `headers` 支持 `{env:VAR}` 模板，密钥不必写进配置文件
 - 自动执行 `initialize` → `notifications/initialized` → `tools/list`
 - 工具名格式 `mcp__<server>__<tool>`
 - MCP 工具默认需要权限确认
 - 启动失败只警告，不阻塞主流程
 - `/mcp restart <name>` 重启
 
-MCP server 是外部进程，请只配置可信来源。
+老式 HTTP+SSE（`GET /sse` 取 endpoint 的旧协议）不支持，请把 `url` 指向服务端的 streamable HTTP 端点（常见为 `/mcp`）。
+
+MCP server 是外部进程或远程服务，请只配置可信来源。
 
 ## 插件
 
@@ -473,9 +500,12 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             58 项单元/集成测试
+  run-tests.ps1             69 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
+  mock-mcp-http.ps1         MCP Streamable HTTP mock
+install.ps1                 一键安装脚本
+.github/workflows/ci.yml    GitHub Actions（PS 5.1 必过、PS 7 观测）
 opencode.example.json       配置示例
 docs/superpowers/           设计规格与实现计划
 ```
@@ -508,26 +538,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - JSONC、配置合并、opencode.json 兼容、provider 规范化
 - UTF-8/UTF-16/GBK 读取与保留写回
 - SSE 流式、tool_calls 分片、Anthropic 事件、500 重试
+- Anthropic prompt caching 断点与缓存 token 统计
 - Databricks CLI token 解析、endpoint 发现、env 模式调用
-- 工具读写/编辑/glob/grep/bash/todo
+- 工具读写/编辑/glob/grep/bash/todo/lint
+- websearch：DuckDuckGo 解析、结果格式化、后端校验与权限映射
+- lint：语法检查、编辑后自动提示
+- 工作流：`/diff`、`/commit` 辅助函数、`/undo all`
 - 权限规则、会话保存/恢复/undo
 - 交互式 provider 向导（自定义 provider、密钥存储、模型选择）
 - 安全：DPAPI 密钥、敏感文件保护、大输出落盘
 - 模型选择器、Provider 连接测试、首启向导
 - 多文件 patch、结构化 Git 工具
 - 自定义 Markdown 命令、review 子代理
-- 并行子代理、图片附件
-- 记忆、Skill、插件、子代理、MCP
+- 并行子代理、只读工具并行、图片附件
+- 结构化压缩事实块
+- 记忆、Skill、插件、子代理、MCP（stdio + Streamable HTTP，JSON 与 SSE 响应）
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
 ## 已知限制
 
 - 不做全屏 TUI（alt-screen），使用滚动式 REPL，保证复制/粘贴、IME 和 PS 5.1 兼容
-- 不支持 LSP 诊断、websearch、worktree、JS 插件、Code Mode、浏览器集成
-- MCP 仅 stdio，不支持 HTTP/SSE transport
+- 不支持 LSP 诊断、worktree、JS 插件、Code Mode、浏览器集成
+- MCP 支持 stdio 与 Streamable HTTP；不支持老式 HTTP+SSE（`GET /sse` 端点）
 - `bash` 工具运行在干净 runspace，不继承你当前会话的函数/别名；交互式程序（如 `git rebase -i`、`vim`）不支持
-- 工具输出会截断，完整输出未落盘
-- 不做自动 git commit
+- 工具输出超限会截断，完整内容写入 `%USERPROFILE%\.opencode-ps\outputs\`（保留 7 天或最多 200 个文件）
+- 只读工具（read / grep / glob / list / lint）可并行执行，其余工具仍串行；有插件或 `-Json` 时全部串行
+- 不做自动 git commit；`/commit` 默认要你确认，`-Yes` 时自动确认并提交
 - 插件、MCP server 都是受信任代码，默认只自动加载全局插件
 
 ## 安全

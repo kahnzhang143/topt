@@ -206,7 +206,7 @@ function Invoke-OcOpenAiChat {
         Text        = New-Object System.Text.StringBuilder
         Reasoning   = New-Object System.Text.StringBuilder
         ToolCalls   = @{}
-        Usage       = @{ input = 0; output = 0 }
+        Usage       = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 }
         FinishReason = $null
     }
 
@@ -241,6 +241,13 @@ function Invoke-OcOpenAiChat {
             if ($inputTokens -gt 0 -or $outputTokens -gt 0) {
                 $state.Usage.input = $inputTokens
                 $state.Usage.output = $outputTokens
+            }
+            # OpenAI-compatible providers report automatic prefix cache hits here.
+            if ($chunk.usage.prompt_tokens_details -and $null -ne $chunk.usage.prompt_tokens_details.cached_tokens) {
+                $state.Usage.cacheRead = [int]$chunk.usage.prompt_tokens_details.cached_tokens
+            }
+            elseif ($null -ne $chunk.usage.prompt_cache_hit_tokens) {
+                $state.Usage.cacheRead = [int]$chunk.usage.prompt_cache_hit_tokens
             }
         }
 
@@ -456,6 +463,33 @@ function Get-OcAnthropicMessagesUrl {
     return "$base/v1/messages"
 }
 
+function Test-OcPromptCacheEnabled {
+    param($Provider, $Model, $Options)
+
+    # Explicit override wins, then model, then provider. Prompt caching is on by default.
+    if ($Options -and $Options.ContainsKey('PromptCache') -and $null -ne $Options.PromptCache) {
+        return (ConvertTo-OcBool -Value $Options.PromptCache -Default $true)
+    }
+    if ($null -ne $Model -and $null -ne $Model.cache) {
+        return (ConvertTo-OcBool -Value $Model.cache -Default $true)
+    }
+    if ($null -ne $Provider -and $null -ne $Provider.cache) {
+        return (ConvertTo-OcBool -Value $Provider.cache -Default $true)
+    }
+    return $true
+}
+
+function Add-OcAnthropicCacheBreakpoint {
+    param($Block)
+
+    # Anthropic rejects cache breakpoints on empty text blocks.
+    if ($null -eq $Block) { return $null }
+    if ($Block -isnot [System.Collections.IDictionary]) { return $Block }
+    if ([string]$Block.type -eq 'text' -and [string]::IsNullOrEmpty([string]$Block.text)) { return $Block }
+    $Block['cache_control'] = @{ type = 'ephemeral' }
+    return $Block
+}
+
 function Invoke-OcAnthropicChat {
     param(
         $Provider,
@@ -476,6 +510,7 @@ function Invoke-OcAnthropicChat {
     $url = Get-OcAnthropicMessagesUrl -Provider $Provider
     $payload = ConvertTo-OcAnthropicPayload -Messages $Messages
     $wireTools = @(ConvertTo-OcAnthropicTools -Tools $Tools)
+    $cacheEnabled = Test-OcPromptCacheEnabled -Provider $Provider -Model $Model -Options $Options
 
     $body = @{
         model      = [string]$Model.modelID
@@ -483,9 +518,34 @@ function Invoke-OcAnthropicChat {
         messages   = $payload.messages
         stream     = $true
     }
-    if ($payload.system) { $body.system = $payload.system }
+
+    # Three breakpoints (system, tools, latest turn) let Anthropic reuse the whole prefix.
+    if ($payload.system) {
+        if ($cacheEnabled) {
+            $body.system = @(@{
+                    type          = 'text'
+                    text          = [string]$payload.system
+                    cache_control = @{ type = 'ephemeral' }
+                })
+        }
+        else {
+            $body.system = $payload.system
+        }
+    }
     if ($wireTools.Count -gt 0 -and $Model.tools -ne $false) {
+        if ($cacheEnabled) {
+            Add-OcAnthropicCacheBreakpoint -Block $wireTools[$wireTools.Count - 1] | Out-Null
+        }
         $body.tools = $wireTools
+    }
+    if ($cacheEnabled) {
+        $messageList = @($body.messages)
+        if ($messageList.Count -gt 0) {
+            $lastBlocks = @($messageList[$messageList.Count - 1].content)
+            if ($lastBlocks.Count -gt 0) {
+                Add-OcAnthropicCacheBreakpoint -Block $lastBlocks[$lastBlocks.Count - 1] | Out-Null
+            }
+        }
     }
 
     $temperature = $Model.temperature
@@ -512,7 +572,7 @@ function Invoke-OcAnthropicChat {
         Text         = New-Object System.Text.StringBuilder
         Reasoning    = New-Object System.Text.StringBuilder
         ToolCalls    = @{}
-        Usage        = @{ input = 0; output = 0 }
+        Usage        = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 }
         FinishReason = $null
     }
 
@@ -534,8 +594,17 @@ function Invoke-OcAnthropicChat {
 
         switch ($type) {
             'message_start' {
-                if ($chunk.message -and $chunk.message.usage -and $null -ne $chunk.message.usage.input_tokens) {
-                    $state.Usage.input = [int]$chunk.message.usage.input_tokens
+                if ($chunk.message -and $chunk.message.usage) {
+                    $startUsage = $chunk.message.usage
+                    if ($null -ne $startUsage.input_tokens) {
+                        $state.Usage.input = [int]$startUsage.input_tokens
+                    }
+                    if ($null -ne $startUsage.cache_read_input_tokens) {
+                        $state.Usage.cacheRead = [int]$startUsage.cache_read_input_tokens
+                    }
+                    if ($null -ne $startUsage.cache_creation_input_tokens) {
+                        $state.Usage.cacheWrite = [int]$startUsage.cache_creation_input_tokens
+                    }
                 }
             }
             'content_block_start' {

@@ -275,6 +275,27 @@ function Register-OcBuiltinTools {
         required = @('url')
     } -Handler { param($a) Invoke-OcWebFetchTool -Arguments $a }
 
+    Register-OcTool -Name 'websearch' -Description 'Search the web and return ranked titles, URLs and snippets. Backend defaults to config search.provider (duckduckgo, brave, bing or searxng).' -Permission 'websearch' -Parameters @{
+        type = 'object'
+        properties = @{
+            query   = @{ type = 'string'; description = 'Search query.' }
+            count   = @{ type = 'integer'; description = 'Maximum results (default 8, max 20).' }
+            backend = @{ type = 'string'; enum = @('duckduckgo', 'brave', 'bing', 'searxng'); description = 'Override the configured backend.' }
+        }
+        required = @('query')
+    } -Resource { param($a) [string]$a.query } -Handler { param($a) Invoke-OcWebSearchTool -Arguments $a }
+
+    Register-OcTool -Name 'lint' -Description 'Lint PowerShell scripts: uses PSScriptAnalyzer when installed, otherwise a fast built-in syntax check. Call it after editing .ps1 files.' -Permission 'lint' -Parameters @{
+        type = 'object'
+        properties = @{
+            path     = @{ type = 'string'; description = 'File or directory to lint (default: project root).' }
+            severity = @{ type = 'string'; description = 'Comma separated severities for PSScriptAnalyzer: Error, Warning, Information.' }
+            analyzer = @{ type = 'boolean'; description = 'Set false to force the built-in syntax check.' }
+            limit    = @{ type = 'integer'; description = 'Maximum findings (default 100).' }
+        }
+        required = @()
+    } -Handler { param($a) Invoke-OcLintTool -Arguments $a }
+
     Register-OcTool -Name 'git' -Description 'Inspect git status, diff, log, show or branch, and commit staged changes. This tool does not run git add.' -Permission 'git' -Parameters @{
         type = 'object'
         properties = @{
@@ -520,7 +541,10 @@ function Invoke-OcWriteTool {
     Write-OcTextFile -Path $path -Text $content -Encoding $encoding -HasBom $hasBom
     $relative = Format-OcPath -Path $path -Root $projectRoot
     $lineCount = @($content -split "`r?`n").Count
-    return "Wrote $relative ($($content.Length) chars, $lineCount lines)."
+    $result = "Wrote $relative ($($content.Length) chars, $lineCount lines)."
+    $hint = Get-OcLintHint -Path $path
+    if ($hint) { $result += "`n$hint" }
+    return $result
 }
 
 function Invoke-OcEditTool {
@@ -576,7 +600,10 @@ function Invoke-OcEditTool {
         $lines += ($prefix + $line.Text)
     }
     $relative = Format-OcPath -Path $path -Root $projectRoot
-    return ("Edited $relative ($($occurrences.Count) replacement(s)).`n" + ($lines -join "`n"))
+    $result = ("Edited $relative ($($occurrences.Count) replacement(s)).`n" + ($lines -join "`n"))
+    $hint = Get-OcLintHint -Path $path
+    if ($hint) { $result += "`n$hint" }
+    return $result
 }
 
 function Invoke-OcListTool {
@@ -830,6 +857,367 @@ function Invoke-OcWebFetchTool {
     return $text
 }
 
+function Get-OcSearchApiKey {
+    param($Search)
+
+    $value = $null
+    if ($Search -and $Search.apiKey) { $value = [string]$Search.apiKey }
+    if (-not $value) {
+        foreach ($name in @('OPENCODE_PS_SEARCH_API_KEY', 'BRAVE_API_KEY', 'BING_API_KEY')) {
+            $envValue = [Environment]::GetEnvironmentVariable($name)
+            if ($envValue) { $value = $envValue; break }
+        }
+    }
+    if (-not $value) { return $null }
+    $expanded = Expand-OcEnvTemplate -Value $value
+    if ([string]::IsNullOrWhiteSpace($expanded)) { return $null }
+    return $expanded
+}
+
+function Invoke-OcSearchRequest {
+    param([string]$Url, $Headers = @{}, [int]$Timeout = 30)
+
+    $result = Invoke-OcHttp -Method 'GET' -Url $Url -Headers $Headers -HeaderTimeout $Timeout
+    $response = $result.Response
+    try {
+        $status = [int]$response.StatusCode
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+    finally {
+        $response.Dispose()
+        if ($result.Request) { $result.Request.Dispose() }
+        if ($result.Linked) { $result.Linked.Dispose() }
+    }
+    if ($status -ge 400) { throw "Search backend returned HTTP $status" }
+    return $text
+}
+
+function ConvertFrom-OcDuckDuckGoUrl {
+    param([string]$Url)
+
+    $candidate = [string]$Url
+    if ($candidate.StartsWith('//')) { $candidate = 'https:' + $candidate }
+    if ($candidate -match 'uddg=([^&]+)') {
+        try { return [System.Uri]::UnescapeDataString($Matches[1]) } catch { return $candidate }
+    }
+    return $candidate
+}
+
+function ConvertFrom-OcDuckDuckGoHtml {
+    param([string]$Html, [int]$Count = 8)
+
+    $results = @()
+    if ([string]::IsNullOrEmpty($Html)) { return $results }
+
+    # Each result has a result__a link, usually followed by a result__snippet block.
+    $matches = [regex]::Matches($Html, '(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="(?<url>[^"]+)"[^>]*>(?<title>.*?)</a>')
+    foreach ($match in $matches) {
+        if ($results.Count -ge $Count) { break }
+        $title = Convert-OcHtmlToText -Html $match.Groups['title'].Value
+        $url = ConvertFrom-OcDuckDuckGoUrl -Url $match.Groups['url'].Value
+        if (-not $title -or -not $url) { continue }
+
+        $snippet = ''
+        $tailStart = $match.Index + $match.Length
+        if ($tailStart -lt $Html.Length) {
+            $tail = $Html.Substring($tailStart)
+            $snippetMatch = [regex]::Match($tail, '(?is)<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(?<text>.*?)</(?:a|div)>')
+            if ($snippetMatch.Success) {
+                $snippet = Convert-OcHtmlToText -Html $snippetMatch.Groups['text'].Value
+            }
+        }
+        $results += @{ title = $title; url = $url; snippet = $snippet }
+    }
+    return $results
+}
+
+function Invoke-OcDuckDuckGoSearch {
+    param([string]$Query, [int]$Count)
+
+    $encoded = [System.Uri]::EscapeDataString($Query)
+    $headers = @{
+        'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        'Accept'     = 'text/html,application/xhtml+xml'
+    }
+    $html = Invoke-OcSearchRequest -Url "https://html.duckduckgo.com/html/?q=$encoded" -Headers $headers
+    return ConvertFrom-OcDuckDuckGoHtml -Html $html -Count $Count
+}
+
+function Invoke-OcBraveSearch {
+    param([string]$Query, [int]$Count, $Search)
+
+    $key = Get-OcSearchApiKey -Search $Search
+    if (-not $key) { throw 'Brave search needs an API key. Set search.apiKey or BRAVE_API_KEY.' }
+    $encoded = [System.Uri]::EscapeDataString($Query)
+    $headers = @{ 'Accept' = 'application/json'; 'X-Subscription-Token' = $key }
+    $text = Invoke-OcSearchRequest -Url "https://api.search.brave.com/res/v1/web/search?q=$encoded&count=$Count" -Headers $headers
+    $json = ConvertFrom-Json -InputObject $text
+    $results = @()
+    foreach ($item in @($json.web.results)) {
+        if ($null -eq $item) { continue }
+        $results += @{ title = [string]$item.title; url = [string]$item.url; snippet = [string]$item.description }
+    }
+    return $results
+}
+
+function Invoke-OcBingSearch {
+    param([string]$Query, [int]$Count, $Search)
+
+    $key = Get-OcSearchApiKey -Search $Search
+    if (-not $key) { throw 'Bing search needs an API key. Set search.apiKey or BING_API_KEY.' }
+    $encoded = [System.Uri]::EscapeDataString($Query)
+    $headers = @{ 'Accept' = 'application/json'; 'Ocp-Apim-Subscription-Key' = $key }
+    $text = Invoke-OcSearchRequest -Url "https://api.bing.microsoft.com/v7.0/search?q=$encoded&count=$Count" -Headers $headers
+    $json = ConvertFrom-Json -InputObject $text
+    $results = @()
+    foreach ($item in @($json.webPages.value)) {
+        if ($null -eq $item) { continue }
+        $results += @{ title = [string]$item.name; url = [string]$item.url; snippet = [string]$item.snippet }
+    }
+    return $results
+}
+
+function Invoke-OcSearxngSearch {
+    param([string]$Query, [int]$Count, $Search)
+
+    $base = $null
+    if ($Search) { $base = [string]$Search.baseURL }
+    if (-not $base) { throw 'SearxNG needs search.baseURL, for example http://127.0.0.1:8080.' }
+    $base = $base.TrimEnd('/')
+    $encoded = [System.Uri]::EscapeDataString($Query)
+    $headers = @{ 'Accept' = 'application/json' }
+    $text = Invoke-OcSearchRequest -Url "$base/search?q=$encoded&format=json" -Headers $headers
+    $json = ConvertFrom-Json -InputObject $text
+    $results = @()
+    foreach ($item in @($json.results)) {
+        if ($null -eq $item) { continue }
+        $results += @{ title = [string]$item.title; url = [string]$item.url; snippet = [string]$item.content }
+    }
+    return $results
+}
+
+function Format-OcSearchResults {
+    param($Results, [string]$Query, [string]$Backend, [int]$Count = 8)
+
+    $list = @($Results)
+    if ($list.Count -eq 0) {
+        return "No web results for '$Query' via $Backend. Try another query or backend."
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add("Web results for '$Query' via $Backend ($($list.Count)):")
+    $index = 0
+    foreach ($item in $list) {
+        $index++
+        if ($index -gt $Count) { break }
+        [void]$lines.Add('')
+        [void]$lines.Add("$index. " + $item.title)
+        [void]$lines.Add('   ' + $item.url)
+        if ($item.snippet) {
+            [void]$lines.Add('   ' + (($item.snippet -replace '\s+', ' ').Trim()))
+        }
+    }
+    return ($lines -join "`n")
+}
+
+function Invoke-OcWebSearchTool {
+    param($Arguments)
+
+    $query = [string]$Arguments.query
+    if ([string]::IsNullOrWhiteSpace($query)) { throw 'query is required' }
+
+    $config = Get-OcConfig
+    $search = @{}
+    if ($config.search -is [System.Collections.IDictionary]) { $search = $config.search }
+
+    $count = 8
+    if ($search.maxResults) { $count = [int]$search.maxResults }
+    if ($null -ne $Arguments.count) { $count = [int]$Arguments.count }
+    if ($count -le 0) { $count = 8 }
+    if ($count -gt 20) { $count = 20 }
+
+    $backend = 'duckduckgo'
+    if ($search.provider) { $backend = [string]$search.provider }
+    if ($Arguments.backend) { $backend = [string]$Arguments.backend }
+    $backend = $backend.ToLowerInvariant()
+
+    switch ($backend) {
+        'brave' { $results = @(Invoke-OcBraveSearch -Query $query -Count $count -Search $search) }
+        'bing' { $results = @(Invoke-OcBingSearch -Query $query -Count $count -Search $search) }
+        'searxng' { $results = @(Invoke-OcSearxngSearch -Query $query -Count $count -Search $search) }
+        'duckduckgo' { $results = @(Invoke-OcDuckDuckGoSearch -Query $query -Count $count) }
+        default { throw "Unknown search backend '$backend'. Use duckduckgo, brave, bing or searxng." }
+    }
+
+    return (Format-OcSearchResults -Results $results -Query $query -Backend $backend -Count $count)
+}
+
+function Test-OcPowerShellFile {
+    param([string]$Path)
+
+    $extension = [System.IO.Path]::GetExtension($Path)
+    return ($extension -in @('.ps1', '.psm1', '.psd1'))
+}
+
+function Get-OcPowerShellSyntaxErrors {
+    param([string]$Text, [string]$Label = '')
+
+    $messages = @()
+    $parseErrors = $null
+    try {
+        $null = [System.Management.Automation.PSParser]::Tokenize($Text, [ref]$parseErrors)
+    }
+    catch {
+        return @($_.Exception.Message)
+    }
+
+    foreach ($parseError in @($parseErrors)) {
+        if ($null -eq $parseError) { continue }
+        $message = [string]$parseError.Message
+        $line = 0
+        if ($parseError.Token) { $line = [int]$parseError.Token.StartLine }
+        if ($Label) { $messages += ('{0}:{1}: {2}' -f $Label, $line, $message) }
+        else { $messages += ('line {0}: {1}' -f $line, $message) }
+    }
+    return $messages
+}
+
+function Get-OcScriptAnalyzerAvailability {
+    $existing = Get-Variable -Name 'ScriptAnalyzerAvailability' -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) { return [bool]$existing.Value }
+
+    $modules = @(Get-Module -ListAvailable -Name 'PSScriptAnalyzer' -ErrorAction SilentlyContinue)
+    $available = $modules.Count -gt 0
+    Set-Variable -Name 'ScriptAnalyzerAvailability' -Value $available -Scope Script
+    return $available
+}
+
+function Invoke-OcScriptAnalyzer {
+    param([string]$Path, [string[]]$Severity, [int]$Limit)
+
+    Import-Module PSScriptAnalyzer -ErrorAction Stop
+    $findings = @(Invoke-ScriptAnalyzer -Path $Path -Severity $Severity -ErrorAction Stop)
+    $lines = @()
+    foreach ($finding in $findings) {
+        if ($lines.Count -ge $Limit) { break }
+        $lines += ('{0}:{1}: [{2}] {3} ({4})' -f $finding.ScriptName, $finding.Line, $finding.Severity, $finding.Message, $finding.RuleName)
+    }
+    return @{
+        Count = $findings.Count
+        Lines = $lines
+    }
+}
+
+function Get-OcSyntaxCheckLines {
+    param([string]$Target, [int]$Limit)
+
+    $files = @()
+    if (Test-Path -LiteralPath $Target -PathType Container) {
+        $root = $Target
+        $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.ps1', '*.psm1' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '\\\.git\\' } |
+                Select-Object -First 500)
+    }
+    else {
+        $files = @(Get-Item -LiteralPath $Target)
+    }
+
+    $lines = @()
+    $count = 0
+    $projectRoot = Get-OcProjectRoot
+    foreach ($file in $files) {
+        $label = Format-OcPath -Path $file.FullName -Root $projectRoot
+        $info = Read-OcTextFile -Path $file.FullName
+        foreach ($error in @(Get-OcPowerShellSyntaxErrors -Text $info.Text -Label $label)) {
+            $count++
+            if ($lines.Count -lt $Limit) { $lines += $error }
+        }
+    }
+    return @{
+        Count = $count
+        Lines = $lines
+    }
+}
+
+function Invoke-OcLintTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $target = $projectRoot
+    if ($Arguments.path) { $target = Resolve-OcPath -Path ([string]$Arguments.path) -Base $projectRoot }
+    Assert-OcExternalPath -Path $target
+    if (-not (Test-Path -LiteralPath $target)) { throw "Path not found: $target" }
+
+    $limit = 100
+    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
+    if ($limit -le 0) { $limit = 100 }
+
+    $useAnalyzer = $true
+    if ($null -ne $Arguments.analyzer) { $useAnalyzer = ConvertTo-OcBool -Value $Arguments.analyzer -Default $true }
+    $severity = @('Error', 'Warning')
+    if ($Arguments.severity) {
+        $parsed = @(([string]$Arguments.severity) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($parsed.Count -gt 0) { $severity = $parsed }
+    }
+
+    $relative = Format-OcPath -Path $target -Root $projectRoot
+    $engine = 'syntax'
+    $result = $null
+
+    if ($useAnalyzer -and (Get-OcScriptAnalyzerAvailability)) {
+        try {
+            $result = Invoke-OcScriptAnalyzer -Path $target -Severity $severity -Limit $limit
+            $engine = 'PSScriptAnalyzer'
+        }
+        catch {
+            $result = $null
+        }
+    }
+    if ($null -eq $result) {
+        $result = Get-OcSyntaxCheckLines -Target $target -Limit $limit
+    }
+
+    $header = 'Lint {0} ({1}): {2} problem(s)' -f $relative, $engine, $result.Count
+    if ($result.Count -eq 0) {
+        if ($engine -eq 'syntax') {
+            return ('Lint {0} (syntax check): no problems. Install PSScriptAnalyzer for rule-based findings.' -f $relative)
+        }
+        return ($header + "`n(no findings)")
+    }
+
+    $lines = @($header)
+    foreach ($line in $result.Lines) { $lines += ('  ' + $line) }
+    if ($result.Count -gt $result.Lines.Count) {
+        $lines += ('  ... ' + ($result.Count - $result.Lines.Count) + ' more')
+    }
+    return ($lines -join "`n")
+}
+
+function Get-OcLintHint {
+    param([string]$Path)
+
+    $config = Get-OcConfig
+    if ($config.options -and $null -ne $config.options.autoLint -and -not (ConvertTo-OcBool -Value $config.options.autoLint -Default $true)) {
+        return ''
+    }
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    if (-not (Test-OcPowerShellFile -Path $Path)) { return '' }
+
+    $info = Read-OcTextFile -Path $Path
+    $relative = Format-OcPath -Path $Path -Root (Get-OcProjectRoot)
+    $errors = @(Get-OcPowerShellSyntaxErrors -Text $info.Text -Label $relative)
+    if ($errors.Count -eq 0) { return '' }
+
+    $lines = @("Syntax check found $($errors.Count) problem(s) in ${relative}:")
+    $shown = 0
+    foreach ($error in $errors) {
+        if ($shown -ge 5) { $lines += '  ...'; break }
+        $lines += ('  ' + $error)
+        $shown++
+    }
+    return ($lines -join "`n")
+}
+
 function Invoke-OcTodoWriteTool {
     param($Arguments)
 
@@ -1065,6 +1453,16 @@ function Invoke-OcPatchTool {
             elseif ($line.Type -eq '-') { $prefix = '- ' }
             $lines += ($prefix + $line.Text)
         }
+    }
+
+    $hints = @()
+    foreach ($path in $order) {
+        $hint = Get-OcLintHint -Path $path
+        if ($hint) { $hints += $hint }
+    }
+    if ($hints.Count -gt 0) {
+        $lines += ''
+        $lines += $hints
     }
     return ($lines -join "`n")
 }

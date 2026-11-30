@@ -113,7 +113,21 @@
     "todoread": "allow",
     "question": "allow"
   },
-  "mcp": {},
+  "mcp": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "timeout": 30000,
+      "enabled": false
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer {env:MCP_TOKEN}" },
+      "timeout": 30000,
+      "enabled": false
+    }
+  },
   "plugins": [],
   "skills": {
     "paths": []
@@ -143,6 +157,12 @@
     "showUsage": true,
     "showThinking": true
   },
+  "search": {
+    "provider": "duckduckgo",
+    "apiKey": null,
+    "baseURL": null,
+    "maxResults": 8
+  },
   "options": {
     "maxSteps": 40,
     "temperature": 0.2,
@@ -151,6 +171,7 @@
     "maxToolOutput": 50000,
     "undo": true,
     "maxSubagentSteps": 15,
-    "compactionThreshold": 0.85
+    "compactionThreshold": 0.85,
+    "autoLint": true
   }
 }

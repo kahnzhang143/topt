@@ -196,6 +196,7 @@ function Write-OcStatusLine {
         [double]$Seconds,
         [int]$InputTokens,
         [int]$OutputTokens,
+        [int]$CacheReadTokens = 0,
         [string]$SessionId
     )
 
@@ -208,6 +209,10 @@ function Write-OcStatusLine {
     if ($Seconds -gt 0) { $parts += (Format-OcDuration -Seconds $Seconds) }
     if ($InputTokens -gt 0 -or $OutputTokens -gt 0) {
         $parts += ('tok {0}/{1}' -f $InputTokens, $OutputTokens)
+    }
+    if ($CacheReadTokens -gt 0 -and $InputTokens -gt 0) {
+        $percent = [Math]::Min(100, [Math]::Round(($CacheReadTokens / [double]($InputTokens + $CacheReadTokens)) * 100))
+        $parts += ('cache {0}%' -f $percent)
     }
     if ($SessionId) { $parts += $SessionId }
 

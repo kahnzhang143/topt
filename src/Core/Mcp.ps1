@@ -33,12 +33,132 @@ function Send-OcMcpRaw {
     $Server.Process.StandardInput.Flush()
 }
 
+function Read-OcMcpSseResult {
+    param($Response, [int]$RequestId, $Server)
+
+    $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+    try {
+        $dataLines = New-Object System.Collections.Generic.List[string]
+        $deadline = (Get-Date).AddMilliseconds([Math]::Max(1000, [int]$Server.Timeout))
+
+        while ((Get-Date) -lt $deadline) {
+            $readTask = $reader.ReadLineAsync()
+            $remaining = [int][Math]::Max(500, ($deadline - (Get-Date)).TotalMilliseconds)
+            if (-not $readTask.Wait($remaining)) {
+                throw "MCP '$($Server.Name)' timed out waiting for the SSE response."
+            }
+            $line = $readTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { break }
+
+            if ($line.Length -eq 0) {
+                if ($dataLines.Count -eq 0) { continue }
+                $payload = ($dataLines -join "`n")
+                $dataLines.Clear()
+                $message = $null
+                try { $message = ConvertFrom-OcJsonc -Text $payload } catch { $message = $null }
+                if ($null -eq $message) { continue }
+                if ($null -eq $message.id) { continue }
+                if ([string]$message.id -ne [string]$RequestId) { continue }
+                if ($message.error) {
+                    $errorMessage = 'MCP error'
+                    if ($message.error.message) { $errorMessage = [string]$message.error.message }
+                    throw "MCP '$($Server.Name)' request failed: $errorMessage"
+                }
+                return $message.result
+            }
+            if ($line.StartsWith('data:')) {
+                $dataLines.Add($line.Substring(5).TrimStart())
+            }
+        }
+        throw "MCP '$($Server.Name)' SSE stream ended without a matching response."
+    }
+    finally {
+        $reader.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Send-OcMcpHttpRequest {
+    param(
+        $Server,
+        [string]$Method,
+        $Params = @{},
+        [switch]$Notification
+    )
+
+    $request = @{
+        jsonrpc = '2.0'
+        method  = $Method
+    }
+    $requestId = $null
+    if (-not $Notification) {
+        $requestId = $Server.NextId
+        $Server.NextId = [int]$Server.NextId + 1
+        $request.id = $requestId
+    }
+    if ($null -ne $Params) { $request.params = $Params }
+
+    $headers = @{
+        'Accept'       = 'application/json, text/event-stream'
+        'Content-Type' = 'application/json'
+    }
+    foreach ($key in @($Server.Headers).Keys) { $headers[$key] = $Server.Headers[$key] }
+    if ($Server.SessionId) { $headers['Mcp-Session-Id'] = $Server.SessionId }
+
+    $timeoutSeconds = [int][Math]::Max(5, [Math]::Ceiling([int]$Server.Timeout / 1000))
+    $result = Invoke-OcHttp -Method 'POST' -Url $Server.Url -Headers $headers -Body (ConvertTo-OcJson -InputObject $request) `
+        -HeaderTimeout $timeoutSeconds
+    $response = $result.Response
+
+    try {
+        if ($response.Headers.Contains('Mcp-Session-Id')) {
+            $values = @($response.Headers.GetValues('Mcp-Session-Id'))
+            if ($values.Count -gt 0) { $Server.SessionId = [string]$values[0] }
+        }
+
+        $mediaType = ''
+        if ($response.Content.Headers.ContentType -and $response.Content.Headers.ContentType.MediaType) {
+            $mediaType = [string]$response.Content.Headers.ContentType.MediaType
+        }
+
+        if ($Notification) { return $null }
+
+        if ($mediaType -match 'text/event-stream') {
+            return Read-OcMcpSseResult -Response $response -RequestId ([int]$requestId) -Server $Server
+        }
+
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            throw "MCP '$($Server.Name)' $Method returned an empty response."
+        }
+        $message = ConvertFrom-OcJsonc -Text $text
+        if ($null -eq $message) { throw "MCP '$($Server.Name)' $Method returned invalid JSON." }
+        if ($message.error) {
+            $errorMessage = 'MCP error'
+            if ($message.error.message) { $errorMessage = [string]$message.error.message }
+            throw "MCP '$($Server.Name)' $Method failed: $errorMessage"
+        }
+        return $message.result
+    }
+    finally {
+        $response.Dispose()
+        if ($result.Request) { $result.Request.Dispose() }
+        if ($result.Linked) { $result.Linked.Dispose() }
+    }
+}
+
 function Send-OcMcpRequest {
     param(
         $Server,
         [string]$Method,
-        $Params = @{}
+        $Params = @{},
+        [switch]$Notification
     )
+
+    if ($Server.Transport -eq 'http') {
+        return Send-OcMcpHttpRequest -Server $Server -Method $Method -Params $Params -Notification:$Notification
+    }
 
     $id = $Server.NextId
     $Server.NextId = [int]$Server.NextId + 1
@@ -96,6 +216,75 @@ function ConvertTo-OcMcpToolName {
     return "mcp__${safeServer}__${safeTool}"
 }
 
+function Register-OcMcpToolSet {
+    param($Server, [string]$Name, $Tools)
+
+    foreach ($tool in @($Tools)) {
+        if ($null -eq $tool) { continue }
+        if (-not $tool.name) { continue }
+        $toolName = ConvertTo-OcMcpToolName -ServerName $Name -ToolName ([string]$tool.name)
+        $parameters = $tool.inputSchema
+        if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }
+        $description = [string]$tool.description
+        if (-not $description) { $description = "$($tool.name) (MCP server $Name)" }
+
+        $serverName = $Name
+        $mcpToolName = [string]$tool.name
+        $handler = {
+            param($arguments)
+            Invoke-OcMcpTool -ServerName $serverName -ToolName $mcpToolName -Arguments $arguments
+        }.GetNewClosure()
+
+        Register-OcTool -Name $toolName -Description ("[MCP:$Name] " + $description) `
+            -Parameters $parameters -Handler $handler -Permission $toolName -Source 'mcp'
+        $Server.Tools += $toolName
+    }
+}
+
+function Start-OcMcpHttpServer {
+    param([string]$Name, $Config)
+
+    $url = [string]$Config.url
+    if (-not $url) { $url = [string]$Config.serverUrl }
+    if (-not $url) { throw "MCP server '$Name' is missing url." }
+    if ($url -notmatch '^https?://') { throw "MCP server '$Name' url must start with http:// or https://." }
+
+    $headers = @{}
+    if ($Config.headers -is [System.Collections.IDictionary]) {
+        foreach ($key in $Config.headers.Keys) {
+            $headers[[string]$key] = (Expand-OcEnvTemplate -Value ([string]$Config.headers[$key]))
+        }
+    }
+
+    $server = @{
+        Name      = $Name
+        Transport = 'http'
+        Url       = $url
+        Headers   = $headers
+        SessionId = $null
+        NextId    = 1
+        Timeout   = (Get-OcMcpTimeout -Config $Config)
+        Tools     = @()
+        Process   = $null
+    }
+
+    [void](Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{
+            protocolVersion = '2025-03-26'
+            capabilities    = @{}
+            clientInfo      = @{ name = 'opencode-ps'; version = $script:OcVersion }
+        })
+    [void](Send-OcMcpRequest -Server $server -Method 'notifications/initialized' -Params $null -Notification)
+
+    $toolsResult = Send-OcMcpRequest -Server $server -Method 'tools/list' -Params @{}
+    $tools = @()
+    if ($toolsResult -and $toolsResult.tools) { $tools = @($toolsResult.tools) }
+    Register-OcMcpToolSet -Server $server -Name $Name -Tools $tools
+
+    $script:McpServers[$Name] = $server
+    Write-OcLog -Level 'INFO' -Message "MCP $Name connected over http ($($server.Tools.Count) tools)"
+    return $server
+}
+
 function Start-OcMcpServer {
     param(
         [string]$Name,
@@ -104,6 +293,16 @@ function Start-OcMcpServer {
 
     if ($null -eq $Config) { throw "MCP server '$Name' has no configuration." }
     if ($Config.enabled -eq $false) { return $null }
+
+    $transport = 'stdio'
+    if ($Config.type) { $transport = ([string]$Config.type).ToLowerInvariant() }
+    if ($Config.url -or $Config.serverUrl) { $transport = 'http' }
+    if ($transport -eq 'sse') {
+        throw "MCP server '$Name' uses the legacy SSE transport, which OpenCode-PS does not support. Point url at the streamable HTTP endpoint instead (often /mcp)."
+    }
+    if ($transport -in @('http', 'streamable', 'streamable-http')) {
+        return Start-OcMcpHttpServer -Name $Name -Config $Config
+    }
 
     $command = [string]$Config.command
     if (-not $command) { throw "MCP server '$Name' is missing command." }
@@ -157,11 +356,12 @@ function Start-OcMcpServer {
     }
 
     $server = @{
-        Name    = $Name
-        Process = $process
-        NextId  = 1
-        Timeout = (Get-OcMcpTimeout -Config $Config)
-        Tools   = @()
+        Name      = $Name
+        Transport = 'stdio'
+        Process   = $process
+        NextId    = 1
+        Timeout   = (Get-OcMcpTimeout -Config $Config)
+        Tools     = @()
     }
 
     try {
@@ -178,26 +378,7 @@ function Start-OcMcpServer {
         $toolsResult = Send-OcMcpRequest -Server $server -Method 'tools/list' -Params @{}
         $tools = @()
         if ($toolsResult -and $toolsResult.tools) { $tools = @($toolsResult.tools) }
-
-        foreach ($tool in $tools) {
-            if (-not $tool.name) { continue }
-            $toolName = ConvertTo-OcMcpToolName -ServerName $Name -ToolName ([string]$tool.name)
-            $parameters = $tool.inputSchema
-            if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }
-            $description = [string]$tool.description
-            if (-not $description) { $description = "$($tool.name) (MCP server $Name)" }
-
-            $serverName = $Name
-            $mcpToolName = [string]$tool.name
-            $handler = {
-                param($arguments)
-                Invoke-OcMcpTool -ServerName $serverName -ToolName $mcpToolName -Arguments $arguments
-            }.GetNewClosure()
-
-            Register-OcTool -Name $toolName -Description ("[MCP:$Name] " + $description) `
-                -Parameters $parameters -Handler $handler -Permission $toolName -Source 'mcp'
-            $server.Tools += $toolName
-        }
+        Register-OcMcpToolSet -Server $server -Name $Name -Tools $tools
 
         $script:McpServers[$Name] = $server
         Write-OcLog -Level 'INFO' -Message "MCP $Name connected ($($server.Tools.Count) tools)"
@@ -264,14 +445,16 @@ function Stop-OcMcpServer {
 
     if (-not $script:McpServers.ContainsKey($Name)) { return }
     $server = $script:McpServers[$Name]
-    try {
-        if (-not $server.Process.HasExited) {
-            $server.Process.Kill()
-            $server.Process.WaitForExit(2000) | Out-Null
+    if ($server.Process) {
+        try {
+            if (-not $server.Process.HasExited) {
+                $server.Process.Kill()
+                $server.Process.WaitForExit(2000) | Out-Null
+            }
         }
+        catch { }
+        try { $server.Process.Dispose() } catch { }
     }
-    catch { }
-    try { $server.Process.Dispose() } catch { }
     $script:McpServers.Remove($Name)
 }
 
@@ -303,11 +486,16 @@ function Get-OcMcpStatus {
     $result = @()
     foreach ($name in @($script:McpServers.Keys | Sort-Object)) {
         $server = $script:McpServers[$name]
+        $running = $true
+        if ($server.Process) { $running = -not $server.Process.HasExited }
+        $transport = 'stdio'
+        if ($server.Transport) { $transport = [string]$server.Transport }
         $result += @{
-            name     = $name
-            tools    = @($server.Tools).Count
-            running  = -not $server.Process.HasExited
-            toolList = $server.Tools
+            name      = $name
+            tools     = @($server.Tools).Count
+            running   = $running
+            transport = $transport
+            toolList  = $server.Tools
         }
     }
     return $result

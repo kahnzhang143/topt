@@ -111,6 +111,13 @@ function Get-OcDefaultConfig {
             undo                = $true
             maxSubagentSteps    = 15
             compactionThreshold = 0.85
+            autoLint            = $true
+        }
+        search       = @{
+            provider   = 'duckduckgo'
+            apiKey     = $null
+            baseURL    = $null
+            maxResults = 8
         }
         configFiles  = @()
         projectRoot  = $null
@@ -279,6 +286,10 @@ function Copy-OcModelDefinition {
     $reasoning = $false
     if ($Raw.ContainsKey('reasoning')) { $reasoning = ConvertTo-OcBool -Value $Raw.reasoning }
 
+    $cache = $null
+    if ($Raw.ContainsKey('cache')) { $cache = ConvertTo-OcBool -Value $Raw.cache -Default $true }
+    elseif ($Raw.ContainsKey('promptCache')) { $cache = ConvertTo-OcBool -Value $Raw.promptCache -Default $true }
+
     $temperature = 0.2
     if ($Raw.ContainsKey('temperature')) {
         if ($null -eq $Raw.temperature) { $temperature = $null }
@@ -298,6 +309,7 @@ function Copy-OcModelDefinition {
         output      = $output
         tools       = $tools
         reasoning   = $reasoning
+        cache       = $cache
         temperature = $temperature
         headers     = $headers
         body        = $body

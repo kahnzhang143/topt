@@ -10,7 +10,10 @@ function Get-OcSlashCommandList {
         @{ name = '/new'; description = 'Start a new session' },
         @{ name = '/sessions'; description = 'List and resume sessions' },
         @{ name = '/compact'; description = 'Compact the conversation context' },
-        @{ name = '/undo'; description = 'Restore the last file change' },
+        @{ name = '/diff'; description = 'Show session edits and the git diff' },
+        @{ name = '/review'; description = 'Run the review subagent on changes or a path' },
+        @{ name = '/commit'; description = 'Generate a message and commit all changes' },
+    @{ name = '/undo'; description = 'Restore the last file change, or all with /undo all' },
         @{ name = '/todo'; description = 'Show the session todo list' },
         @{ name = '/memory'; description = 'List, search or forget memories' },
         @{ name = '/remember'; description = 'Save a memory' },
@@ -72,7 +75,7 @@ function Write-OcStatusCommand {
     if ($session) {
         Write-OcColorLine -Text ("  session    " + $session.id + "  " + $session.title) -Color 'muted'
         Write-OcColorLine -Text ("  messages   " + (@($session.messages).Count)) -Color 'muted'
-        Write-OcColorLine -Text ("  tokens     in=" + $session.usage.input + " out=" + $session.usage.output) -Color 'muted'
+        Write-OcColorLine -Text ("  tokens     in=" + $session.usage.input + " out=" + $session.usage.output + " cache=" + $session.usage.cacheRead + "/" + $session.usage.cacheWrite) -Color 'muted'
         Write-OcColorLine -Text ("  file       " + $script:SessionPath) -Color 'muted'
     }
     if ($config.configFiles.Count -gt 0) {
@@ -115,6 +118,203 @@ function Write-OcModelList {
         }
     }
     Write-OcBlankLine
+}
+
+function Get-OcSessionChangedFiles {
+    $session = Get-OcSession
+    if (-not $session) { return @() }
+    $files = @()
+    foreach ($entry in @($session.snapshots)) {
+        if ($null -eq $entry) { continue }
+        if ($entry.path -and ($files -notcontains $entry.path)) { $files += [string]$entry.path }
+    }
+    return $files
+}
+
+function ConvertTo-OcRelativePath {
+    param([string]$Path)
+
+    $root = Get-OcProjectRoot
+    if ($Path -and $root -and $Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $Path.Substring($root.Length).TrimStart('\', '/')
+    }
+    return $Path
+}
+
+function Invoke-OcGitCommand {
+    param([string[]]$Arguments)
+
+    if (-not (Test-OcCommand -Name 'git')) { throw 'git is not installed or not on PATH.' }
+    $root = Get-OcProjectRoot
+    $lines = @(& git -C $root @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    $exitCode = $LASTEXITCODE
+    return @{
+        exitCode = $exitCode
+        text     = (($lines -join "`n").Trim())
+    }
+}
+
+function Write-OcDiffCommand {
+    param([string]$Path = '')
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Session edits' -Color 'accent' -Bold
+    $files = @(Get-OcSessionChangedFiles)
+    if ($files.Count -eq 0) {
+        Write-OcColorLine -Text '  (this session has not changed any file)' -Color 'muted'
+    }
+    else {
+        foreach ($file in $files) {
+            Write-OcColorLine -Text ('  ' + (ConvertTo-OcRelativePath -Path $file)) -Color 'muted'
+        }
+    }
+
+    if (-not (Test-OcCommand -Name 'git')) {
+        Write-OcWarning 'git is not installed; showing session edits only.'
+        Write-OcBlankLine
+        return
+    }
+
+    $pathArguments = @()
+    if ($Path) { $pathArguments = @('--', $Path) }
+
+    $status = Invoke-OcGitCommand -Arguments (@('status', '--short') + $pathArguments)
+    $stat = Invoke-OcGitCommand -Arguments (@('diff', '--stat') + $pathArguments)
+    $diff = Invoke-OcGitCommand -Arguments (@('diff', '--no-color') + $pathArguments)
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  git status' -Color 'accent' -Bold
+    if (-not $status.text) {
+        Write-OcColorLine -Text '  (clean)' -Color 'muted'
+    }
+    else {
+        foreach ($line in ($status.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+    }
+
+    if ($stat.text) {
+        Write-OcBlankLine
+        Write-OcColorLine -Text '  git diff --stat' -Color 'accent' -Bold
+        foreach ($line in ($stat.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+    }
+    if ($diff.text) {
+        Write-OcBlankLine
+        Write-OcColorLine -Text '  git diff' -Color 'accent' -Bold
+        $diffLines = @($diff.text -split "`n")
+        $limit = 120
+        $shown = $diffLines
+        if ($diffLines.Count -gt $limit) { $shown = $diffLines[0..($limit - 1)] }
+        foreach ($line in $shown) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+        if ($diffLines.Count -gt $limit) {
+            Write-OcColorLine -Text ("  ... ($($diffLines.Count - $limit) more lines)") -Color 'muted'
+        }
+    }
+    Write-OcBlankLine
+}
+
+function Invoke-OcReviewCommand {
+    param([string]$Target = '')
+
+    $prompt = 'Review this project. Read the most important source files and report concrete bugs, security risks, regressions and missing tests with file paths and line numbers.'
+    if ($Target) {
+        $prompt = "Review $Target. Report concrete bugs, security risks, regressions and missing tests with file paths and line numbers."
+    }
+    else {
+        $files = @(Get-OcSessionChangedFiles)
+        if ($files.Count -gt 0) {
+            $relative = @($files | ForEach-Object { ConvertTo-OcRelativePath -Path $_ })
+            $prompt = 'Review the uncommitted changes in this project. Read these changed files first: ' + ($relative -join ', ') + '. Report concrete bugs, security risks, regressions and missing tests with file paths and line numbers.'
+        }
+    }
+
+    Write-OcInfo 'Running the review subagent...'
+    $answer = Invoke-OcSubagent -Description 'review' -Prompt $prompt -AgentName 'review'
+    Write-OcColorLine -Text ('  ' + [string]$answer) -Color 'muted'
+    Write-OcBlankLine
+}
+
+function New-OcCommitMessage {
+    param([string]$StatusText, [string]$DiffText)
+
+    $config = Get-OcConfig
+    $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+    if (-not $DiffText) { $DiffText = '(no unstaged diff)' }
+    if ($DiffText.Length -gt 12000) { $DiffText = $DiffText.Substring(0, 12000) }
+
+    $prompt = "Summarize these changes as a git commit message.`n`nStatus:`n$StatusText`n`nDiff:`n$DiffText"
+    $messages = @(
+        @{ role = 'system'; content = 'You write git commit messages. Reply with one imperative line, at most 72 characters, no quotes and no trailing period. Use a conventional prefix such as feat:, fix:, test:, docs:, refactor: or chore:.' },
+        @{ role = 'user'; content = $prompt }
+    )
+
+    $result = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools @() -Options @{
+        RequestTimeout = [int]$config.options.requestTimeout
+        ChunkTimeout   = [int]$config.options.chunkTimeout
+    }
+
+    $text = [string]$result.text
+    $firstLine = ($text -split "`n")[0]
+    return $firstLine.Trim().Trim('"', "'")
+}
+
+function Invoke-OcCommitCommand {
+    param([string]$Message = '')
+
+    if (-not (Test-OcCommand -Name 'git')) { throw 'git is not installed or not on PATH.' }
+
+    $status = Invoke-OcGitCommand -Arguments @('status', '--short')
+    if ($status.exitCode -ne 0) { throw "git status failed: $($status.text)" }
+    if (-not $status.text) {
+        Write-OcInfo 'Nothing to commit.'
+        return
+    }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Pending changes' -Color 'accent' -Bold
+    foreach ($line in ($status.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+
+    if (-not $Message) {
+        Write-OcInfo 'Generating a commit message...'
+        $diff = Invoke-OcGitCommand -Arguments @('diff', '--no-color')
+        $Message = New-OcCommitMessage -StatusText $status.text -DiffText $diff.text
+    }
+    if ([string]::IsNullOrWhiteSpace($Message)) {
+        throw 'Could not generate a commit message. Pass one explicitly: /commit <message>'
+    }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text ('  Message: ' + $Message) -Color 'muted'
+
+    if (-not $script:PermissionOptions.Yes) {
+        $answer = Read-Host 'Stage all changes and commit? (y/N)'
+        if ($answer -notmatch '^(y|yes)$') {
+            Write-OcInfo 'Commit cancelled.'
+            return
+        }
+    }
+
+    $add = Invoke-OcGitCommand -Arguments @('add', '-A')
+    if ($add.exitCode -ne 0) { throw "git add failed: $($add.text)" }
+    $commit = Invoke-OcGitCommand -Arguments @('commit', '-m', $Message)
+    if ($commit.exitCode -ne 0) { throw "git commit failed: $($commit.text)" }
+
+    Write-OcSuccess 'Committed.'
+    foreach ($line in ($commit.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+}
+
+function Undo-OcAllSnapshots {
+    $restored = 0
+    while ($true) {
+        $session = Get-OcSession
+        if (-not $session -or @($session.snapshots).Count -eq 0) { break }
+        try {
+            [void](Undo-OcSnapshot)
+            $restored++
+        }
+        catch {
+            break
+        }
+    }
+    return $restored
 }
 
 function Invoke-OcSlashCommand {
@@ -266,13 +466,52 @@ function Invoke-OcSlashCommand {
             }
             $result.Handled = $true
         }
-        '/undo' {
+        '/diff' {
             try {
-                $entry = Undo-OcSnapshot
-                Write-OcSuccess ('Restored ' + $entry.path)
+                Write-OcDiffCommand -Path $arguments
             }
             catch {
                 Write-OcError $_.Exception.Message
+            }
+            $result.Handled = $true
+        }
+        '/review' {
+            try {
+                Invoke-OcReviewCommand -Target $arguments
+            }
+            catch {
+                Write-OcError $_.Exception.Message
+            }
+            $result.Handled = $true
+        }
+        '/commit' {
+            try {
+                Invoke-OcCommitCommand -Message $arguments
+            }
+            catch {
+                Write-OcError $_.Exception.Message
+            }
+            $result.Handled = $true
+        }
+        '/undo' {
+            if ($arguments -match '^(all|everything|\*)$') {
+                try {
+                    $restored = Undo-OcAllSnapshots
+                    if ($restored -eq 0) { Write-OcInfo 'There is no file change to undo in this session.' }
+                    else { Write-OcSuccess ("Restored $restored file change(s).") }
+                }
+                catch {
+                    Write-OcError $_.Exception.Message
+                }
+            }
+            else {
+                try {
+                    $entry = Undo-OcSnapshot
+                    Write-OcSuccess ('Restored ' + $entry.path)
+                }
+                catch {
+                    Write-OcError $_.Exception.Message
+                }
             }
             $result.Handled = $true
         }

@@ -419,6 +419,145 @@ Run-Test 'tools: read, write, edit, glob, grep, list, bash, todo' {
     Assert-Match 'task one' ([string]$todo)
 }
 
+Run-Test 'websearch: duckduckgo html parsing' {
+    $html = @'
+<div class="result results_links web-result">
+  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&amp;rut=abc">Example &amp; Docs</a>
+  <a class="result__snippet" href="https://example.com/docs">Learn <b>PowerShell</b> basics here.</a>
+</div>
+<div class="result results_links web-result">
+  <a rel="nofollow" class="result__a" href="https://plain.example.org/page">Plain Page</a>
+  <div class="result__snippet">Second <b>snippet</b>.</div>
+</div>
+'@
+    $results = @(ConvertFrom-OcDuckDuckGoHtml -Html $html -Count 8)
+    Assert-Equal 2 $results.Count
+    Assert-Equal 'https://example.com/docs' $results[0].url
+    Assert-Match 'Example' $results[0].title
+    Assert-Match 'PowerShell basics' $results[0].snippet
+    Assert-Equal 'https://plain.example.org/page' $results[1].url
+    Assert-Match 'Second' $results[1].snippet
+}
+
+Run-Test 'websearch: result formatting' {
+    $text = Format-OcSearchResults -Results @(
+        @{ title = 'First'; url = 'https://a.example'; snippet = "line1`nline2" },
+        @{ title = 'Second'; url = 'https://b.example'; snippet = '' }
+    ) -Query 'powershell' -Backend 'brave' -Count 8
+    Assert-Match 'via brave' $text
+    Assert-Match '1\. First' $text
+    Assert-Match 'https://a\.example' $text
+    Assert-Match 'line1 line2' $text
+    Assert-Match '2\. Second' $text
+}
+
+Run-Test 'websearch: backend validation and permission mapping' {
+    Assert-Throws { Invoke-OcWebSearchTool -Arguments @{ query = 'x'; backend = 'nope' } } 'Unknown search backend'
+    Assert-Equal 'websearch' (Get-OcToolPermissionAction -ToolName 'websearch' -Arguments @{ query = 'x' })
+    Assert-Equal 'x' (Get-OcToolPermissionResource -ToolName 'websearch' -Arguments @{ query = 'x' })
+}
+
+Run-Test 'workflow: undo all reverts every snapshot' {
+    $project = New-OcTestProject 'undo-all-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    $path = Get-OcSessionPath -ProjectRoot $project -Id $session.id
+    Set-OcSession -Session $session -Path $path
+
+    $first = Join-Path $project 'a.txt'
+    $second = Join-Path $project 'b.txt'
+    Write-OcTextFile -Path $first -Text 'a1'
+    [void](Add-OcSnapshot -Path $first -Tool 'edit')
+    Write-OcTextFile -Path $first -Text 'a2'
+    Write-OcTextFile -Path $second -Text 'b1'
+    [void](Add-OcSnapshot -Path $second -Tool 'edit')
+    Write-OcTextFile -Path $second -Text 'b2'
+
+    $restored = Undo-OcAllSnapshots
+    Assert-Equal 2 $restored
+    Assert-Equal 'a1' (Read-OcTextFile -Path $first).Text
+    Assert-Equal 'b1' (Read-OcTextFile -Path $second).Text
+    Assert-Equal 0 @((Get-OcSession).snapshots).Count
+}
+
+Run-Test 'workflow: git helpers and slash commands' {
+    $project = New-OcTestProject 'workflow-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    Assert-Equal 'src\a.ps1' (ConvertTo-OcRelativePath -Path (Join-Path $project 'src\a.ps1'))
+    Assert-Equal 'relative\b.ps1' (ConvertTo-OcRelativePath -Path 'relative\b.ps1')
+
+    $names = @(Get-OcSlashCommandList | ForEach-Object { $_.name })
+    Assert-True ($names -contains '/diff')
+    Assert-True ($names -contains '/review')
+    Assert-True ($names -contains '/commit')
+
+    if (Test-OcCommand -Name 'git') {
+        & git -C $project init 2>&1 | Out-Null
+        Write-OcTextFile -Path (Join-Path $project 'tracked.txt') -Text 'x'
+        $status = Invoke-OcGitCommand -Arguments @('status', '--short')
+        Assert-Equal 0 $status.exitCode
+        Assert-Match 'tracked.txt' $status.text
+    }
+}
+
+Run-Test 'lint: syntax check and edit hints' {
+    $project = New-OcTestProject 'lint-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    Initialize-OcTools
+
+    $broken = Join-Path $project 'broken.ps1'
+    Write-OcTextFile -Path $broken -Text "function Test- {`n    if (`$true) {`n"
+
+    $errors = @(Get-OcPowerShellSyntaxErrors -Text (Read-OcTextFile -Path $broken).Text -Label 'broken.ps1')
+    Assert-True ($errors.Count -gt 0)
+
+    $lint = [string](Invoke-OcLintTool -Arguments @{ path = 'broken.ps1'; analyzer = $false })
+    Assert-Match 'problem\(s\)' $lint
+    Assert-Match 'broken\.ps1' $lint
+
+    $good = Join-Path $project 'good.ps1'
+    Write-OcTextFile -Path $good -Text "Write-Host 'ok'`n"
+    $clean = [string](Invoke-OcLintTool -Arguments @{ path = 'good.ps1'; analyzer = $false })
+    Assert-Match 'no problems' $clean
+
+    $written = [string](Invoke-OcTool -Name 'write' -Arguments @{ path = 'bad.ps1'; content = "if (`$x) {`n" } -SkipPermission)
+    Assert-Match 'Syntax check found' $written
+
+    $lintTool = Get-OcTool -Name 'lint'
+    Assert-True ($null -ne $lintTool)
+}
+
+Run-Test 'agent: parallel read-only tool calls' {
+    $project = New-OcTestProject 'parallel-tools-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $script:PermissionAlways = @{}
+    Initialize-OcTools
+
+    Write-OcTextFile -Path (Join-Path $project 'one.txt') -Text 'alpha'
+    Write-OcTextFile -Path (Join-Path $project 'two.txt') -Text 'beta'
+
+    $calls = @(
+        @{ id = 'call_1'; function = @{ name = 'read'; arguments = '{"path":"one.txt"}' } },
+        @{ id = 'call_2'; function = @{ name = 'read'; arguments = '{"path":"two.txt"}' } }
+    )
+    $results = Get-OcParallelToolResults -Calls $calls -AgentName 'build'
+    Assert-Equal 2 $results.Count
+    Assert-Match 'alpha' ([string]$results['call_1'])
+    Assert-Match 'beta' ([string]$results['call_2'])
+
+    # A write call must keep the whole batch sequential.
+    $mixed = @(
+        @{ id = 'call_3'; function = @{ name = 'read'; arguments = '{"path":"one.txt"}' } },
+        @{ id = 'call_4'; function = @{ name = 'write'; arguments = '{"path":"x.txt","content":"y"}' } }
+    )
+    $blocked = Get-OcParallelToolResults -Calls $mixed -AgentName 'build'
+    Assert-Equal 0 $blocked.Count
+}
+
 Run-Test 'git: status and staged diff' {
     $project = New-OcTestProject 'git-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -699,23 +838,25 @@ Run-Test 'commands: custom markdown slash command' {
     New-Item -ItemType Directory -Force -Path $commandDir | Out-Null
     $commandText = @'
 ---
-name: review
+name: audit
 description: Review a file
 agent: explore
 ---
 
 Please review $ARGUMENTS and report findings.
 '@
-    Write-OcTextFile -Path (Join-Path $commandDir 'review.md') -Text $commandText
+    Write-OcTextFile -Path (Join-Path $commandDir 'audit.md') -Text $commandText
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
     Reset-OcCustomCommands
 
     $commands = @(Get-OcCustomCommands)
-    Assert-True (@($commands | Where-Object { $_.name -eq 'review' }).Count -eq 1)
+    Assert-True (@($commands | Where-Object { $_.name -eq 'audit' }).Count -eq 1)
     $slashList = @(Get-OcSlashCommandList)
-    Assert-True (@($slashList | Where-Object { $_.name -eq '/review' }).Count -eq 1)
+    Assert-True (@($slashList | Where-Object { $_.name -eq '/audit' }).Count -eq 1)
+    # Built-in commands win over custom ones with the same name.
+    Assert-Equal 1 @($slashList | Where-Object { $_.name -eq '/review' }).Count
 
-    $result = Invoke-OcSlashCommand -Line '/review src/a.ps1'
+    $result = Invoke-OcSlashCommand -Line '/audit src/a.ps1'
     Assert-True $result.Handled
     Assert-Match 'src/a.ps1' ([string]$result.Text)
     Assert-Equal 'explore' $result.Agent
@@ -783,6 +924,47 @@ function Start-OcMockServer {
 }
 
 function Stop-OcMockServer {
+    param($Server)
+    if ($null -eq $Server) { return }
+    try {
+        Invoke-WebRequest -Uri "http://127.0.0.1:$($Server.Port)/shutdown" -UseBasicParsing -TimeoutSec 2 | Out-Null
+    }
+    catch { }
+    Start-Sleep -Milliseconds 300
+    if (-not $Server.Process.HasExited) {
+        Stop-Process -Id $Server.Process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Start-OcMockHttpMcpServer {
+    $port = Get-Random -Minimum 19000 -Maximum 19999
+    $stdout = Join-Path $env:OPENCODE_PS_HOME "mock-mcp-http-$port.txt"
+    $stderr = Join-Path $env:OPENCODE_PS_HOME "mock-mcp-http-$port.err.txt"
+    $arguments = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', (Join-Path $PSScriptRoot 'mock-mcp-http.ps1'),
+        '-Port', $port
+    )
+    $process = Start-Process -FilePath 'powershell' -ArgumentList $arguments `
+        -WorkingDirectory $env:OPENCODE_PS_HOME -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 1
+            if ($response.StatusCode -eq 200) {
+                return @{ Port = $port; Process = $process; StdErr = $stderr }
+            }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    $message = ''
+    if (Test-Path -LiteralPath $stderr) { $message = [System.IO.File]::ReadAllText($stderr) }
+    throw "Mock HTTP MCP server did not start. $message"
+}
+
+function Stop-OcMockHttpMcpServer {
     param($Server)
     if ($null -eq $Server) { return }
     try {
@@ -869,6 +1051,49 @@ try {
         Assert-Equal 'Hello from Anthropic mock.' $result.text
         Assert-Equal 10 $result.usage.input
         Assert-Equal 5 $result.usage.output
+    }
+
+    Run-Test 'http: anthropic prompt cache breakpoints' {
+        $provider = Normalize-OcProvider -Id 'mock-anthropic' -Raw @{
+            type = 'anthropic'
+            baseURL = "http://127.0.0.1:$($mockServer.Port)"
+            apiKey = 'test-key'
+            models = @{ 'mock-cache' = @{ name = 'Mock Claude'; context = 200000; output = 4096; tools = $true } }
+        } -Builtin $null
+        $model = New-OcModelObject -Provider $provider -Key 'mock-cache' -Definition $provider.models['mock-cache']
+        $messages = @(
+            @{ role = 'system'; content = 'You are a careful PowerShell engineer.' },
+            @{ role = 'user'; content = 'hi' }
+        )
+        $tools = @(@{
+                name        = 'read'
+                description = 'Read a file'
+                parameters  = @{ type = 'object'; properties = @{ path = @{ type = 'string' } }; required = @('path') }
+            })
+        $result = Invoke-OcChat -Provider $provider -Model $model -Messages $messages -Tools $tools `
+            -Options @{ RequestTimeout = 30; ChunkTimeout = 30 }
+        Assert-Equal 1 @($result.toolCalls).Count
+        $parsed = ConvertFrom-OcJsonc -Text $result.toolCalls[0].function.arguments
+        Assert-Equal 3 $parsed.cache
+        Assert-Equal 7 $result.usage.cacheRead
+        Assert-Equal 3 $result.usage.cacheWrite
+    }
+
+    Run-Test 'http: anthropic prompt cache can be disabled' {
+        $provider = Normalize-OcProvider -Id 'mock-anthropic' -Raw @{
+            type = 'anthropic'
+            baseURL = "http://127.0.0.1:$($mockServer.Port)"
+            apiKey = 'test-key'
+            models = @{ 'mock-nocache' = @{ name = 'Mock Claude'; context = 200000; output = 4096; tools = $true } }
+        } -Builtin $null
+        $model = New-OcModelObject -Provider $provider -Key 'mock-nocache' -Definition $provider.models['mock-nocache']
+        $messages = @(
+            @{ role = 'system'; content = 'You are a careful PowerShell engineer.' },
+            @{ role = 'user'; content = 'hi' }
+        )
+        $result = Invoke-OcChat -Provider $provider -Model $model -Messages $messages -Tools @() `
+            -Options @{ RequestTimeout = 30; ChunkTimeout = 30; PromptCache = $false }
+        Assert-Equal 'Hello from Anthropic mock.' $result.text
     }
 
     Run-Test 'http: anthropic tool_use' {
@@ -1057,6 +1282,34 @@ try {
         Assert-True (@($compacted | Where-Object { [string]$_.content -match 'conversation_summary' }).Count -ge 1)
     }
 
+    Run-Test 'agent: compaction keeps structured facts' {
+        $project = New-OcMockProject 'compact-facts-project'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-tools' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+
+        $file = Join-Path $project 'changed.ps1'
+        Write-OcTextFile -Path $file -Text 'Write-Host 1'
+        [void](Add-OcSnapshot -Path $file -Tool 'edit')
+        $script:Session.todos = @(@{ content = 'finish compaction'; status = 'in_progress' })
+
+        $messages = @(@{ role = 'system'; content = 'system prompt' })
+        for ($index = 0; $index -lt 20; $index++) {
+            $role = 'user'
+            if ($index % 2 -eq 1) { $role = 'assistant' }
+            $messages += @{ role = $role; content = "message $index" }
+        }
+
+        $facts = Get-OcCompactionFacts -Messages $messages
+        Assert-Match 'changed\.ps1' $facts
+        Assert-Match 'finish compaction' $facts
+
+        $model = Get-OcCurrentModel -AgentName 'build'
+        $compacted = @(Invoke-OcCompaction -Messages $messages -Model $model -Force)
+        $withFacts = @($compacted | Where-Object { [string]$_.content -match '<session_facts>' })
+        Assert-True ($withFacts.Count -ge 1)
+        Assert-Match 'finish compaction' ([string]$withFacts[0].content)
+    }
+
     Run-Test 'agent: subagent executes read-only task' {
         $project = New-OcMockProject 'subagent-project'
         Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
@@ -1110,6 +1363,29 @@ try {
         }
         finally {
             Stop-OcMcpServers
+        }
+    }
+
+    Run-Test 'mcp: http transport with sse and session header' {
+        $httpServer = Start-OcMockHttpMcpServer
+        try {
+            $config = @{ type = 'http'; url = "http://127.0.0.1:$($httpServer.Port)/mcp"; timeout = 20000 }
+            $started = Start-OcMcpServer -Name 'echohttp' -Config $config
+            Assert-True ($null -ne $started)
+            Assert-Equal 'http' $started.Transport
+            Assert-True (@($started.Tools).Count -ge 1)
+
+            $status = @(Get-OcMcpStatus | Where-Object { $_.name -eq 'echohttp' })
+            Assert-Equal 1 $status.Count
+            Assert-Equal 'http' $status[0].transport
+
+            $result = [string](Invoke-OcMcpTool -ServerName 'echohttp' -ToolName 'echo' -Arguments @{ text = 'hi' })
+            Assert-Match 'MCP_HTTP_ECHO: hi' $result
+            Assert-Match 'session=mock-session-1' $result
+        }
+        finally {
+            Stop-OcMcpServer -Name 'echohttp'
+            Stop-OcMockHttpMcpServer -Server $httpServer
         }
     }
 
