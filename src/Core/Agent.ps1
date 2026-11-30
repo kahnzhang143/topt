@@ -171,6 +171,49 @@ function Invoke-OcRepl {
     return 0
 }
 
+function Start-OcCancelWatcher {
+    param([System.Threading.CancellationTokenSource]$CancellationSource)
+
+    $powerShell = $null
+    try {
+        $powerShell = [powershell]::Create()
+        [void]$powerShell.AddScript({
+                param($cts)
+                try {
+                    while (-not $cts.IsCancellationRequested) {
+                        if ([Console]::KeyAvailable) {
+                            $key = [Console]::ReadKey($true)
+                            if ($key.Key -eq [System.ConsoleKey]::C -and
+                                (($key.Modifiers -band [System.ConsoleModifiers]::Control) -ne 0)) {
+                                $cts.Cancel()
+                                break
+                            }
+                        }
+                        else {
+                            [System.Threading.Thread]::Sleep(40)
+                        }
+                    }
+                }
+                catch { }
+            })
+        [void]$powerShell.AddArgument($CancellationSource)
+        $handle = $powerShell.BeginInvoke()
+        return @{ PowerShell = $powerShell; Handle = $handle }
+    }
+    catch {
+        if ($powerShell) { try { $powerShell.Dispose() } catch { } }
+        return $null
+    }
+}
+
+function Stop-OcCancelWatcher {
+    param($Watcher)
+
+    if ($null -eq $Watcher) { return }
+    try { $Watcher.PowerShell.Stop() } catch { }
+    try { $Watcher.PowerShell.Dispose() } catch { }
+}
+
 function Invoke-OcAgentTurn {
     param(
         [string]$Text,
@@ -224,21 +267,6 @@ function Invoke-OcAgentTurn {
 
     $partialText = New-Object System.Text.StringBuilder
     $cancelSource = New-Object System.Threading.CancellationTokenSource
-    $customHandler = $null
-    try {
-        $customHandler = [ConsoleCancelEventHandler]{
-            param($sender, $eventArgs)
-            try {
-                $eventArgs.Cancel = $true
-                $cancelSource.Cancel()
-            }
-            catch { }
-        }
-        [Console]::add_CancelKeyPress($customHandler)
-    }
-    catch {
-        $customHandler = $null
-    }
 
     try {
         for ($step = 0; $step -lt $maxSteps; $step++) {
@@ -276,37 +304,72 @@ function Invoke-OcAgentTurn {
             }
 
             $response = $null
-            try {
-                $response = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools $tools `
-                    -OnDelta $onDelta -OnReasoning $onReasoning `
-                    -Options @{
-                        RequestTimeout = [int]$config.options.requestTimeout
-                        ChunkTimeout   = [int]$config.options.chunkTimeout
-                    } -CancellationToken $cancelSource.Token
-            }
-            catch {
-                $cancelled = $false
-                if ($_.Exception -is [System.OperationCanceledException]) { $cancelled = $true }
-                elseif ($_.Exception.Message -match 'cancel') { $cancelled = $true }
-                if ($cancelled) {
-                    if ($renderer) { Complete-OcStreamRenderer -Renderer $renderer }
-                    $partial = $partialText.ToString()
-                    if ($partial) {
-                        $message = @{
-                            role       = 'assistant'
-                            content    = $partial
-                            tool_calls = @()
-                            cancelled  = $true
-                            at         = Get-OcNowIso
-                        }
-                        Add-OcSessionMessage -Message $message | Out-Null
-                        Save-OcSession
+            $requestWatcher = $null
+            $originalTreatControlC = $null
+            if (-not $Quiet) {
+                try {
+                    $originalTreatControlC = [Console]::TreatControlCAsInput
+                    [Console]::TreatControlCAsInput = $true
+                    $requestWatcher = Start-OcCancelWatcher -CancellationSource $cancelSource
+                    if ($null -eq $requestWatcher) {
+                        [Console]::TreatControlCAsInput = $originalTreatControlC
+                        $originalTreatControlC = $null
                     }
-                    if ($Json) { Write-OcJsonEvent -Type 'cancelled' -Data @{ text = $partial } }
-                    elseif (-not $Quiet) { Write-OcWarning 'Cancelled.' }
-                    return $partial
                 }
-                throw
+                catch {
+                    $requestWatcher = $null
+                    if ($null -ne $originalTreatControlC) {
+                        try { [Console]::TreatControlCAsInput = $originalTreatControlC } catch { }
+                        $originalTreatControlC = $null
+                    }
+                }
+            }
+
+            try {
+                try {
+                    $response = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools $tools `
+                        -OnDelta $onDelta -OnReasoning $onReasoning `
+                        -Options @{
+                            RequestTimeout = [int]$config.options.requestTimeout
+                            ChunkTimeout   = [int]$config.options.chunkTimeout
+                        } -CancellationToken $cancelSource.Token
+                }
+                catch {
+                    $cancelled = $false
+                    $exception = $_.Exception
+                    while ($exception.InnerException) { $exception = $exception.InnerException }
+                    if ($exception -is [System.OperationCanceledException]) { $cancelled = $true }
+                    elseif ($_.Exception.Message -match 'cancel') { $cancelled = $true }
+                    elseif ($exception.Message -match 'cancel') { $cancelled = $true }
+                    elseif ($exception.Message -match '\u5DF2\u53D6\u6D88') { $cancelled = $true }
+                    if ($cancelled) {
+                        if ($renderer) { Complete-OcStreamRenderer -Renderer $renderer }
+                        $partial = $partialText.ToString()
+                        if ($partial) {
+                            $message = @{
+                                role       = 'assistant'
+                                content    = $partial
+                                tool_calls = @()
+                                cancelled  = $true
+                                at         = Get-OcNowIso
+                            }
+                            Add-OcSessionMessage -Message $message | Out-Null
+                            Save-OcSession
+                        }
+                        if ($Json) { Write-OcJsonEvent -Type 'cancelled' -Data @{ text = $partial } }
+                        elseif (-not $Quiet) { Write-OcWarning 'Cancelled.' }
+                        return $partial
+                    }
+                    throw
+                }
+            }
+            finally {
+                if ($requestWatcher) {
+                    Stop-OcCancelWatcher -Watcher $requestWatcher
+                }
+                if ($null -ne $originalTreatControlC) {
+                    try { [Console]::TreatControlCAsInput = $originalTreatControlC } catch { }
+                }
             }
 
             $assistantMessage = @{
@@ -407,9 +470,6 @@ function Invoke-OcAgentTurn {
         return ''
     }
     finally {
-        if ($customHandler) {
-            try { [Console]::remove_CancelKeyPress($customHandler) } catch { }
-        }
         $cancelSource.Dispose()
         try { Invoke-OcPluginHook -Name 'OnTurnEnd' -Arguments @($session) | Out-Null } catch { }
     }

@@ -267,6 +267,15 @@ function Expand-OcFileMentions {
         if ($item.Length -gt 100KB) { continue }
         if ($budget -le 0) { break }
 
+        if (Test-OcSensitivePath -Path $path) {
+            $relativeSensitive = Format-OcPath -Path $path -Root $projectRoot
+            $permission = Request-OcToolPermission -Action 'sensitive' -Resource $relativeSensitive -ToolName 'attach' -Arguments @{ path = $relativeSensitive }
+            if (-not $permission.Allowed) {
+                Write-OcWarning "Skipped sensitive file: $relativeSensitive"
+                continue
+            }
+        }
+
         try {
             $info = Read-OcTextFile -Path $path
         }

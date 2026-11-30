@@ -116,7 +116,18 @@ function Handle-OpenAiChat {
 
     $writer = Start-SseResponse -Context $Context
     try {
-        if ($model -eq 'mock-tools' -and $hasTools -and -not $hasToolResult) {
+        if ($model -eq 'mock-slow') {
+            try {
+                for ($index = 0; $index -lt 20; $index++) {
+                    Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ content = "slow-$index " }; finish_reason = $null }) }
+                    Start-Sleep -Milliseconds 300
+                }
+                Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'stop' }) }
+                Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 20 } }
+            }
+            catch { }
+        }
+        elseif ($model -eq 'mock-tools' -and $hasTools -and -not $hasToolResult) {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_mock_1'; type = 'function'; function = @{ name = 'read'; arguments = '{"path":"' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ tool_calls = @(@{ index = 0; function = @{ arguments = 'note.txt"}' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }

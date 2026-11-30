@@ -256,6 +256,9 @@ function Assert-OcExternalPath {
     $projectRoot = Get-OcProjectRoot
     if (Test-OcPathWithin -Path $Path -Root $projectRoot) { return }
 
+    $outputsDir = Join-Path (Get-OcDataDir) 'outputs'
+    if (Test-OcPathWithin -Path $Path -Root $outputsDir) { return }
+
     $permission = Request-OcToolPermission -Action 'external_directory' -Resource $Path -ToolName 'external' -Arguments @{}
     if (-not $permission.Allowed) {
         throw "Access to a path outside the project was denied: $Path"

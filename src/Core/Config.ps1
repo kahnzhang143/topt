@@ -43,6 +43,7 @@ function Get-OcDefaultConfig {
             bash       = 'ask'
             webfetch   = 'ask'
             external_directory = 'ask'
+            sensitive  = 'ask'
             task       = 'allow'
             skill      = 'allow'
             memory     = 'allow'
@@ -61,6 +62,20 @@ function Get-OcDefaultConfig {
             autoExtract = $false
         }
         instructions = @('AGENTS.md', 'CLAUDE.md', '.opencode/AGENTS.md')
+        security     = @{
+            sensitivePatterns = @(
+                '**/.env',
+                '**/.env.*',
+                '**/*.pem',
+                '**/*.key',
+                '**/id_rsa',
+                '**/id_rsa.*',
+                '**/.git-credentials',
+                '**/*.pfx',
+                '**/*.p12',
+                '**/secrets.*'
+            )
+        }
         ui           = @{
             theme        = 'dark'
             language     = 'en'
@@ -390,7 +405,13 @@ function Get-OcProviderApiKey {
     if ($null -eq $Provider) { return $null }
 
     if ($Provider.apiKey) {
-        $expanded = Expand-OcEnvTemplate -Value ([string]$Provider.apiKey)
+        $rawKey = [string]$Provider.apiKey
+        if ($rawKey.StartsWith('dpapi:')) {
+            $expanded = Unprotect-OcSecret -Value $rawKey
+        }
+        else {
+            $expanded = Expand-OcEnvTemplate -Value $rawKey
+        }
         if ($expanded) { return $expanded }
     }
 
@@ -651,6 +672,7 @@ function Import-OcOpenCodeConfig {
     if ($Raw.ui -is [System.Collections.IDictionary]) { $mapped.ui = $Raw.ui }
     if ($Raw.options -is [System.Collections.IDictionary]) { $mapped.options = $Raw.options }
     if ($Raw.memory -is [System.Collections.IDictionary]) { $mapped.memory = $Raw.memory }
+    if ($Raw.security -is [System.Collections.IDictionary]) { $mapped.security = $Raw.security }
 
     return $mapped
 }

@@ -84,9 +84,10 @@ function Select-OcProviderForConnect {
 function Select-OcConnectKeyStorage {
     Write-OcBlankLine
     Write-OcColorLine -Text '  Store the API key?' -Color 'accent' -Bold
-    Write-OcColorLine -Text '  [1] User config (plain text)  [default]' -Color 'muted'
+    Write-OcColorLine -Text '  [1] Encrypted user config (DPAPI)  [default]' -Color 'muted'
     Write-OcColorLine -Text '  [2] This session only' -Color 'muted'
     Write-OcColorLine -Text '  [3] Do not store; show environment variable' -Color 'muted'
+    Write-OcColorLine -Text '  [4] Plain text user config (for syncing)' -Color 'muted'
 
     $choice = (Read-OcConnectInput -Prompt 'Choice [1]').Trim().ToLowerInvariant()
     switch ($choice) {
@@ -94,7 +95,9 @@ function Select-OcConnectKeyStorage {
         'session' { return 'session' }
         '3' { return 'env' }
         'env' { return 'env' }
-        default { return 'config' }
+        '4' { return 'plain' }
+        'plain' { return 'plain' }
+        default { return 'encrypted' }
     }
 }
 
@@ -275,7 +278,7 @@ function Connect-OcExistingProvider {
     $config.providers[$ProviderId] = $newProvider
 
     $persistProvider = $false
-    if ($store -eq 'config' -or $store -eq 'env') { $persistProvider = $true }
+    if ($store -in @('encrypted', 'plain', 'env')) { $persistProvider = $true }
     elseif ($store -eq 'session') { $persistProvider = $false }
     elseif ($baseInput) { $persistProvider = $true }
     $persistModel = $persistProvider -or ($store -eq 'keep')
@@ -286,9 +289,28 @@ function Connect-OcExistingProvider {
             baseURL = $baseURL
         }
         if ($newProvider.requiresKey -eq $false) { $patch.requiresKey = $false }
-        if ($store -eq 'config' -and $keyProvided) { $patch.apiKey = $key }
+        if ($keyProvided) {
+            if ($store -eq 'encrypted') {
+                $storedKey = Protect-OcSecret -PlainText $key
+                $patch.apiKey = $storedKey
+                if (-not $storedKey.StartsWith('dpapi:')) {
+                    Write-OcWarning 'DPAPI is unavailable; the key was saved in plain text.'
+                }
+            }
+            elseif ($store -eq 'plain') {
+                $patch.apiKey = $key
+            }
+        }
         $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patch } }
-        Write-OcSuccess "Saved provider to $path"
+        if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
+            Write-OcSuccess "Saved provider and DPAPI-encrypted key to $path"
+        }
+        elseif ($keyProvided -and $store -eq 'plain') {
+            Write-OcWarning "Saved provider and plain-text key to $path"
+        }
+        else {
+            Write-OcSuccess "Saved provider to $path"
+        }
     }
     elseif ($store -eq 'session' -and $keyProvided) {
         Write-OcInfo 'The new key is active for this session only.'
@@ -417,17 +439,41 @@ function Connect-OcCustomProvider {
             }
         }
     }
-    if ($store -eq 'config' -and $keyProvided) { $patch.apiKey = $key }
+    if ($keyProvided) {
+        if ($store -eq 'encrypted') {
+            $storedKey = Protect-OcSecret -PlainText $key
+            $patch.apiKey = $storedKey
+            if (-not $storedKey.StartsWith('dpapi:')) {
+                Write-OcWarning 'DPAPI is unavailable; the key was saved in plain text.'
+            }
+        }
+        elseif ($store -eq 'plain') {
+            $patch.apiKey = $key
+        }
+    }
 
-    $config.providers[$id] = Normalize-OcProvider -Id $id -Raw $patch -Builtin $null
+    $memoryPatch = @{}
+    foreach ($patchKey in $patch.Keys) { $memoryPatch[$patchKey] = $patch[$patchKey] }
+    if ($keyProvided -and -not $memoryPatch.ContainsKey('apiKey')) {
+        $memoryPatch.apiKey = $key
+    }
+    $config.providers[$id] = Normalize-OcProvider -Id $id -Raw $memoryPatch -Builtin $null
 
     if ($saveProvider) {
         $path = Save-OcUserConfig -Patch @{ providers = @{ $id = $patch } }
-        Write-OcSuccess "Saved provider to $path"
+        if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
+            Write-OcSuccess "Saved provider and DPAPI-encrypted key to $path"
+        }
+        elseif ($keyProvided -and $store -eq 'plain') {
+            Write-OcWarning "Saved provider and plain-text key to $path"
+        }
+        else {
+            Write-OcSuccess "Saved provider to $path"
+        }
     }
     else {
         Write-OcInfo 'Provider is active for this session only.'
-        if ($store -eq 'config' -and $keyProvided) {
+        if ($keyProvided -and $store -in @('encrypted', 'plain')) {
             Write-OcWarning 'Because the provider is session-only, the key will not be written to config.'
         }
     }

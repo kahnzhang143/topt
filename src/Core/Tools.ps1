@@ -99,6 +99,17 @@ function Invoke-OcTool {
         $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
     }
 
+    if ($argsHash.ContainsKey('path') -and $argsHash.path) {
+        try {
+            $candidatePath = Resolve-OcPath -Path ([string]$argsHash.path) -Base (Get-OcProjectRoot)
+            if (Test-OcSensitivePath -Path $candidatePath) {
+                $action = 'sensitive'
+                $resource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+            }
+        }
+        catch { }
+    }
+
     if (-not $SkipPermission) {
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash
         if (-not $permission.Allowed) {
@@ -139,7 +150,25 @@ function Invoke-OcTool {
     if ($script:Config -and $script:Config.options -and $script:Config.options.maxToolOutput) {
         $maxLength = [int]$script:Config.options.maxToolOutput
     }
-    return Limit-OcText -Text $text -MaxLength $maxLength -MaxLines 2000
+
+    $lineCount = @($text -split "`r?`n").Count
+    if ($text.Length -gt $maxLength -or $lineCount -gt 2000) {
+        $savedPath = $null
+        try {
+            $savedPath = Save-OcToolOutput -ToolName $Name -Text $text
+        }
+        catch {
+            Write-OcLog -Level 'WARN' -Message "Could not save full tool output: $($_.Exception.Message)"
+        }
+
+        $limited = Limit-OcText -Text $text -MaxLength $maxLength -MaxLines 2000
+        if ($savedPath) {
+            $limited += "`n[full output saved: $savedPath]"
+        }
+        return $limited
+    }
+
+    return $text
 }
 
 function Initialize-OcTools {

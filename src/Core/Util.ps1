@@ -807,3 +807,103 @@ function Get-OcFileLineCount {
         return 0
     }
 }
+
+function Protect-OcSecret {
+    param([string]$PlainText)
+
+    if ([string]::IsNullOrEmpty($PlainText)) { return $PlainText }
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
+        $protected = [System.Security.Cryptography.ProtectedData]::Protect(
+            $bytes,
+            $null,
+            [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return 'dpapi:' + [Convert]::ToBase64String($protected)
+    }
+    catch {
+        Write-OcWarning ('DPAPI is unavailable; the value will be stored in plain text. ' + $_.Exception.Message)
+        return $PlainText
+    }
+}
+
+function Unprotect-OcSecret {
+    param([string]$Value)
+
+    if ([string]::IsNullOrEmpty($Value)) { return $Value }
+    if (-not $Value.StartsWith('dpapi:')) { return $Value }
+
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $bytes = [Convert]::FromBase64String($Value.Substring(6))
+        $plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
+            $bytes,
+            $null,
+            [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [System.Text.Encoding]::UTF8.GetString($plain)
+    }
+    catch {
+        Write-OcWarning 'Unable to decrypt a DPAPI-protected value. Run /connect again to re-enter the key.'
+        return $null
+    }
+}
+
+function Test-OcSensitivePath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    try {
+        $config = Get-OcConfig
+    }
+    catch {
+        return $false
+    }
+    $patterns = @()
+    if ($config.security -and $config.security.sensitivePatterns) {
+        $patterns = @($config.security.sensitivePatterns)
+    }
+    if ($patterns.Count -eq 0) { return $false }
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $relative = (Get-OcRelativePath -BasePath (Get-OcProjectRoot) -TargetPath $fullPath).Replace('\', '/')
+    $fileName = [System.IO.Path]::GetFileName($fullPath)
+
+    foreach ($pattern in $patterns) {
+        if (Test-OcGlob -Text $relative -Pattern ([string]$pattern)) { return $true }
+        if (Test-OcGlob -Text $fileName -Pattern ([string]$pattern)) { return $true }
+    }
+    return $false
+}
+
+function Save-OcToolOutput {
+    param(
+        [string]$ToolName,
+        [string]$Text
+    )
+
+    $outputDir = Join-Path (Get-OcDataDir) 'outputs'
+    if (-not (Test-Path -LiteralPath $outputDir)) {
+        New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+    }
+
+    $safeTool = ($ToolName -replace '[^A-Za-z0-9_-]', '_')
+    if (-not $safeTool) { $safeTool = 'tool' }
+    $fileName = (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + $safeTool + '-' + (Get-OcRandomId -Length 4) + '.txt'
+    $path = Join-Path $outputDir $fileName
+    Write-OcTextFile -Path $path -Text $Text -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+
+    try {
+        $files = @(Get-ChildItem -LiteralPath $outputDir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        $cutoff = (Get-Date).AddDays(-7)
+        for ($index = 0; $index -lt $files.Count; $index++) {
+            $file = $files[$index]
+            if ($file.FullName -eq $path) { continue }
+            if ($file.LastWriteTime -lt $cutoff -or $index -ge 200) {
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    catch { }
+
+    return $path
+}

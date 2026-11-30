@@ -149,9 +149,10 @@ Select provider number/id:
 2. 内置 provider：可以修改 baseURL（代理/网关），输入 API key；如果环境变量里已经有 key，留空即沿用。
 3. 自定义 provider：输入 id、显示名、协议（OpenAI-compatible / Anthropic）、baseURL、模型 id、上下文窗口、输出上限、是否支持 tool calling。
 4. 密钥存储方式：
-   - `[1]` 写入用户配置（明文，默认）
+   - `[1]` 加密写入用户配置（Windows DPAPI，默认）
    - `[2]` 仅当前会话
    - `[3]` 不存储，显示对应的环境变量名
+   - `[4]` 明文写入用户配置（仅用于需要跨机器同步的场景）
 5. OpenAI-compatible provider 会自动请求 `/models` 发现模型；失败会警告，但保留手工输入的模型。
 6. 从编号列表选择默认模型；如果 provider 已保存，模型也会写入用户配置。
 7. `/connect deepseek` 可以跳过菜单直接配置指定 provider；`/connect databricks` 进入 OAuth 流程。
@@ -442,7 +443,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             45 项单元/集成测试
+  run-tests.ps1             49 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
 opencode.example.json       配置示例
@@ -481,6 +482,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 工具读写/编辑/glob/grep/bash/todo
 - 权限规则、会话保存/恢复/undo
 - 交互式 provider 向导（自定义 provider、密钥存储、模型选择）
+- 安全：DPAPI 密钥、敏感文件保护、大输出落盘
 - 记忆、Skill、插件、子代理、MCP
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
@@ -499,7 +501,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
 - 不要在不信任的仓库中自动加载项目插件；本项目默认不加载
-- `/connect` 默认会把 API key 以明文写入用户配置；向导提供“仅本次会话”和“环境变量”两种替代方式
+- `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
+- 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
+- 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
+- 大输出会自动保存到 `%USERPROFILE%\.opencode-ps\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
+- `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - 不要把密钥写进项目里的 `opencode.json`
 
 ## 故障排查

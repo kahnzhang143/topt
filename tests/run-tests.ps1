@@ -602,6 +602,48 @@ Run-Test 'wizard: create custom provider interactively' {
     Assert-Equal 'wizard-test/wizard-model' $saved.model
 }
 
+Run-Test 'security: DPAPI secret round trip' {
+    $secret = 'unit-test-key'
+    $protected = Protect-OcSecret -PlainText $secret
+    Assert-True ($protected.StartsWith('dpapi:')) 'DPAPI should be available on Windows PowerShell 5.1'
+    Assert-Equal $secret (Unprotect-OcSecret -Value $protected)
+
+    $provider = @{ apiKey = $protected; apiKeyEnv = @(); id = 'dpapi-test'; type = 'openai' }
+    Assert-Equal $secret (Get-OcProviderApiKey -Provider $provider)
+}
+
+Run-Test 'security: sensitive paths' {
+    $project = New-OcTestProject 'security-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    Assert-True (Test-OcSensitivePath -Path (Join-Path $project '.env'))
+    Assert-True (Test-OcSensitivePath -Path (Join-Path $project 'certs\server.pem'))
+    Assert-True (Test-OcSensitivePath -Path (Join-Path $project 'id_rsa'))
+    Assert-False (Test-OcSensitivePath -Path (Join-Path $project 'note.txt'))
+}
+
+Run-Test 'security: sensitive file requires permission' {
+    $project = New-OcTestProject 'security-tool-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Write-OcTextFile -Path (Join-Path $project '.env') -Text 'SECRET=1'
+
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+    $script:PermissionAlways = @{}
+    Initialize-OcTools
+
+    $result = Invoke-OcTool -Name 'read' -Arguments @{ path = '.env' }
+    Assert-Match 'Permission denied' ([string]$result)
+    $script:PermissionOptions.NonInteractive = $false
+}
+
+Run-Test 'output: large output saved to file' {
+    $text = ('x' * 60000)
+    $path = Save-OcToolOutput -ToolName 'test' -Text $text
+    Assert-True (Test-Path -LiteralPath $path)
+    Assert-Equal $text (Read-OcTextFile -Path $path).Text
+}
+
 # ---------------------------------------------------------------------------
 # Mock server integration
 # ---------------------------------------------------------------------------

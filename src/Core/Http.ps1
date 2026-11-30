@@ -148,7 +148,16 @@ function Read-OcSseStream {
 
         while ($true) {
             $readTask = $reader.ReadLineAsync()
-            if (-not $readTask.Wait([Math]::Max(1, $ChunkTimeout) * 1000, $CancellationToken)) {
+            try {
+                $completed = $readTask.Wait([Math]::Max(1, $ChunkTimeout) * 1000, $CancellationToken)
+            }
+            catch {
+                $inner = $_.Exception
+                while ($inner.InnerException) { $inner = $inner.InnerException }
+                if ($inner -is [System.OperationCanceledException]) { throw $inner }
+                throw
+            }
+            if (-not $completed) {
                 throw "Stream timed out after $ChunkTimeout seconds without new data."
             }
             $line = $readTask.GetAwaiter().GetResult()

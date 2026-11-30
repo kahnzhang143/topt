@@ -97,6 +97,7 @@
     },
     "webfetch": "ask",
     "external_directory": "ask",
+    "sensitive": "ask",
     "task": "allow",
     "skill": "allow",
     "memory": "allow",
@@ -114,6 +115,20 @@
     "autoInject": 5
   },
   "instructions": ["AGENTS.md", "CLAUDE.md", ".opencode/AGENTS.md"],
+  "security": {
+    "sensitivePatterns": [
+      "**/.env",
+      "**/.env.*",
+      "**/*.pem",
+      "**/*.key",
+      "**/id_rsa",
+      "**/id_rsa.*",
+      "**/.git-credentials",
+      "**/*.pfx",
+      "**/*.p12",
+      "**/secrets.*"
+    ]
+  },
   "ui": {
     "theme": "dark",
     "banner": true,
