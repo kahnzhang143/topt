@@ -2,7 +2,7 @@
 
 > **面向 AI 代理的工作者：** 必需子技能：使用 superpowers:executing-plans 逐任务实现此计划。步骤使用复选框（`- [x]`）语法来跟踪进度。
 
-**目标：** 用纯 Windows PowerShell 5.1 实现一个可直接 `powershell -File opencode.ps1` 启动的编码 agent，覆盖多 provider、工具、会话、权限、子代理、MCP、插件、Skill、记忆与 Databricks CLI 授权。
+**目标：** 用纯 Windows PowerShell 5.1 实现一个可直接 `powershell -File True_Opencode_Powershell_Terminal.ps1` 启动的编码 agent，覆盖多 provider、工具、会话、权限、子代理、MCP、插件、Skill、记忆与 Databricks CLI 授权。
 
 **架构：** 单进程 PowerShell 模块：配置层 → provider 流式适配层 → agent 工具循环 → 内置/插件/MCP 工具 → 滚动式 PSReadLine REPL。零第三方运行时依赖，可选 rg/databricks/MCP server。
 
@@ -16,7 +16,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `opencode.ps1` | 参数解析、模块导入、启动入口 |
+| `True_Opencode_Powershell_Terminal.ps1` | 参数解析、模块导入、启动入口 |
 | `src/OpenCodePS.psm1` | dot-source 所有模块、导出函数 |
 | `src/Core/Util.ps1` | JSONC、hashtable、路径、编码、diff、token 估算、日志 |
 | `src/Core/Config.ps1` | 默认配置、文件发现与合并、opencode.json 映射、provider/model 规范化、密钥解析 |
@@ -47,7 +47,7 @@
 
 ### 阶段 1：骨架与配置
 
-- [x] 1. 创建 `opencode.ps1`、`src/OpenCodePS.psm1`、`.gitignore`、版本/帮助输出。验证：`powershell -File .\opencode.ps1 -Version`、`-Help`。
+- [x] 1. 创建 `True_Opencode_Powershell_Terminal.ps1`、`src/OpenCodePS.psm1`、`.gitignore`、版本/帮助输出。验证：`powershell -File .\True_Opencode_Powershell_Terminal.ps1 -Version`、`-Help`。
 - [x] 2. 实现 `Util.ps1`：JSONC 去注释/尾逗号、PSCustomObject→hashtable、路径、项目哈希、编码检测（UTF8/UTF16/GBK）、token 估算、文本截断、简单行 diff、日志。
 - [x] 3. 实现 `Config.ps1`：默认配置、三级配置发现、深度合并、opencode.json 子集映射、内置 provider 表、provider/model 规范化、`{env:}` 密钥解析、可用模型过滤。
 - [x] 4. 编写 `tests/run-tests.ps1` 基础断言，覆盖 JSONC、合并、provider 解析、密钥、token 估算；运行通过。
@@ -92,8 +92,8 @@
 ## 验收命令
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\opencode.ps1 -Help
-powershell -NoProfile -ExecutionPolicy Bypass -File .\opencode.ps1 -Version
+powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1 -Help
+powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1 -Version
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 ```
 

@@ -6,9 +6,9 @@
     Runs entirely in Windows PowerShell. No node, no opencode.exe.
     Start interactive mode by running this script with no arguments.
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\opencode.ps1
+    powershell -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\opencode.ps1 -Run "explain this repo"
+    powershell -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1 -Run "explain this repo"
 #>
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
@@ -43,20 +43,23 @@ if ($Help) {
 OpenCode-PS 0.1.0 - native PowerShell coding agent
 
 Usage:
-  .\opencode.ps1                      Start interactive REPL
-  .\opencode.ps1 "task"               Run one task (non-interactive)
-  .\opencode.ps1 -Run "task"          Run one task (non-interactive)
-  .\opencode.ps1 -Continue            Resume the latest session
-  .\opencode.ps1 -Session <id>        Resume a session by id prefix
-  .\opencode.ps1 -Model <p/m>         Use provider/model for this run
-  .\opencode.ps1 -Agent plan          Start in plan (read-only) mode
-  .\opencode.ps1 -Project <path>      Work on another directory
-  .\opencode.ps1 -Config <path>       Load an extra config file
-  .\opencode.ps1 -Yes                 Auto-approve tool permissions
-  .\opencode.ps1 -ReadOnly            Deny all writes and shell commands
-  .\opencode.ps1 -Json                Emit JSONL events in -Run mode
-  .\opencode.ps1 -DebugLog            Write debug logs
-  .\opencode.ps1 -NoColor             Disable ANSI colors
+  .\True_Opencode_Powershell_Terminal.ps1 [options] [task]
+
+Options:
+  (no args)             Start interactive REPL
+  "task"                Run one task (non-interactive)
+  -Run "task"           Run one task (non-interactive)
+  -Continue             Resume the latest session
+  -Session <id>         Resume a session by id prefix
+  -Model <p/m>          Use provider/model for this run
+  -Agent plan           Start in plan (read-only) mode
+  -Project <path>       Work on another directory
+  -Config <path>        Load an extra config file
+  -Yes                  Auto-approve tool permissions
+  -ReadOnly             Deny all writes and shell commands
+  -Json                 Emit JSONL events in -Run mode
+  -DebugLog             Write debug logs
+  -NoColor              Disable ANSI colors
 
 Interactive commands:
   /help /model /models /connect /agent /new /sessions /compact

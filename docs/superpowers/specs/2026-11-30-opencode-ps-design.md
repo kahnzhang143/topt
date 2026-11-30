@@ -2,12 +2,12 @@
 
 日期：2026-11-30
 状态：已批准
-目标：基于 opencode 的能力模型，用纯 Windows PowerShell 5.1 重构一个可直接用 `powershell.exe -File opencode.ps1` 启动的编码 agent。不调用 opencode 可执行文件，不以 exe 作为底层运行时。
+目标：基于 opencode 的能力模型，用纯 Windows PowerShell 5.1 重构一个可直接用 `powershell.exe -File True_Opencode_Powershell_Terminal.ps1` 启动的编码 agent。不调用 opencode 可执行文件，不以 exe 作为底层运行时。
 
 ## 1. 产品形态
 
-- 入口：项目根 `opencode.ps1`，`.\opencode.ps1` 或 `powershell -ExecutionPolicy Bypass -File .\opencode.ps1` 直接进入交互 REPL。
-- 非交互：`.\opencode.ps1 -Run "任务"`，支持 `-Json` 输出事件流。
+- 入口：项目根 `True_Opencode_Powershell_Terminal.ps1`，`.\True_Opencode_Powershell_Terminal.ps1` 或 `powershell -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1` 直接进入交互 REPL。
+- 非交互：`.\True_Opencode_Powershell_Terminal.ps1 -Run "任务"`，支持 `-Json` 输出事件流。
 - 无需安装、无需 npm、无需 node。可选把项目目录加入 PATH 或 PowerShell profile，但不是必需。
 - 运行环境：Windows PowerShell 5.1 与 PowerShell 7 均兼容；以 5.1 为验收基线。
 - 第三方运行时依赖：零。可选增强项：`rg`（缺失自动降级）、`databricks` CLI（仅 Databricks 授权）、用户配置的 MCP server。
@@ -15,7 +15,7 @@
 ## 2. 目录结构
 
 ```
-opencode.ps1
+True_Opencode_Powershell_Terminal.ps1
 src/
   OpenCodePS.psm1
   Core/Util.ps1        通用工具、JSONC、哈希、路径、参数转换
@@ -204,7 +204,7 @@ Invoke-OcChat -Provider -Model -Messages -Tools -OnDelta -Options -CancellationT
 
 - `tests/run-tests.ps1` 全部通过（JSONC、配置、SSE、工具、权限、记忆、skill、session/undo、MCP mock）。
 - `tests/mock-server.ps1` 驱动完整 agent 循环：流式文本、tool_calls、工具结果回填、最终回答、取消。
-- `.\opencode.ps1 -Run "..."` 与交互模式在 5.1 下可启动、可退出、无未处理异常。
+- `.\True_Opencode_Powershell_Terminal.ps1 -Run "..."` 与交互模式在 5.1 下可启动、可退出、无未处理异常。
 - `-Help`、`-Version`、`/help`、`/status` 输出正确。
 - README 覆盖启动、provider 配置、Databricks 授权、工具、权限、扩展、限制。
 

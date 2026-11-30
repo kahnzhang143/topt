@@ -8,7 +8,7 @@
 
 | 能力 | 说明 |
 |---|---|
-| 直接运行 | `powershell -File .\opencode.ps1`，无需安装、无需包装 exe |
+| 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -35,10 +35,10 @@
 cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
 
 # 方式一：直接运行
-.\opencode.ps1
+.\True_Opencode_Powershell_Terminal.ps1
 
 # 方式二：执行策略受限时
-powershell -NoProfile -ExecutionPolicy Bypass -File .\opencode.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
 ```
 
 首次使用需要配置一个 provider。两种方式：
@@ -47,7 +47,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\opencode.ps1
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "sk-..."
-.\opencode.ps1
+.\True_Opencode_Powershell_Terminal.ps1
 ```
 
 2. 复制示例配置并按需修改：
@@ -69,8 +69,8 @@ notepad .\opencode.json
 非交互运行：
 
 ```powershell
-.\opencode.ps1 -Run "找出所有未使用的函数并给出清理建议" -Yes
-.\opencode.ps1 -Run "解释这个项目的入口" -Json
+.\True_Opencode_Powershell_Terminal.ps1 -Run "找出所有未使用的函数并给出清理建议" -Yes
+.\True_Opencode_Powershell_Terminal.ps1 -Run "解释这个项目的入口" -Json
 ```
 
 ## Provider 配置
@@ -405,7 +405,7 @@ version: 1.0
 ## 目录结构
 
 ```text
-opencode.ps1                入口
+True_Opencode_Powershell_Terminal.ps1                入口
 src/
   OpenCodePS.psm1           模块加载
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
@@ -481,7 +481,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 中文输出乱码 | 使用 Windows Terminal；脚本本身保持 ASCII，控制台设为 UTF-8 |
 | PSReadLine 补全异常 | 设置 `$env:OPENCODE_PS_NO_PSREADLINE=1` 后启动，降级为 `Read-Host` |
 | MCP 启动失败 | 检查 command 是否在 PATH、`/mcp restart <name>`、`-DebugLog` 查看日志 |
-| 想看日志 | `.\opencode.ps1 -DebugLog`，日志在 `%USERPROFILE%\.opencode-ps\logs\` |
+| 想看日志 | `.\True_Opencode_Powershell_Terminal.ps1 -DebugLog`，日志在 `%USERPROFILE%\.opencode-ps\logs\` |
 
 ## 与 opencode 的关系
 

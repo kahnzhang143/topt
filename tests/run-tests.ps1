@@ -843,7 +843,7 @@ try {
 
         $stdout = Join-Path $env:OPENCODE_PS_HOME 'run-stdout.txt'
         $stderr = Join-Path $env:OPENCODE_PS_HOME 'run-stderr.txt'
-        $entry = Join-Path $root 'opencode.ps1'
+        $entry = Join-Path $root 'True_Opencode_Powershell_Terminal.ps1'
         $process = Start-Process -FilePath 'powershell' -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass',
             '-File', $entry,
@@ -868,7 +868,7 @@ try {
 
         $stdout = Join-Path $env:OPENCODE_PS_HOME 'json-stdout.txt'
         $stderr = Join-Path $env:OPENCODE_PS_HOME 'json-stderr.txt'
-        $entry = Join-Path $root 'opencode.ps1'
+        $entry = Join-Path $root 'True_Opencode_Powershell_Terminal.ps1'
         $process = Start-Process -FilePath 'powershell' -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass',
             '-File', $entry,
@@ -903,7 +903,7 @@ try {
         $oldNoReadline = $env:OPENCODE_PS_NO_PSREADLINE
         $env:OPENCODE_PS_NO_PSREADLINE = '1'
         try {
-            $entry = Join-Path $root 'opencode.ps1'
+            $entry = Join-Path $root 'True_Opencode_Powershell_Terminal.ps1'
             $process = Start-Process -FilePath 'powershell' -ArgumentList @(
                 '-NoProfile', '-ExecutionPolicy', 'Bypass',
                 '-File', $entry,
