@@ -137,13 +137,11 @@ function Invoke-OcSlashCommand {
         }
         '/model' {
             if (-not $arguments) {
-                Write-OcModelList
-                try {
-                    $current = Get-OcCurrentModel -AgentName $script:CurrentAgent
-                    Write-OcSuccess ("Current model: " + $current.display)
+                if (@(Get-OcAvailableModels).Count -eq 0) {
+                    Write-OcWarning 'No models are available. Run /connect first.'
                 }
-                catch {
-                    Write-OcWarning $_.Exception.Message
+                else {
+                    [void](Select-OcGlobalModel)
                 }
             }
             else {

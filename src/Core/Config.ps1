@@ -44,6 +44,14 @@ function Get-OcDefaultConfig {
             webfetch   = 'ask'
             external_directory = 'ask'
             sensitive  = 'ask'
+            git        = @{
+                status = 'allow'
+                diff   = 'allow'
+                log    = 'allow'
+                show   = 'allow'
+                branch = 'allow'
+                commit = 'ask'
+            }
             task       = 'allow'
             skill      = 'allow'
             memory     = 'allow'

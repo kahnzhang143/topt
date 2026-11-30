@@ -110,6 +110,21 @@ function Invoke-OcTool {
         catch { }
     }
 
+    if ($Name -eq 'patch' -and $argsHash.ContainsKey('edits')) {
+        foreach ($edit in @($argsHash.edits)) {
+            if ($null -eq $edit -or -not $edit.path) { continue }
+            try {
+                $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
+                if (Test-OcSensitivePath -Path $candidatePath) {
+                    $action = 'sensitive'
+                    $resource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                    break
+                }
+            }
+            catch { }
+        }
+    }
+
     if (-not $SkipPermission) {
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash
         if (-not $permission.Allowed) {
@@ -259,6 +274,38 @@ function Register-OcBuiltinTools {
         }
         required = @('url')
     } -Handler { param($a) Invoke-OcWebFetchTool -Arguments $a }
+
+    Register-OcTool -Name 'git' -Description 'Inspect git status, diff, log, show or branch, and commit staged changes. This tool does not run git add.' -Permission 'git' -Parameters @{
+        type = 'object'
+        properties = @{
+            action  = @{ type = 'string'; enum = @('status', 'diff', 'log', 'show', 'branch', 'commit') }
+            path    = @{ type = 'string'; description = 'Optional path filter.' }
+            staged  = @{ type = 'boolean'; description = 'For diff, show staged changes.' }
+            message = @{ type = 'string'; description = 'Commit message when action is commit.' }
+            count   = @{ type = 'integer'; description = 'Number of log entries (default 10).' }
+        }
+        required = @('action')
+    } -Resource { param($a) [string]$a.action } -Handler { param($a) Invoke-OcGitTool -Arguments $a }
+
+    Register-OcTool -Name 'patch' -Description 'Apply multiple exact-string edits across one or more files in one call. All edits are validated before any file is written.' -Permission 'edit' -Resource { param($a) 'patch' } -Parameters @{
+        type = 'object'
+        properties = @{
+            edits = @{
+                type = 'array'
+                items = @{
+                    type = 'object'
+                    properties = @{
+                        path       = @{ type = 'string' }
+                        oldString  = @{ type = 'string' }
+                        newString  = @{ type = 'string' }
+                        replaceAll = @{ type = 'boolean' }
+                    }
+                    required = @('path', 'oldString', 'newString')
+                }
+            }
+        }
+        required = @('edits')
+    } -Handler { param($a) Invoke-OcPatchTool -Arguments $a }
 
     Register-OcTool -Name 'todowrite' -Description 'Replace the session todo list. Use it to track multi-step work.' -Permission 'todowrite' -Parameters @{
         type = 'object'
@@ -853,4 +900,152 @@ function Invoke-OcTaskTool {
     $agentName = 'explore'
     if ($Arguments.agent) { $agentName = [string]$Arguments.agent }
     return Invoke-OcSubagent -Description $description -Prompt $promptText -AgentName $agentName
+}
+
+function Invoke-OcGitTool {
+    param($Arguments)
+
+    if (-not (Test-OcCommand -Name 'git')) { throw 'git is not installed or not on PATH.' }
+    $root = Get-OcProjectRoot
+    $action = [string]$Arguments.action
+    if (-not $action) { $action = 'status' }
+    $action = $action.ToLowerInvariant()
+
+    $gitArguments = @()
+    switch ($action) {
+        'status' {
+            $gitArguments = @('status', '--short', '--branch')
+            if ($Arguments.path) { $gitArguments += @('--', [string]$Arguments.path) }
+        }
+        'diff' {
+            $gitArguments = @('diff')
+            if (ConvertTo-OcBool -Value $Arguments.staged -Default $false) { $gitArguments += '--cached' }
+            if ($Arguments.path) { $gitArguments += @('--', [string]$Arguments.path) }
+        }
+        'log' {
+            $count = 10
+            if ($Arguments.count) { $count = [int]$Arguments.count }
+            if ($count -lt 1) { $count = 1 }
+            if ($count -gt 100) { $count = 100 }
+            $gitArguments = @('log', '--oneline', '--decorate', '-n', [string]$count)
+            if ($Arguments.path) { $gitArguments += @('--', [string]$Arguments.path) }
+        }
+        'show' {
+            $gitArguments = @('show', '--stat', '--oneline')
+        }
+        'branch' {
+            $gitArguments = @('rev-parse', '--abbrev-ref', 'HEAD')
+        }
+        'commit' {
+            $message = [string]$Arguments.message
+            if ([string]::IsNullOrWhiteSpace($message)) { throw 'message is required for git commit.' }
+            $gitArguments = @('commit', '-m', $message)
+        }
+        default {
+            throw "Unknown git action: $action"
+        }
+    }
+
+    $output = @(& git -C $root @gitArguments 2>&1 | ForEach-Object { [string]$_ })
+    $exitCode = $LASTEXITCODE
+    $text = ($output -join "`n").Trim()
+    if (-not $text) { $text = '(no output)' }
+    if ($exitCode -ne 0) {
+        $text += "`n[git exit code: $exitCode]"
+    }
+    return $text
+}
+
+function Invoke-OcPatchTool {
+    param($Arguments)
+
+    $edits = @($Arguments.edits)
+    if ($edits.Count -eq 0) { throw 'edits must contain at least one edit.' }
+
+    $states = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+
+    foreach ($edit in $edits) {
+        if ($null -eq $edit -or -not $edit.path) { throw 'Each edit requires a path.' }
+        $path = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
+        Assert-OcExternalPath -Path $path
+        if (-not (Test-Path -LiteralPath $path)) { throw "File not found: $path" }
+        $item = Get-Item -LiteralPath $path
+        if ($item.PSIsContainer) { throw "Path is a directory: $path" }
+
+        if (-not $states.ContainsKey($path)) {
+            $info = Read-OcTextFile -Path $path
+            $states[$path] = @{
+                Path     = $path
+                Info     = $info
+                Original = $info.Text
+                Current  = $info.Text.Replace("`r`n", "`n")
+            }
+            [void]$order.Add($path)
+        }
+
+        $state = $states[$path]
+        $oldString = [string]$edit.oldString
+        $newString = [string]$edit.newString
+        if ([string]::IsNullOrEmpty($oldString)) { throw 'oldString must not be empty.' }
+        $replaceAll = ConvertTo-OcBool -Value $edit.replaceAll -Default $false
+        $oldNormalized = $oldString.Replace("`r`n", "`n")
+        $newNormalized = $newString.Replace("`r`n", "`n")
+
+        $occurrences = Get-OcStringOccurrences -Text $state.Current -Needle $oldNormalized
+        if ($occurrences.Count -eq 0) {
+            throw "oldString was not found in $path"
+        }
+        if ($occurrences.Count -gt 1 -and -not $replaceAll) {
+            $locations = ($occurrences.Lines -join ', ')
+            throw "oldString matches $($occurrences.Count) locations in $path (lines $locations)."
+        }
+        $state.Current = $state.Current.Replace($oldNormalized, $newNormalized)
+    }
+
+    $written = @()
+    try {
+        foreach ($path in $order) {
+            $state = $states[$path]
+            if ($state.Info.NewLine -eq "`r`n") {
+                $updated = $state.Current.Replace("`n", "`r`n")
+            }
+            else {
+                $updated = $state.Current
+            }
+            Add-OcSnapshot -Path $path -Tool 'patch' | Out-Null
+            Write-OcTextFile -Path $path -Text $updated -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
+            $written += $state
+        }
+    }
+    catch {
+        foreach ($state in $written) {
+            try {
+                Write-OcTextFile -Path $state.Path -Text $state.Original -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
+            }
+            catch { }
+        }
+        throw
+    }
+
+    $lines = @("Patched $($order.Count) file(s).")
+    foreach ($path in $order) {
+        $state = $states[$path]
+        $relative = Format-OcPath -Path $path -Root (Get-OcProjectRoot)
+        $lines += "--- $relative"
+        if ($state.Info.NewLine -eq "`r`n") {
+            $updatedText = $state.Current.Replace("`n", "`r`n")
+        }
+        else {
+            $updatedText = $state.Current
+        }
+        $diff = @(Get-OcLineDiff -OldText $state.Original -NewText $updatedText -MaxLines 60)
+        foreach ($line in $diff) {
+            $prefix = '  '
+            if ($line.Type -eq '+') { $prefix = '+ ' }
+            elseif ($line.Type -eq '-') { $prefix = '- ' }
+            $lines += ($prefix + $line.Text)
+        }
+    }
+    return ($lines -join "`n")
 }

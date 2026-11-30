@@ -155,9 +155,10 @@ Select provider number/id:
    - `[4]` 明文写入用户配置（仅用于需要跨机器同步的场景）
 5. OpenAI-compatible provider 会自动请求 `/models` 发现模型；失败会警告，但保留手工输入的模型。
 6. 从编号列表选择默认模型；如果 provider 已保存，模型也会写入用户配置。
-7. `/connect deepseek` 可以跳过菜单直接配置指定 provider；`/connect databricks` 进入 OAuth 流程。
+7. 可以选择用一条最小请求测试连接（token 消耗极小）。
+8. `/connect deepseek` 可以跳过菜单直接配置指定 provider；`/connect databricks` 进入 OAuth 流程。
 
-只切换模型时仍然可以直接用 `/model`。
+只切换模型时仍然可以直接用 `/model`；如果首次启动没有任何可用 provider，会询问是否直接进入向导。
 
 ## Databricks CLI 授权
 
@@ -209,7 +210,7 @@ databricks auth token --profile DEFAULT --output json
 | 命令 | 作用 |
 |---|---|
 | `/help` | 命令与快捷键 |
-| `/model [p/m]` | 查看/切换模型 |
+| `/model [p/m]` | 无参数时交互选择并保存模型；带参数直接切换 |
 | `/models [refresh]` | 列出模型；刷新动态发现 |
 | `/connect [provider]` | 交互式向导：选择/新建 provider、baseURL、密钥、模型 |
 | `/agent [build\|plan\|explore]` | 切换 agent |
@@ -251,6 +252,8 @@ databricks auth token --profile DEFAULT --output json
 | `glob` | `**/*.ps1` 等通配查找 |
 | `grep` | 正则/字面搜索，优先 `rg`，输出 `path:line` |
 | `bash` | 在独立 runspace 中执行 PowerShell，锁定项目目录，可设超时 |
+| `patch` | 一次应用多个精确替换，跨文件；全部校验通过后才写入 |
+| `git` | status/diff/log/show/branch/commit；commit 只提交已暂存内容 |
 | `webfetch` | 抓取 HTTP(S) 并转可读文本 |
 | `todowrite` / `todoread` | 会话 todo |
 | `task` | 派发只读 `explore` 子代理 |
@@ -258,7 +261,7 @@ databricks auth token --profile DEFAULT --output json
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问 |
 
-工具输出超过 50KB / 2000 行会截断；`bash` 默认超时 120 秒，最大 10 分钟。
+工具输出超过 50KB / 2000 行会截断，并把完整内容保存到 `outputs/`；`bash` 默认超时 120 秒，最大 10 分钟。
 
 ## 权限
 
@@ -443,7 +446,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             49 项单元/集成测试
+  run-tests.ps1             53 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
 opencode.example.json       配置示例
@@ -483,6 +486,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 权限规则、会话保存/恢复/undo
 - 交互式 provider 向导（自定义 provider、密钥存储、模型选择）
 - 安全：DPAPI 密钥、敏感文件保护、大输出落盘
+- 模型选择器、Provider 连接测试、首启向导
+- 多文件 patch、结构化 Git 工具
 - 记忆、Skill、插件、子代理、MCP
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 

@@ -418,6 +418,54 @@ Run-Test 'tools: read, write, edit, glob, grep, list, bash, todo' {
     Assert-Match 'task one' ([string]$todo)
 }
 
+Run-Test 'git: status and staged diff' {
+    $project = New-OcTestProject 'git-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    Initialize-OcTools
+
+    $null = & git -C $project init -q 2>&1
+    $null = & git -C $project config user.email 'test@example.com' 2>&1
+    $null = & git -C $project config user.name 'Test User' 2>&1
+    Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'hello'
+    $null = & git -C $project add note.txt 2>&1
+
+    $status = Invoke-OcTool -Name 'git' -Arguments @{ action = 'status' } -SkipPermission
+    Assert-Match 'note.txt' ([string]$status)
+    $diff = Invoke-OcTool -Name 'git' -Arguments @{ action = 'diff'; staged = $true } -SkipPermission
+    Assert-Match 'note.txt' ([string]$diff)
+}
+
+Run-Test 'patch: multi-file edits and all-or-nothing validation' {
+    $project = New-OcTestProject 'patch-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    Initialize-OcTools
+
+    Write-OcTextFile -Path (Join-Path $project 'a.txt') -Text 'A'
+    Write-OcTextFile -Path (Join-Path $project 'b.txt') -Text 'B'
+
+    $result = Invoke-OcTool -Name 'patch' -Arguments @{
+        edits = @(
+            @{ path = 'a.txt'; oldString = 'A'; newString = 'AA' },
+            @{ path = 'b.txt'; oldString = 'B'; newString = 'BB' }
+        )
+    } -SkipPermission
+    Assert-Match 'Patched 2' ([string]$result)
+    Assert-Equal 'AA' (Read-OcTextFile -Path (Join-Path $project 'a.txt')).Text
+    Assert-Equal 'BB' (Read-OcTextFile -Path (Join-Path $project 'b.txt')).Text
+
+    $bad = Invoke-OcTool -Name 'patch' -Arguments @{
+        edits = @(
+            @{ path = 'a.txt'; oldString = 'AA'; newString = 'X' },
+            @{ path = 'b.txt'; oldString = 'MISSING'; newString = 'Y' }
+        )
+    } -SkipPermission
+    Assert-Match 'failed' ([string]$bad)
+    Assert-Equal 'AA' (Read-OcTextFile -Path (Join-Path $project 'a.txt')).Text
+    Assert-Equal 'BB' (Read-OcTextFile -Path (Join-Path $project 'b.txt')).Text
+}
+
 Run-Test 'memory: save, search, get and forget' {
     $project = New-OcTestProject 'memory-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -573,7 +621,7 @@ Run-Test 'wizard: create custom provider interactively' {
     $script:Session = $null
 
     $script:OcConnectAnswers = New-Object System.Collections.Queue
-    foreach ($answer in @('n', 'wizard-test', 'Wizard Test', '1', 'http://127.0.0.1:9/v1', 'n', 'wizard-model', '32000', '4096', 'y', 'y', '1')) {
+    foreach ($answer in @('n', 'wizard-test', 'Wizard Test', '1', 'http://127.0.0.1:9/v1', 'n', 'wizard-model', '32000', '4096', 'y', 'y', '1', 'n')) {
         $script:OcConnectAnswers.Enqueue($answer)
     }
     $script:OcConnectPromptOverride = {
@@ -878,7 +926,7 @@ try {
         $config.providers['ollama'].requiresKey = $false
 
         $script:OcConnectAnswers = New-Object System.Collections.Queue
-        foreach ($answer in @($baseURL, '1')) {
+        foreach ($answer in @($baseURL, '1', 'n')) {
             $script:OcConnectAnswers.Enqueue($answer)
         }
         $script:OcConnectPromptOverride = {
@@ -902,6 +950,36 @@ try {
         $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
         Assert-Equal 'ollama/mock-text' $saved.model
         Assert-Equal $baseURL $saved.providers['ollama'].baseURL
+    }
+
+    Run-Test 'model: global picker' {
+        $project = New-OcMockProject 'model-picker-project'
+        $script:Session = $null
+        $script:OcConnectAnswers = New-Object System.Collections.Queue
+        $script:OcConnectAnswers.Enqueue('1')
+        $script:OcConnectPromptOverride = {
+            param($prompt, $secret)
+            if ($script:OcConnectAnswers.Count -eq 0) { return '' }
+            return [string]$script:OcConnectAnswers.Dequeue()
+        }
+        try {
+            $selected = Select-OcGlobalModel
+        }
+        finally {
+            $script:OcConnectPromptOverride = $null
+        }
+
+        Assert-Equal 0 $script:OcConnectAnswers.Count
+        Assert-Equal 'mock/mock-text' $selected.display
+        Assert-Equal 'mock/mock-text' (Get-OcConfig).model
+        $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
+        Assert-Equal 'mock/mock-text' $saved.model
+    }
+
+    Run-Test 'provider: connection test' {
+        $project = New-OcMockProject 'connection-test-project'
+        $config = Get-OcConfig
+        Assert-True (Test-OcProviderConnection -Provider $config.providers['mock'] -ModelId 'mock-text' -Timeout 10)
     }
 
     Run-Test 'agent: compaction summarizes old messages' {

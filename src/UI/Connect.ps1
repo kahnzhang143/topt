@@ -203,6 +203,118 @@ function Select-OcModelForProvider {
     return $modelId
 }
 
+function Select-OcGlobalModel {
+    param([bool]$Persist = $true)
+
+    $config = Get-OcConfig
+    $models = @(Get-OcAvailableModels)
+    if ($models.Count -eq 0) {
+        Write-OcWarning 'No models are available. Run /connect first.'
+        return $null
+    }
+
+    $current = ''
+    try { $current = (Get-OcCurrentModel -AgentName $script:CurrentAgent).display } catch { }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Models' -Color 'accent' -Bold
+    for ($index = 0; $index -lt $models.Count; $index++) {
+        $model = $models[$index]
+        $mark = ' '
+        if ($model.display -eq $current) { $mark = '*' }
+        Write-OcColor -Text ("  $mark[" + ($index + 1) + "] " + $model.display.PadRight(44)) -Color 'prompt'
+        Write-OcColorLine -Text ("ctx=" + $model.context + "  tools=" + $model.tools) -Color 'muted'
+    }
+
+    $answer = (Read-OcConnectInput -Prompt 'Model number/id (empty keeps current)').Trim()
+    if (-not $answer) { return $null }
+
+    $selected = $null
+    if ($answer -match '^\d+$') {
+        $selectedIndex = [int]$answer - 1
+        if ($selectedIndex -ge 0 -and $selectedIndex -lt $models.Count) {
+            $selected = $models[$selectedIndex]
+        }
+    }
+    else {
+        foreach ($model in $models) {
+            if ($model.display -ieq $answer -or $model.id -ieq $answer -or $model.name -ieq $answer) {
+                $selected = $model
+                break
+            }
+        }
+    }
+
+    if ($null -eq $selected) {
+        Write-OcError 'Model not found.'
+        return $null
+    }
+
+    $config.model = $selected.display
+    if ($script:Session) {
+        $script:Session.model = $selected.display
+        Save-OcSession
+    }
+
+    if ($Persist) {
+        $definition = $selected.providerConfig.models[$selected.id]
+        $patch = @{ model = $selected.display }
+        if ($definition) {
+            $patch.providers = @{
+                $selected.provider = @{
+                    models = @{ $selected.id = $definition }
+                }
+            }
+        }
+        [void](Save-OcUserConfig -Patch $patch)
+    }
+
+    Write-OcSuccess ("Model set to " + $selected.display)
+    return $selected
+}
+
+function Test-OcProviderConnection {
+    param(
+        $Provider,
+        [string]$ModelId,
+        [int]$Timeout = 30
+    )
+
+    if ($null -eq $Provider -or -not $ModelId) { return $false }
+    if (-not $Provider.models.ContainsKey($ModelId)) { return $false }
+
+    $model = New-OcModelObject -Provider $Provider -Key $ModelId -Definition $Provider.models[$ModelId]
+    try {
+        [void](Invoke-OcChat -Provider $Provider -Model $model -Messages @(@{ role = 'user'; content = 'Reply with OK.' }) `
+                -Tools @() -Options @{ MaxTokens = 1; RequestTimeout = $Timeout; ChunkTimeout = $Timeout })
+        Write-OcSuccess 'Connection test succeeded.'
+        return $true
+    }
+    catch {
+        Write-OcWarning ('Connection test failed: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Invoke-OcFirstRunSetup {
+    if (@(Get-OcAvailableModels).Count -gt 0) { return }
+
+    Write-OcWarning 'No provider is configured yet.'
+    $answer = Read-OcConnectInput -Prompt 'Open the provider wizard now? [Y/n]'
+    if ($answer -match '^(n|no)$') { return }
+
+    Connect-OcProviderInteractive
+
+    if ($script:Session) {
+        try {
+            $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+            $script:Session.model = $model.display
+            Save-OcSession
+        }
+        catch { }
+    }
+}
+
 function Connect-OcExistingProvider {
     param([string]$ProviderId)
 
@@ -334,7 +446,13 @@ function Connect-OcExistingProvider {
         }
     }
 
-    [void](Select-OcModelForProvider -ProviderId $ProviderId -Persist $persistModel)
+    $selectedModel = Select-OcModelForProvider -ProviderId $ProviderId -Persist $persistModel
+    if ($selectedModel) {
+        $testAnswer = Read-OcConnectInput -Prompt 'Test this connection with a tiny request? [Y/n]'
+        if ($testAnswer -notmatch '^(n|no)$') {
+            [void](Test-OcProviderConnection -Provider $config.providers[$ProviderId] -ModelId $selectedModel)
+        }
+    }
 }
 
 function Connect-OcCustomProvider {
@@ -497,7 +615,13 @@ function Connect-OcCustomProvider {
         }
     }
 
-    [void](Select-OcModelForProvider -ProviderId $id -DefaultModel $modelId -Persist $saveProvider)
+    $selectedModel = Select-OcModelForProvider -ProviderId $id -DefaultModel $modelId -Persist $saveProvider
+    if ($selectedModel) {
+        $testAnswer = Read-OcConnectInput -Prompt 'Test this connection with a tiny request? [Y/n]'
+        if ($testAnswer -notmatch '^(n|no)$') {
+            [void](Test-OcProviderConnection -Provider $config.providers[$id] -ModelId $selectedModel)
+        }
+    }
 }
 
 function Connect-OcProviderInteractive {

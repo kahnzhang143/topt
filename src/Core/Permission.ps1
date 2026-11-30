@@ -74,8 +74,9 @@ function Get-OcPermissionDecision {
     $actionKey = $Action.ToLowerInvariant()
     if (-not $Resource) { $Resource = '*' }
 
-    if ($script:PermissionOptions.ReadOnly -and $actionKey -in @('edit', 'write', 'bash')) {
-        return 'deny'
+    if ($script:PermissionOptions.ReadOnly) {
+        if ($actionKey -in @('edit', 'write', 'bash')) { return 'deny' }
+        if ($actionKey -eq 'git' -and $Resource -eq 'commit') { return 'deny' }
     }
 
     if ($script:PermissionAlways.ContainsKey("$actionKey|$Resource")) {
@@ -169,6 +170,25 @@ function Get-OcPermissionPreview {
         }
         'webfetch' {
             $lines += @{ Text = [string]$Arguments.url; Color = 'muted' }
+        }
+        'git' {
+            $action = [string]$Arguments.action
+            if (-not $action) { $action = 'status' }
+            $lines += @{ Text = ('git ' + $action); Color = 'muted' }
+            if ($action -eq 'commit' -and $Arguments.message) {
+                $lines += @{ Text = ('message: ' + [string]$Arguments.message); Color = 'warning' }
+            }
+        }
+        'patch' {
+            foreach ($edit in @($Arguments.edits)) {
+                if ($edit -and $edit.path) {
+                    $lines += @{ Text = ('edit ' + [string]$edit.path); Color = 'muted' }
+                    $oldFirst = ([string]$edit.oldString -split "`r?`n") | Select-Object -First 1
+                    $newFirst = ([string]$edit.newString -split "`r?`n") | Select-Object -First 1
+                    if ($oldFirst) { $lines += @{ Text = ('  - ' + $oldFirst); Color = 'diffDel' } }
+                    if ($newFirst) { $lines += @{ Text = ('  + ' + $newFirst); Color = 'diffAdd' } }
+                }
+            }
         }
         default {
             $summary = Format-OcToolArgs -Name $ToolName -Arguments $Arguments

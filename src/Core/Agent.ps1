@@ -60,6 +60,7 @@ function Start-OpenCode {
 
     if (-not $Options.Run) {
         Initialize-OcInput
+        Invoke-OcFirstRunSetup
     }
 
     $exitCode = 1
