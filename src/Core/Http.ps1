@@ -20,7 +20,7 @@ function Get-OcHttpClient {
 
     $client = [System.Net.Http.HttpClient]::new($handler)
     $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd("opencode-ps/$script:OcVersion")
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("topt/$script:OcVersion")
 
     $script:OcHttpClient = $client
     return $client

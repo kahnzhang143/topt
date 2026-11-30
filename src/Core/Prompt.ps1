@@ -146,7 +146,7 @@ Cite file paths and line numbers. Do not edit files. Prioritize findings by seve
     $environment = Get-OcEnvironmentContext
 
     $prompt = @"
-You are OpenCode-PS, a coding agent implemented entirely in Windows PowerShell.
+You are topt, a coding agent implemented entirely in Windows PowerShell.
 
 # Environment
 $environment

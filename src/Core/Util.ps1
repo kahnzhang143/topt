@@ -334,6 +334,24 @@ function Get-OcProjectHash {
     return Get-OcStringHash -Text $normalized -Length 12
 }
 
+function Copy-OcLegacyDataDir {
+    param([string]$HomeDir, [string]$Target)
+
+    # One-time migration from the old data directory. The old copy is kept as a backup.
+    if (-not $HomeDir) { return $false }
+    if (Test-Path -LiteralPath $Target) { return $false }
+    $legacy = Join-Path $HomeDir '.opencode-ps'
+    if (-not (Test-Path -LiteralPath $legacy)) { return $false }
+
+    try {
+        Copy-Item -LiteralPath $legacy -Destination $Target -Recurse -Force
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Get-OcDataDir {
     if ($script:OcDataDir) { return $script:OcDataDir }
     if ($env:OPENCODE_PS_HOME) {
@@ -342,7 +360,8 @@ function Get-OcDataDir {
     else {
         $homeDir = $HOME
         if (-not $homeDir) { $homeDir = [Environment]::GetFolderPath('UserProfile') }
-        $dir = Join-Path $homeDir '.opencode-ps'
+        $dir = Join-Path $homeDir '.topt'
+        [void](Copy-OcLegacyDataDir -HomeDir $homeDir -Target $dir)
     }
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -370,7 +389,7 @@ function Initialize-OcLogging {
     if (-not (Test-Path -LiteralPath $logDir)) {
         New-Item -ItemType Directory -Force -Path $logDir | Out-Null
     }
-    $name = 'opencode-ps-{0}.log' -f (Get-Date).ToString('yyyyMMdd')
+    $name = 'topt-{0}.log' -f (Get-Date).ToString('yyyyMMdd')
     $script:OcLogPath = Join-Path $logDir $name
     Write-OcLog -Level 'INFO' -Message ("session start project={0}" -f $ProjectRoot)
 }
@@ -789,7 +808,7 @@ function Get-OcTerminalWidth {
 }
 
 function Get-OcTempPath {
-    param([string]$Name = 'opencode-ps')
+    param([string]$Name = 'topt')
     $base = [System.IO.Path]::GetTempPath()
     $dir = Join-Path $base $Name
     if (-not (Test-Path -LiteralPath $dir)) {

@@ -201,7 +201,7 @@ function Send-OcMcpRequest {
             Send-OcMcpRaw -Server $Server -Object @{
                 jsonrpc = '2.0'
                 id      = $message.id
-                error   = @{ code = -32601; message = 'Method not supported by OpenCode-PS' }
+                error   = @{ code = -32601; message = 'Method not supported by topt' }
             }
         }
     }
@@ -271,7 +271,7 @@ function Start-OcMcpHttpServer {
     [void](Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{
             protocolVersion = '2025-03-26'
             capabilities    = @{}
-            clientInfo      = @{ name = 'opencode-ps'; version = $script:OcVersion }
+            clientInfo      = @{ name = 'topt'; version = $script:OcVersion }
         })
     [void](Send-OcMcpRequest -Server $server -Method 'notifications/initialized' -Params $null -Notification)
 
@@ -298,7 +298,7 @@ function Start-OcMcpServer {
     if ($Config.type) { $transport = ([string]$Config.type).ToLowerInvariant() }
     if ($Config.url -or $Config.serverUrl) { $transport = 'http' }
     if ($transport -eq 'sse') {
-        throw "MCP server '$Name' uses the legacy SSE transport, which OpenCode-PS does not support. Point url at the streamable HTTP endpoint instead (often /mcp)."
+        throw "MCP server '$Name' uses the legacy SSE transport, which topt does not support. Point url at the streamable HTTP endpoint instead (often /mcp)."
     }
     if ($transport -in @('http', 'streamable', 'streamable-http')) {
         return Start-OcMcpHttpServer -Name $Name -Config $Config
@@ -368,7 +368,7 @@ function Start-OcMcpServer {
         $initialize = Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{
             protocolVersion = '2024-11-05'
             capabilities    = @{}
-            clientInfo      = @{ name = 'opencode-ps'; version = $script:OcVersion }
+            clientInfo      = @{ name = 'topt'; version = $script:OcVersion }
         }
         Send-OcMcpRaw -Server $server -Object @{
             jsonrpc = '2.0'

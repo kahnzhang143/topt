@@ -284,19 +284,18 @@ function Write-OcBanner {
     if ($config.ui -and $config.ui.banner -eq $false) { return }
 
     $art = @(
-        '  ___                    _        ____  ____',
-        ' / _ \ _ __   ___ _ __ | | ___  |  _ \/ ___|',
-        '| | | | ''_ \ / _ \ ''_ \| |/ _ \ | |_) \___ \',
-        '| |_| | |_) |  __/ | | | |  __/ |  __/ ___) |',
-        ' \___/| .__/ \___|_| |_|_|\___| |_|  |____/',
-        '      |_|'
+        ' _____ ___  ____ _____',
+        '|_   _/ _ \|  _ \_   _|',
+        '  | || | | | |_) || |',
+        '  | || |_| |  __/ | |',
+        '  |_| \___/|_|    |_|'
     )
     Write-OcBlankLine
     foreach ($line in $art) {
         Write-OcColorLine -Text $line -Color 'accent'
     }
     Write-OcBlankLine
-    Write-OcColor -Text '  OpenCode-PS ' -Color 'accent' -Bold
+    Write-OcColor -Text '  topt ' -Color 'accent' -Bold
     Write-OcColorLine -Text $script:OcVersion -Color 'muted'
     if ($ModelDisplay) {
         Write-OcColor -Text '  model ' -Color 'border'

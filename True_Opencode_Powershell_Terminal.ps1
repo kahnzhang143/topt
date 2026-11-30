@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    OpenCode-PS - a native PowerShell coding agent.
+    topt - a native PowerShell coding agent.
 .DESCRIPTION
     Runs entirely in Windows PowerShell. No node, no opencode.exe.
     Start interactive mode by running this script with no arguments.
@@ -34,13 +34,13 @@ $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 'src\OpenCodePS.psm1'
 
 if ($Version) {
-    Write-Output 'OpenCode-PS 0.1.0'
+    Write-Output 'topt 0.1.0'
     exit 0
 }
 
 if ($Help) {
     @'
-OpenCode-PS 0.1.0 - native PowerShell coding agent
+topt 0.1.0 - native PowerShell coding agent
 
 Usage:
   .\True_Opencode_Powershell_Terminal.ps1 [options] [task]
@@ -71,7 +71,7 @@ Interactive commands:
   /               List commands at an empty prompt
 
 Config:
-  %USERPROFILE%\.opencode-ps\config.json(c)
+  %USERPROFILE%\.topt\config.json(c)
   .\opencode.json(c), .\.opencode\opencode.json(c)
   See opencode.example.json and README.md.
 '@ | Write-Output
@@ -87,7 +87,7 @@ try {
     Import-Module $modulePath -Force -ErrorAction Stop -WarningAction SilentlyContinue
 }
 catch {
-    Write-Host "error: failed to load OpenCode-PS module: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "error: failed to load topt module: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
     exit 1
 }

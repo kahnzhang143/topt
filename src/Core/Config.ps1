@@ -168,7 +168,7 @@ function Get-OcBuiltinProviders {
             models  = @{}
             headers = @{
                 'HTTP-Referer' = 'https://github.com/anomalyco/opencode'
-                'X-Title'      = 'OpenCode-PS'
+                'X-Title'      = 'topt'
             }
         }
         ollama     = @{

@@ -1,4 +1,4 @@
-# OpenCode-PS
+# topt
 
 用**纯 Windows PowerShell** 重构的编码 agent，参考 [opencode](https://github.com/anomalyco/opencode) 的能力模型与配置习惯，但**不调用 opencode.exe，也不依赖 node/npm**。
 
@@ -9,7 +9,7 @@
 | 能力 | 说明 |
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
-| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\OpenCode-PS` 并生成 `topt` 启动器 |
+| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\topt` 并生成 `topt` 启动器 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -45,12 +45,12 @@ cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
 # 方式二：执行策略受限时
 powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
 
-# 方式三：安装到 %LOCALAPPDATA%\OpenCode-PS，生成 topt 启动器并（可选）加入 PATH
+# 方式三：安装到 %LOCALAPPDATA%\topt，生成 topt 启动器并（可选）加入 PATH
 .\install.ps1 -AddToPath
 topt
 ```
 
-`install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.opencode-ps`，卸载用 `.\install.ps1 -Uninstall`。
+`install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.topt`，卸载用 `.\install.ps1 -Uninstall`。
 
 首次使用需要配置一个 provider。两种方式：
 
@@ -86,7 +86,7 @@ notepad .\opencode.json
 
 ## 工作区切换
 
-工作区就是项目根目录。会话、快照、记忆、日志按工作区隔离（`%USERPROFILE%\.opencode-ps\projects\<hash>\`）。
+工作区就是项目根目录。会话、快照、记忆、日志按工作区隔离（`%USERPROFILE%\.topt\projects\<hash>\`）。
 
 ```powershell
 # 启动时指定（目录必须已存在）
@@ -103,14 +103,14 @@ topt -Project C:\Users\kahnz\Downloads\Projects\新项目
 | `/workspace switch 2` 或 `/workspace 2` | 按列表编号切换 |
 | `/workspace switch C:\path\to\dir` | 按路径切换 |
 
-切换时会先保存旧会话、停掉旧工作区的 MCP 连接，然后重新加载配置、会话、工具表、插件、技能与自定义命令；新工作区没有历史会话时会自动新建一个。索引存在 `%USERPROFILE%\.opencode-ps\workspaces.json`，最多保留 30 条。
+切换时会先保存旧会话、停掉旧工作区的 MCP 连接，然后重新加载配置、会话、工具表、插件、技能与自定义命令；新工作区没有历史会话时会自动新建一个。索引存在 `%USERPROFILE%\.topt\workspaces.json`，最多保留 30 条。
 
 ## Provider 配置
 
 配置优先级从低到高：
 
 1. 内置默认值与 provider 模板
-2. `%USERPROFILE%\.opencode-ps\config.json(c)`
+2. `%USERPROFILE%\.topt\config.json(c)`
 3. 项目根 `opencode.json(c)`
 4. 项目 `.opencode\opencode.json(c)`
 5. `-Config <path>`
@@ -348,7 +348,7 @@ CLI 开关：
 
 ## 会话、撤销与压缩
 
-- 会话保存在 `%USERPROFILE%\.opencode-ps\projects\<hash>\sessions\`
+- 会话保存在 `%USERPROFILE%\.topt\projects\<hash>\sessions\`
 - `-Continue` 恢复当前项目最近会话
 - `-Session <id前缀>` 恢复指定会话
 - `/sessions` 列表选择
@@ -440,7 +440,7 @@ MCP server 是外部进程或远程服务，请只配置可信来源。
 
 加载位置：
 
-- 全局：`%USERPROFILE%\.opencode-ps\plugins\*.ps1`（自动加载）
+- 全局：`%USERPROFILE%\.topt\plugins\*.ps1`（自动加载）
 - 项目：`.opencode\plugins\*.ps1` **只有**在配置 `plugins` 中显式列出时才加载，避免克隆仓库自动执行代码
 
 插件是任意 PowerShell 代码，拥有当前用户权限。只加载你信任的插件。
@@ -464,7 +464,7 @@ version: 1.0
 
 发现位置：
 
-- `%USERPROFILE%\.opencode-ps\skills\*\SKILL.md`
+- `%USERPROFILE%\.topt\skills\*\SKILL.md`
 - `<project>\.opencode\skills\*\SKILL.md`
 - `<project>\.claude\skills\*\SKILL.md`
 - 配置 `skills.paths` 中的目录或文件
@@ -473,7 +473,7 @@ version: 1.0
 
 ## 自定义命令
 
-在 `.opencode\commands\` 或 `%USERPROFILE%\.opencode-ps\commands\` 放置 Markdown 文件，即可得到 `/name` 命令：
+在 `.opencode\commands\` 或 `%USERPROFILE%\.topt\commands\` 放置 Markdown 文件，即可得到 `/name` 命令：
 
 ```markdown
 ---
@@ -494,8 +494,8 @@ Please review $ARGUMENTS and report concrete findings.
 
 ## 记忆
 
-- 全局：`%USERPROFILE%\.opencode-ps\memory\global.json`
-- 项目：`%USERPROFILE%\.opencode-ps\projects\<hash>\memory.json`
+- 全局：`%USERPROFILE%\.topt\memory\global.json`
+- 项目：`%USERPROFILE%\.topt\projects\<hash>\memory.json`
 - 检索：英文词 + 中文 2-gram，标题/标签加权 + 最近使用
 - 启动时注入最多 5 条相关记忆摘要
 - `/remember <text>` 手动保存
@@ -510,7 +510,7 @@ Please review $ARGUMENTS and report concrete findings.
 - `<project>\AGENTS.md`
 - `<project>\CLAUDE.md`
 - `<project>\.opencode\AGENTS.md`
-- `%USERPROFILE%\.opencode-ps\AGENTS.md`
+- `%USERPROFILE%\.topt\AGENTS.md`
 
 内容会注入系统提示，适合写项目约定、构建/测试命令、禁止事项。`/init` 可生成模板。
 
@@ -536,7 +536,7 @@ docs/superpowers/           设计规格与实现计划
 运行时数据：
 
 ```text
-%USERPROFILE%\.opencode-ps\
+%USERPROFILE%\.topt\
   config.json
   history.txt
   projects\<hash>\
@@ -584,7 +584,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 不支持 LSP 诊断、worktree、JS 插件、Code Mode、浏览器集成
 - MCP 支持 stdio 与 Streamable HTTP；不支持老式 HTTP+SSE（`GET /sse` 端点）
 - `bash` 工具运行在干净 runspace，不继承你当前会话的函数/别名；交互式程序（如 `git rebase -i`、`vim`）不支持
-- 工具输出超限会截断，完整内容写入 `%USERPROFILE%\.opencode-ps\outputs\`（保留 7 天或最多 200 个文件）
+- 工具输出超限会截断，完整内容写入 `%USERPROFILE%\.topt\outputs\`（保留 7 天或最多 200 个文件）
 - 只读工具（read / grep / glob / list / lint）可并行执行，其余工具仍串行；有插件或 `-Json` 时全部串行
 - 不做自动 git commit；`/commit` 默认要你确认，`-Yes` 时自动确认并提交
 - 插件、MCP server 都是受信任代码，默认只自动加载全局插件
@@ -597,7 +597,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
-- 大输出会自动保存到 `%USERPROFILE%\.opencode-ps\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
+- 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - 不要把密钥写进项目里的 `opencode.json`
 
@@ -612,7 +612,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 中文输出乱码 | 使用 Windows Terminal；脚本本身保持 ASCII，控制台设为 UTF-8 |
 | PSReadLine 补全/斜杠提示不生效 | 确认使用控制台宿主，且没有设置 `$env:OPENCODE_PS_NO_PSREADLINE=1`；该变量会禁用 PSReadLine |
 | MCP 启动失败 | 检查 command 是否在 PATH、`/mcp restart <name>`、`-DebugLog` 查看日志 |
-| 想看日志 | `.\True_Opencode_Powershell_Terminal.ps1 -DebugLog`，日志在 `%USERPROFILE%\.opencode-ps\logs\` |
+| 想看日志 | `.\True_Opencode_Powershell_Terminal.ps1 -DebugLog`，日志在 `%USERPROFILE%\.topt\logs\` |
 
 ## 与 opencode 的关系
 

@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs OpenCode-PS into a local folder and creates a topt launcher.
+    Installs topt into a local folder and creates a topt launcher.
 
 .DESCRIPTION
     Copies the runtime files to InstallDir, then writes topt.cmd and
     topt.ps1. Runtime data (config, sessions, memory) stays in
-    %USERPROFILE%\.opencode-ps and is never touched by this script.
+    %USERPROFILE%\.topt and is never touched by this script.
 
 .EXAMPLE
     .\install.ps1
@@ -19,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'OpenCode-PS'),
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'topt'),
     [switch]$AddToPath,
     [switch]$Uninstall
 )
@@ -78,7 +78,7 @@ if (-not (Test-Path -LiteralPath $entryPath)) {
 }
 
 if ($Uninstall) {
-    Write-InstallStep ('Uninstalling OpenCode-PS from ' + $InstallDir)
+    Write-InstallStep ('Uninstalling topt from ' + $InstallDir)
     if (Test-Path -LiteralPath $InstallDir) {
         Remove-Item -LiteralPath $InstallDir -Recurse -Force
         Write-InstallOk ('Removed ' + $InstallDir)
@@ -87,11 +87,20 @@ if ($Uninstall) {
         Write-InstallNote ('Nothing to remove at ' + $InstallDir)
     }
     if ($AddToPath) { Remove-UserPath -Directory $InstallDir }
-    Write-InstallNote 'Your data in %USERPROFILE%\.opencode-ps was not touched.'
+    Write-InstallNote 'Your data in %USERPROFILE%\.topt was not touched.'
     return
 }
 
-Write-InstallStep ('Installing OpenCode-PS to ' + $InstallDir)
+Write-InstallStep ('Installing topt to ' + $InstallDir)
+
+# Remove a previous install that lived under a different name.
+$legacyInstallDir = Join-Path $env:LOCALAPPDATA 'OpenCode-PS'
+if ($legacyInstallDir -ne $InstallDir -and (Test-Path -LiteralPath $legacyInstallDir)) {
+    Remove-UserPath -Directory $legacyInstallDir
+    Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force
+    Write-InstallOk ('Removed legacy install ' + $legacyInstallDir)
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $items = @($entryName, 'README.md', 'opencode.example.json', 'src')
@@ -134,7 +143,7 @@ Write-InstallOk ('Wrote ' + $ps1Path)
 if ($AddToPath) { [void](Add-UserPath -Directory $InstallDir) }
 
 Write-Host ''
-Write-InstallOk ('OpenCode-PS installed at ' + $InstallDir)
+Write-InstallOk ('topt installed at ' + $InstallDir)
 Write-Host '   Run it with:' -ForegroundColor Gray
 Write-Host ('     ' + (Join-Path $InstallDir 'topt.cmd')) -ForegroundColor Gray
 if ($AddToPath) {

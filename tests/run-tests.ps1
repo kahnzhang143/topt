@@ -529,6 +529,30 @@ Run-Test 'lint: syntax check and edit hints' {
     Assert-True ($null -ne $lintTool)
 }
 
+Run-Test 'data: legacy directory migration' {
+    $homeDir = Join-Path $env:OPENCODE_PS_HOME 'migration-home'
+    New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+    $legacy = Join-Path $homeDir '.opencode-ps'
+    New-Item -ItemType Directory -Force -Path (Join-Path $legacy 'projects') | Out-Null
+    Write-OcTextFile -Path (Join-Path $legacy 'config.json') -Text '{"model":"mock/mock-text"}'
+
+    $target = Join-Path $homeDir '.topt'
+    $copied = Copy-OcLegacyDataDir -HomeDir $homeDir -Target $target
+    Assert-True $copied
+    Assert-True (Test-Path -LiteralPath (Join-Path $target 'config.json'))
+    Assert-True (Test-Path -LiteralPath (Join-Path $target 'projects'))
+
+    # An existing target must never be overwritten.
+    $again = Copy-OcLegacyDataDir -HomeDir $homeDir -Target $target
+    Assert-False $again
+
+    # No legacy directory means nothing to migrate.
+    $emptyHome = Join-Path $env:OPENCODE_PS_HOME 'migration-empty'
+    New-Item -ItemType Directory -Force -Path $emptyHome | Out-Null
+    $none = Copy-OcLegacyDataDir -HomeDir $emptyHome -Target (Join-Path $emptyHome '.topt')
+    Assert-False $none
+}
+
 Run-Test 'workspace: index, create, switch and list' {
     $project = New-OcTestProject 'workspace-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })

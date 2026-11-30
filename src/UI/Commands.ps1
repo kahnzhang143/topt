@@ -28,7 +28,7 @@ function Get-OcSlashCommandList {
         @{ name = '/paste'; description = 'Enter multi-line input' },
         @{ name = '/theme'; description = 'Switch dark or light theme' },
         @{ name = '/clear'; description = 'Clear the screen' },
-        @{ name = '/exit'; description = 'Exit OpenCode-PS' }
+        @{ name = '/exit'; description = 'Exit topt' }
     )
 
     try {
