@@ -39,7 +39,7 @@
 ## 快速开始
 
 ```powershell
-cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
+cd C:\path\to\True_Opencode_Powershell_Terminal
 
 # 方式一：直接运行
 .\True_Opencode_Powershell_Terminal.ps1
@@ -122,7 +122,7 @@ notepad .\opencode.json
 
 ```powershell
 # 启动时指定（目录必须已存在）
-topt -Project C:\Users\kahnz\Downloads\Projects\新项目
+topt -Project C:\path\to\新项目
 ```
 
 运行中：
