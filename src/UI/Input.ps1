@@ -374,7 +374,7 @@ function Write-OcSlashHints {
     param($Results = $null)
 
     if ($null -ne $Results -and @($Results).Count -gt 0) {
-        $items = @($Results | Select-Object -First 20)
+        $items = @($Results)
         Write-OcBlankLine
         Write-OcColorLine -Text '  Completions' -Color 'accent' -Bold
         foreach ($item in $items) {
@@ -385,11 +385,8 @@ function Write-OcSlashHints {
                 Write-OcColorLine -Text $tip -Color 'muted'
             }
             else {
-                Write-OcColorLine -Text ('  ' + $text) -Color 'muted'
+                Write-OcColorLine -Text ('  ' + $text) -Color 'muted' -NoTranslate
             }
-        }
-        if (@($Results).Count -gt 20) {
-            Write-OcColorLine -Text '  ... more matches' -Color 'border'
         }
         return
     }
@@ -399,14 +396,16 @@ function Write-OcSlashHints {
 
     Write-OcBlankLine
     Write-OcColorLine -Text '  Commands' -Color 'accent' -Bold
-    $columns = 4
-    $width = 18
-    for ($index = 0; $index -lt $commands.Count; $index += $columns) {
-        $cells = @()
-        for ($offset = 0; $offset -lt $columns -and ($index + $offset) -lt $commands.Count; $offset++) {
-            $cells += ([string]$commands[$index + $offset].name).PadRight($width)
+    foreach ($command in $commands) {
+        $name = [string]$command.name
+        $tip = [string]$command.description
+        if ($tip) {
+            Write-OcColor -Text ('  ' + $name.PadRight(28)) -Color 'prompt' -NoTranslate
+            Write-OcColorLine -Text $tip -Color 'muted'
         }
-        Write-OcColorLine -Text ('  ' + ($cells -join '')) -Color 'muted' -NoTranslate
+        else {
+            Write-OcColorLine -Text ('  ' + $name) -Color 'muted' -NoTranslate
+        }
     }
     Write-OcColorLine -Text '  Type a command or press Tab to narrow.' -Color 'border'
 }
