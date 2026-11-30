@@ -109,7 +109,7 @@ function Write-OcWorkspaceList {
     $current = Get-OcProjectRoot
 
     if ($entries.Count -eq 0) {
-        Write-OcInfo ('No saved workspaces yet. Current: ' + $current)
+        Write-OcInfo (Get-OcText 'No saved workspaces yet. Current: {0}' $current)
         return
     }
 
@@ -143,7 +143,7 @@ function Switch-OcWorkspace {
             throw "Workspace not found: $target. Use /workspace new <path> to create it."
         }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
-        Write-OcInfo ('Created directory ' + $target)
+        Write-OcInfo (Get-OcText 'Created directory {0}' $target)
     }
     if (-not (Test-Path -LiteralPath $target -PathType Container)) {
         throw "Workspace path is not a directory: $target"
@@ -223,7 +223,7 @@ function Invoke-OcWorkspaceCommand {
             }
             $target = Resolve-OcPath -Path $rest -Base (Get-OcProjectRoot)
             [void](Switch-OcWorkspace -Path $target -Create)
-            Write-OcSuccess ('Workspace created: ' + (Get-OcProjectRoot))
+            Write-OcSuccess (Get-OcText 'Workspace created: {0}' (Get-OcProjectRoot))
         }
         'switch' {
             if (-not $rest) {
@@ -232,12 +232,12 @@ function Invoke-OcWorkspaceCommand {
             }
             $target = Resolve-OcWorkspaceReference -Reference $rest
             [void](Switch-OcWorkspace -Path $target)
-            Write-OcSuccess ('Workspace: ' + (Get-OcProjectRoot))
+            Write-OcSuccess (Get-OcText 'Workspace: {0}' (Get-OcProjectRoot))
         }
         default {
             $target = Resolve-OcWorkspaceReference -Reference $text
             [void](Switch-OcWorkspace -Path $target)
-            Write-OcSuccess ('Workspace: ' + (Get-OcProjectRoot))
+            Write-OcSuccess (Get-OcText 'Workspace: {0}' (Get-OcProjectRoot))
         }
     }
 }

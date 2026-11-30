@@ -143,7 +143,7 @@ function Invoke-OcRepl {
             if ($line.StartsWith('!')) {
                 $command = $line.Substring(1).Trim()
                 if ($command) {
-                    Write-OcInfo "Running: $command"
+                    Write-OcInfo (Get-OcText 'Running: {0}' $command)
                     $output = Invoke-OcPowerShellCommand -Command $command -Cwd (Get-OcProjectRoot) -TimeoutMs 120000
                     Write-OcColorLine -Text $output -Color 'assistant'
                 }
@@ -497,7 +497,7 @@ function Invoke-OcAgentTurn {
         }
 
         if ($renderer) { Complete-OcStreamRenderer -Renderer $renderer }
-        $limitMessage = "Stopped after $maxSteps steps without a final answer."
+        $limitMessage = (Get-OcText 'Stopped after {0} steps without a final answer.' $maxSteps)
         if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $limitMessage } }
         elseif (-not $Quiet) { Write-OcWarning $limitMessage }
         else { [Console]::Error.WriteLine($limitMessage) }
@@ -683,7 +683,7 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
             Save-OcSession
         }
         if (-not $script:PermissionOptions.NonInteractive) {
-            Write-OcInfo "Compacted context: $beforeTokens -> $afterTokens tokens."
+            Write-OcInfo (Get-OcText 'Compacted context: {0} -> {1} tokens.' @($beforeTokens, $afterTokens))
         }
         return $result
     }

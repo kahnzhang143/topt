@@ -150,10 +150,12 @@ function Write-OcColor {
     param(
         [string]$Text,
         [string]$Color,
-        [switch]$Bold
+        [switch]$Bold,
+        [switch]$NoTranslate
     )
 
     if ($null -eq $Text) { return }
+    if (-not $NoTranslate) { $Text = Convert-OcUiText -Text $Text }
     if (-not $script:OcAnsiEnabled -or (-not $Color -and -not $Bold)) {
         [Console]::Write($Text)
         return
@@ -169,9 +171,10 @@ function Write-OcColorLine {
     param(
         [string]$Text = '',
         [string]$Color,
-        [switch]$Bold
+        [switch]$Bold,
+        [switch]$NoTranslate
     )
-    Write-OcColor -Text $Text -Color $Color -Bold:$Bold
+    Write-OcColor -Text $Text -Color $Color -Bold:$Bold -NoTranslate:$NoTranslate
     [Console]::Write([Environment]::NewLine)
 }
 
@@ -204,38 +207,42 @@ function Write-OcStatusLine {
     if ($Model) { $parts += $Model }
     if ($ContextLimit -gt 0) {
         $percent = [Math]::Min(100, [Math]::Round(($ContextUsed / [double]$ContextLimit) * 100))
-        $parts += ('ctx {0}%' -f $percent)
+        $parts += (Get-OcText 'ctx {0}%' $percent)
     }
     if ($Seconds -gt 0) { $parts += (Format-OcDuration -Seconds $Seconds) }
     if ($InputTokens -gt 0 -or $OutputTokens -gt 0) {
-        $parts += ('tok {0}/{1}' -f $InputTokens, $OutputTokens)
+        $parts += (Get-OcText 'tok {0}/{1}' @($InputTokens, $OutputTokens))
     }
     if ($CacheReadTokens -gt 0 -and $InputTokens -gt 0) {
         $percent = [Math]::Min(100, [Math]::Round(($CacheReadTokens / [double]($InputTokens + $CacheReadTokens)) * 100))
-        $parts += ('cache {0}%' -f $percent)
+        $parts += (Get-OcText 'cache {0}%' $percent)
     }
     if ($SessionId) { $parts += $SessionId }
 
     Write-OcBlankLine
-    Write-OcColorLine -Text ('  ' + ($parts -join '  |  ')) -Color 'muted'
+    Write-OcColorLine -Text ('  ' + ($parts -join '  |  ')) -Color 'muted' -NoTranslate
 }
 
 function Write-OcError {
     param([string]$Message)
+    $Message = Convert-OcUiText -Text $Message
     Write-OcModeLine -Text ("  x " + $Message) -Color 'error'
 }
 
 function Write-OcWarning {
     param([string]$Message)
+    $Message = Convert-OcUiText -Text $Message
     Write-OcModeLine -Text ("  ! " + $Message) -Color 'warning'
 }
 
 function Write-OcSuccess {
     param([string]$Message)
+    $Message = Convert-OcUiText -Text $Message
     Write-OcModeLine -Text ("  + " + $Message) -Color 'success'
 }
 
 function Write-OcInfo {
     param([string]$Message)
+    $Message = Convert-OcUiText -Text $Message
     Write-OcModeLine -Text ("  . " + $Message) -Color 'muted'
 }

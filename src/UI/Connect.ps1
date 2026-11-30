@@ -77,7 +77,7 @@ function Select-OcProviderForConnect {
         if ($id -ieq $answer) { return @{ Kind = 'existing'; Id = $id } }
     }
 
-    Write-OcError "Unknown provider: $answer"
+    Write-OcError (Get-OcText 'Unknown provider: {0}' $answer)
     return $null
 }
 
@@ -131,7 +131,7 @@ function Select-OcModelForProvider {
             Write-OcColorLine -Text ("ctx=" + $definition.context + "  tools=" + $definition.tools) -Color 'muted'
         }
         if ($keys.Count -gt $displayKeys.Count) {
-            Write-OcInfo "Showing first $($displayKeys.Count) of $($keys.Count) models; you can type another id."
+            Write-OcInfo (Get-OcText 'Showing first {0} of {1} models; you can type another id.' @($displayKeys.Count, $keys.Count))
         }
         Write-OcColorLine -Text '  [m] Enter a model id manually' -Color 'prompt'
     }
@@ -156,7 +156,7 @@ function Select-OcModelForProvider {
             $modelId = $displayKeys[$selected]
         }
         else {
-            Write-OcWarning "Invalid model number: $answer"
+            Write-OcWarning (Get-OcText 'Invalid model number: {0}' $answer)
             return $null
         }
     }
@@ -199,7 +199,7 @@ function Select-OcModelForProvider {
                 }
             })
     }
-    Write-OcSuccess "Default model: $display"
+    Write-OcSuccess (Get-OcText 'Default model: {0}' $display)
     return $modelId
 }
 
@@ -269,7 +269,7 @@ function Select-OcGlobalModel {
         [void](Save-OcUserConfig -Patch $patch)
     }
 
-    Write-OcSuccess ("Model set to " + $selected.display)
+    Write-OcSuccess (Get-OcText 'Model set to {0}' $selected.display)
     return $selected
 }
 
@@ -291,7 +291,7 @@ function Test-OcProviderConnection {
         return $true
     }
     catch {
-        Write-OcWarning ('Connection test failed: ' + $_.Exception.Message)
+        Write-OcWarning (Get-OcText 'Connection test failed: {0}' $_.Exception.Message)
         return $false
     }
 }
@@ -320,7 +320,7 @@ function Connect-OcExistingProvider {
 
     $config = Get-OcConfig
     if (-not $config.providers.ContainsKey($ProviderId)) {
-        Write-OcError "Unknown provider: $ProviderId"
+        Write-OcError (Get-OcText 'Unknown provider: {0}' $ProviderId)
         return
     }
     $provider = $config.providers[$ProviderId]
@@ -330,7 +330,7 @@ function Connect-OcExistingProvider {
     }
 
     Write-OcBlankLine
-    Write-OcColorLine -Text ("  Configure " + $ProviderId) -Color 'accent' -Bold
+    Write-OcColorLine -Text ('  ' + (Get-OcText 'Configure {0}' $ProviderId)) -Color 'accent' -Bold
     Write-OcColorLine -Text ("  " + $provider.name + "  [" + $provider.type + "]") -Color 'muted'
     Write-OcColorLine -Text ("  " + $provider.baseURL) -Color 'muted'
 
@@ -415,13 +415,13 @@ function Connect-OcExistingProvider {
         }
         $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patch } }
         if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
-            Write-OcSuccess "Saved provider and DPAPI-encrypted key to $path"
+            Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
         }
         elseif ($keyProvided -and $store -eq 'plain') {
-            Write-OcWarning "Saved provider and plain-text key to $path"
+            Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
         }
         else {
-            Write-OcSuccess "Saved provider to $path"
+            Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
         }
     }
     elseif ($store -eq 'session' -and $keyProvided) {
@@ -430,7 +430,7 @@ function Connect-OcExistingProvider {
 
     if ($store -eq 'env' -and $keyProvided) {
         $envName = Get-OcConnectEnvName -ProviderId $ProviderId
-        Write-OcInfo ('Set this in your PowerShell profile: $env:' + $envName + ' = ''<your-key>''')
+        Write-OcInfo (Get-OcText 'Set this in your PowerShell profile: $env:{0} = <your-key>' $envName)
     }
 
     if ($newProvider.type -eq 'anthropic') {
@@ -439,10 +439,10 @@ function Connect-OcExistingProvider {
     else {
         try {
             $count = @(Update-OcProviderModels -ProviderId $ProviderId).Count
-            Write-OcSuccess "Discovered $count model(s)."
+            Write-OcSuccess (Get-OcText 'Discovered {0} model(s).' $count)
         }
         catch {
-            Write-OcWarning ("Model discovery failed: " + $_.Exception.Message)
+            Write-OcWarning (Get-OcText 'Model discovery failed: {0}' $_.Exception.Message)
         }
     }
 
@@ -467,7 +467,7 @@ function Connect-OcCustomProvider {
         return
     }
     if ($config.providers.ContainsKey($id)) {
-        Write-OcWarning "Provider '$id' already exists. Use /connect $id to edit it."
+        Write-OcWarning (Get-OcText 'Provider {0} already exists. Use /connect {0} to edit it.' $id)
         return
     }
 
@@ -580,13 +580,13 @@ function Connect-OcCustomProvider {
     if ($saveProvider) {
         $path = Save-OcUserConfig -Patch @{ providers = @{ $id = $patch } }
         if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
-            Write-OcSuccess "Saved provider and DPAPI-encrypted key to $path"
+            Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
         }
         elseif ($keyProvided -and $store -eq 'plain') {
-            Write-OcWarning "Saved provider and plain-text key to $path"
+            Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
         }
         else {
-            Write-OcSuccess "Saved provider to $path"
+            Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
         }
     }
     else {
@@ -602,16 +602,16 @@ function Connect-OcCustomProvider {
 
     if ($store -eq 'env' -and $keyProvided) {
         $envName = Get-OcConnectEnvName -ProviderId $id
-        Write-OcInfo ('Set this in your PowerShell profile: $env:' + $envName + ' = ''<your-key>''')
+        Write-OcInfo (Get-OcText 'Set this in your PowerShell profile: $env:{0} = <your-key>' $envName)
     }
 
     if ($type -ne 'anthropic') {
         try {
             $count = @(Update-OcProviderModels -ProviderId $id).Count
-            Write-OcSuccess "Discovered $count model(s)."
+            Write-OcSuccess (Get-OcText 'Discovered {0} model(s).' $count)
         }
         catch {
-            Write-OcWarning ("Model discovery failed: " + $_.Exception.Message)
+            Write-OcWarning (Get-OcText 'Model discovery failed: {0}' $_.Exception.Message)
         }
     }
 
@@ -644,7 +644,7 @@ function Connect-OcProviderInteractive {
         return
     }
     if (-not $config.providers.ContainsKey($ProviderId)) {
-        Write-OcError "Unknown provider: $ProviderId"
+        Write-OcError (Get-OcText 'Unknown provider: {0}' $ProviderId)
         return
     }
 

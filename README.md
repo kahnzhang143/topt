@@ -22,6 +22,7 @@
 | 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/undo all`、`/compact` 结构化压缩 |
 | 工作流 | `/diff` 改动汇总、`/review` 评审子代理、`/commit` 生成 message 并提交 |
 | 扩展 | MCP stdio + Streamable HTTP、PowerShell 插件、SKILL.md、项目/全局记忆 |
+| 界面语言 | `/language en\|zh` 切换中英文，系统提示词保持英文 |
 | 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd`、只读工具并行 |
 
 界面文案为英文，是为了让所有 `.ps1` 保持纯 ASCII，避免 Windows PowerShell 5.1 的 GBK 乱码；README 与文档为中文。
@@ -265,6 +266,7 @@ databricks auth token --profile DEFAULT --output json
 | `/export` | 导出会话 Markdown |
 | `/paste` | 多行输入，单独一行 `.` 结束 |
 | `/theme dark\|light` | 主题 |
+| `/language en\|zh` | 切换界面语言（默认英文），写入用户配置 |
 | `/clear` / `/exit` | 清屏 / 退出 |
 
 输入技巧：

@@ -141,7 +141,7 @@ function Write-OcRenderedLine {
     }
 
     if ($trimmed.StartsWith('|')) {
-        Write-OcColorLine -Text ('  ' + $trimmed) -Color 'muted'
+        Write-OcColorLine -Text ('  ' + $trimmed) -Color 'muted' -NoTranslate
         return
     }
 
@@ -194,7 +194,7 @@ function Write-OcStreamReasoning {
 
         foreach ($line in @($complete.Replace("`r`n", "`n") -split "`n")) {
             if ($line.Trim()) {
-                Write-OcColorLine -Text ('  ~ ' + $line.TrimEnd()) -Color 'reasoning'
+                Write-OcColorLine -Text ('  ~ ' + $line.TrimEnd()) -Color 'reasoning' -NoTranslate
             }
         }
     }
@@ -210,7 +210,7 @@ function Complete-OcStreamRenderer {
     }
     if ($Renderer.ReasonBuffer.Length -gt 0) {
         if ($Renderer.ShowThinking -and $Renderer.ReasonBuffer.ToString().Trim()) {
-            Write-OcColorLine -Text ('  ~ ' + $Renderer.ReasonBuffer.ToString().TrimEnd()) -Color 'reasoning'
+            Write-OcColorLine -Text ('  ~ ' + $Renderer.ReasonBuffer.ToString().TrimEnd()) -Color 'reasoning' -NoTranslate
         }
         [void]$Renderer.ReasonBuffer.Clear()
     }
@@ -234,7 +234,7 @@ function Write-OcToolStart {
     Write-OcColor -Text '  * ' -Color 'accent'
     Write-OcColor -Text $label -Color 'tool' -Bold
     if ($summary) {
-        Write-OcColor -Text ('  ' + $summary) -Color 'muted'
+        Write-OcColor -Text ('  ' + $summary) -Color 'muted' -NoTranslate
     }
     Write-OcRaw ([Environment]::NewLine)
 }
@@ -250,9 +250,9 @@ function Write-OcToolResult {
     $lines = @($preview -split "`r?`n")
     $first = $lines[0]
     if ($first.Length -gt 160) { $first = $first.Substring(0, 160) + '...' }
-    Write-OcColorLine -Text ('    -> ' + $first) -Color $color
+    Write-OcColorLine -Text ('    -> ' + $first) -Color $color -NoTranslate
     if ($lines.Count -gt 1) {
-        Write-OcColorLine -Text ("    (" + ($lines.Count - 1) + " more line(s))") -Color 'border'
+        Write-OcColorLine -Text ('    ' + (Get-OcText '({0} more line(s))' ($lines.Count - 1))) -Color 'border' -NoTranslate
     }
 }
 
@@ -273,7 +273,7 @@ function Write-OcTodoPanel {
             'completed' { $mark = '[x]'; $color = 'success' }
             'cancelled' { $mark = '[-]'; $color = 'border' }
         }
-        Write-OcColorLine -Text ("  $mark " + [string]$todo.content) -Color $color
+        Write-OcColorLine -Text ("  $mark " + [string]$todo.content) -Color $color -NoTranslate
     }
 }
 

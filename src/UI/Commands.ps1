@@ -27,6 +27,7 @@ function Get-OcSlashCommandList {
         @{ name = '/export'; description = 'Export the session to Markdown' },
         @{ name = '/paste'; description = 'Enter multi-line input' },
         @{ name = '/theme'; description = 'Switch dark or light theme' },
+        @{ name = '/language'; description = 'Switch UI language (en or zh)' },
         @{ name = '/clear'; description = 'Clear the screen' },
         @{ name = '/exit'; description = 'Exit topt' }
     )
@@ -166,7 +167,7 @@ function Write-OcDiffCommand {
     }
     else {
         foreach ($file in $files) {
-            Write-OcColorLine -Text ('  ' + (ConvertTo-OcRelativePath -Path $file)) -Color 'muted'
+            Write-OcColorLine -Text ('  ' + (ConvertTo-OcRelativePath -Path $file)) -Color 'muted' -NoTranslate
         }
     }
 
@@ -195,7 +196,7 @@ function Write-OcDiffCommand {
     if ($stat.text) {
         Write-OcBlankLine
         Write-OcColorLine -Text '  git diff --stat' -Color 'accent' -Bold
-        foreach ($line in ($stat.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+        foreach ($line in ($stat.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' -NoTranslate }
     }
     if ($diff.text) {
         Write-OcBlankLine
@@ -204,7 +205,7 @@ function Write-OcDiffCommand {
         $limit = 120
         $shown = $diffLines
         if ($diffLines.Count -gt $limit) { $shown = $diffLines[0..($limit - 1)] }
-        foreach ($line in $shown) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+        foreach ($line in $shown) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' -NoTranslate }
         if ($diffLines.Count -gt $limit) {
             Write-OcColorLine -Text ("  ... ($($diffLines.Count - $limit) more lines)") -Color 'muted'
         }
@@ -229,7 +230,7 @@ function Invoke-OcReviewCommand {
 
     Write-OcInfo 'Running the review subagent...'
     $answer = Invoke-OcSubagent -Description 'review' -Prompt $prompt -AgentName 'review'
-    Write-OcColorLine -Text ('  ' + [string]$answer) -Color 'muted'
+    Write-OcColorLine -Text ('  ' + [string]$answer) -Color 'muted' -NoTranslate
     Write-OcBlankLine
 }
 
@@ -299,7 +300,7 @@ function Invoke-OcCommitCommand {
     if ($commit.exitCode -ne 0) { throw "git commit failed: $($commit.text)" }
 
     Write-OcSuccess 'Committed.'
-    foreach ($line in ($commit.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' }
+    foreach ($line in ($commit.text -split "`n")) { Write-OcColorLine -Text ('  ' + $line) -Color 'muted' -NoTranslate }
 }
 
 function Undo-OcAllSnapshots {
@@ -362,7 +363,7 @@ function Invoke-OcSlashCommand {
                     $model = Resolve-OcModel -Reference $arguments
                     $script:Config.model = $model.display
                     if ($script:Session) { $script:Session.model = $model.display; Save-OcSession }
-                    Write-OcSuccess ("Model set to " + $model.display)
+                    Write-OcSuccess (Get-OcText 'Model set to {0}' $model.display)
                 }
                 catch {
                     Write-OcError $_.Exception.Message
@@ -380,10 +381,10 @@ function Invoke-OcSlashCommand {
                     if ($id -in @('ollama', 'lmstudio', 'vllm', 'openrouter', 'databricks') -or $provider.discover) {
                         try {
                             $found = @(Update-OcProviderModels -ProviderId $id)
-                            Write-OcSuccess ("$id refreshed: " + $found.Count + " model(s)")
+                            Write-OcSuccess (Get-OcText '{0} refreshed: {1} model(s)' @($id, $found.Count))
                         }
                         catch {
-                            Write-OcWarning ("$id refresh failed: " + $_.Exception.Message)
+                            Write-OcWarning (Get-OcText '{0} refresh failed: {1}' @($id, $_.Exception.Message))
                         }
                     }
                 }
@@ -401,8 +402,8 @@ function Invoke-OcSlashCommand {
         '/agent' {
             $config = Get-OcConfig
             if (-not $arguments) {
-                Write-OcInfo ('Agents: ' + (($config.agents.Keys | Sort-Object) -join ', '))
-                Write-OcInfo ('Current agent: ' + $script:CurrentAgent)
+                Write-OcInfo (Get-OcText 'Agents: {0}' (($config.agents.Keys | Sort-Object) -join ', '))
+                Write-OcInfo (Get-OcText 'Current agent: {0}' $script:CurrentAgent)
             }
             elseif ($config.agents.ContainsKey($arguments)) {
                 $script:CurrentAgent = $arguments
@@ -435,7 +436,7 @@ function Invoke-OcSlashCommand {
             Set-OcSession -Session $session -Path $path
             $script:PermissionAlways = @{}
             Save-OcSession
-            Write-OcSuccess ("New session: " + $session.id)
+            Write-OcSuccess (Get-OcText 'New session: {0}' $session.id)
             $result.Handled = $true
         }
         '/sessions' {
@@ -458,7 +459,7 @@ function Invoke-OcSlashCommand {
                     if ($selected -ge 0 -and $selected -lt $sessions.Count) {
                         [void](Open-OcSessionFile -Path $sessions[$selected].path)
                         $script:CurrentAgent = $script:Session.agent
-                        Write-OcSuccess ('Resumed ' + $script:Session.id)
+                        Write-OcSuccess (Get-OcText 'Resumed session {0}' $script:Session.id)
                     }
                 }
             }
@@ -517,7 +518,7 @@ function Invoke-OcSlashCommand {
             else {
                 try {
                     $entry = Undo-OcSnapshot
-                    Write-OcSuccess ('Restored ' + $entry.path)
+                    Write-OcSuccess (Get-OcText 'Restored {0}' $entry.path)
                 }
                 catch {
                     Write-OcError $_.Exception.Message
@@ -551,7 +552,7 @@ function Invoke-OcSlashCommand {
             else {
                 try {
                     $entry = Add-OcMemory -Title $arguments -Content $arguments -Scope 'project'
-                    Write-OcSuccess ('Saved ' + $entry.id)
+                    Write-OcSuccess (Get-OcText 'Saved {0}' $entry.id)
                 }
                 catch {
                     Write-OcError $_.Exception.Message
@@ -613,7 +614,7 @@ function Invoke-OcSlashCommand {
             if ($arguments -match '^restart\s+(\S+)$') {
                 try {
                     [void](Restart-OcMcpServer -Name $Matches[1])
-                    Write-OcSuccess ('Restarted MCP ' + $Matches[1])
+                    Write-OcSuccess (Get-OcText 'Restarted MCP {0}' $Matches[1])
                 }
                 catch {
                     Write-OcError $_.Exception.Message
@@ -704,6 +705,24 @@ Describe what this project does and where the important code lives.
             }
             else {
                 Write-OcWarning 'Usage: /theme dark|light'
+            }
+            $result.Handled = $true
+        }
+        '/language' {
+            if (-not $arguments) {
+                Write-OcInfo (Get-OcText 'Current language: {0}' (Get-OcLanguage))
+                Write-OcInfo 'Usage: /language en|zh'
+            }
+            else {
+                try {
+                    $language = ConvertTo-OcLanguageCode -Language $arguments
+                    $script:Config.ui.language = $language
+                    [void](Save-OcUserConfig -Patch @{ ui = @{ language = $language } })
+                    Write-OcSuccess (Get-OcText 'Language set to {0}' $language)
+                }
+                catch {
+                    Write-OcError $_.Exception.Message
+                }
             }
             $result.Handled = $true
         }

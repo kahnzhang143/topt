@@ -271,7 +271,7 @@ function Expand-OcFileMentions {
             $relativeSensitive = Format-OcPath -Path $path -Root $projectRoot
             $permission = Request-OcToolPermission -Action 'sensitive' -Resource $relativeSensitive -ToolName 'attach' -Arguments @{ path = $relativeSensitive }
             if (-not $permission.Allowed) {
-                Write-OcWarning "Skipped sensitive file: $relativeSensitive"
+                Write-OcWarning (Get-OcText 'Skipped sensitive file: {0}' $relativeSensitive)
                 continue
             }
         }
@@ -280,7 +280,7 @@ function Expand-OcFileMentions {
         $extension = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
         if ($extension -in $imageExtensions) {
             if ($item.Length -gt 5MB) {
-                Write-OcWarning "Skipped image larger than 5 MB: $relative"
+                Write-OcWarning (Get-OcText 'Skipped image larger than 5 MB: {0}' $relative)
                 continue
             }
             $mediaType = switch ($extension) {
@@ -381,7 +381,7 @@ function Write-OcSlashHints {
             $text = [string]$item.CompletionText.Trim()
             $tip = [string]$item.ToolTip
             if ($tip -and $tip -ne $text) {
-                Write-OcColor -Text ('  ' + $text.PadRight(28)) -Color 'prompt'
+                Write-OcColor -Text ('  ' + $text.PadRight(28)) -Color 'prompt' -NoTranslate
                 Write-OcColorLine -Text $tip -Color 'muted'
             }
             else {
@@ -406,7 +406,7 @@ function Write-OcSlashHints {
         for ($offset = 0; $offset -lt $columns -and ($index + $offset) -lt $commands.Count; $offset++) {
             $cells += ([string]$commands[$index + $offset].name).PadRight($width)
         }
-        Write-OcColorLine -Text ('  ' + ($cells -join '')) -Color 'muted'
+        Write-OcColorLine -Text ('  ' + ($cells -join '')) -Color 'muted' -NoTranslate
     }
     Write-OcColorLine -Text '  Type a command or press Tab to narrow.' -Color 'border'
 }

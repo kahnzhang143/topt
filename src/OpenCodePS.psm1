@@ -7,6 +7,7 @@ $script:ModuleRoot = $PSScriptRoot
 $coreOrder = @(
     'Util',
     'Config',
+    'Text',
     'Http',
     'Databricks',
     'Provider',

@@ -13,7 +13,7 @@ $env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('topt-tests
 New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
-    'Util', 'Config', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
+    'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
     'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent'
 )
 foreach ($name in $coreOrder) {
@@ -527,6 +527,38 @@ Run-Test 'lint: syntax check and edit hints' {
 
     $lintTool = Get-OcTool -Name 'lint'
     Assert-True ($null -ne $lintTool)
+}
+
+Run-Test 'i18n: zh dictionary and label translation' {
+    $project = New-OcTestProject 'i18n-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:Config.ui.language = 'zh'
+    Reset-OcTextDictionary
+
+    Assert-Equal 'zh' (Get-OcLanguage)
+    Assert-Equal 'zh' (ConvertTo-OcLanguageCode -Language 'zh-CN')
+    Assert-Equal 'en' (ConvertTo-OcLanguageCode -Language 'en-US')
+    Assert-Throws { ConvertTo-OcLanguageCode -Language 'xx' } 'Unsupported language'
+
+    $dictionary = Get-OcTextDictionary
+    Assert-True ($dictionary.Count -gt 50)
+
+    # Expected Chinese values are built from code points so this file stays ASCII.
+    $statusZh = [string][char]0x72B6 + [char]0x6001
+    Assert-Equal $statusZh (Get-OcText 'Status')
+
+    $modelZh = [string][char]0x6A21 + [char]0x578B
+    Assert-Equal ('  ' + $modelZh + '      x') (Convert-OcUiText -Text '  model      x')
+    # Single-space text is not a label column and must stay untouched.
+    Assert-Equal '  model = 1' (Convert-OcUiText -Text '  model = 1')
+
+    $languageMessage = Get-OcText 'Language set to {0}' 'zh'
+    Assert-True ($languageMessage -ne 'Language set to zh')
+    Assert-Match 'zh' $languageMessage
+
+    $script:Config.ui.language = 'en'
+    Assert-Equal 'Status' (Get-OcText 'Status')
+    Assert-Equal '  model      x' (Convert-OcUiText -Text '  model      x')
 }
 
 Run-Test 'data: legacy directory migration' {
