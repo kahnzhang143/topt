@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $LogPath) {
-    $LogPath = Join-Path ([System.IO.Path]::GetTempPath()) "opencode-ps-mock-$Port.log"
+    $LogPath = Join-Path ([System.IO.Path]::GetTempPath()) "topt-mock-$Port.log"
 }
 $script:LogPath = $LogPath
 $script:Counts = @{}

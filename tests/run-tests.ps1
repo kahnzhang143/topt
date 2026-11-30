@@ -9,7 +9,7 @@ $script:Failures = 0
 $script:CurrentTest = ''
 
 # Isolate all state written by the module.
-$env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('opencode-ps-tests-' + [guid]::NewGuid().ToString('N'))
+$env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('topt-tests-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(

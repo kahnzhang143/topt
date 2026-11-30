@@ -563,7 +563,7 @@ function Invoke-OcSlashCommand {
             try {
                 $skills = @(Get-OcSkills)
                 if ($skills.Count -eq 0) {
-                    Write-OcInfo 'No skills found. Add SKILL.md under .opencode/skills or ~/.opencode-ps/skills.'
+                    Write-OcInfo 'No skills found. Add SKILL.md under .opencode/skills or ~/.topt/skills.'
                 }
                 else {
                     Write-OcBlankLine
@@ -597,7 +597,7 @@ function Invoke-OcSlashCommand {
         '/plugins' {
             $plugins = @(Get-OcPluginList)
             if ($plugins.Count -eq 0) {
-                Write-OcInfo 'No plugins loaded. Put .ps1 plugins in ~/.opencode-ps/plugins or list them in config.plugins.'
+                Write-OcInfo 'No plugins loaded. Put .ps1 plugins in ~/.topt/plugins or list them in config.plugins.'
             }
             else {
                 Write-OcBlankLine
