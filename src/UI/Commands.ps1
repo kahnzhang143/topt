@@ -1,7 +1,7 @@
 # Slash commands.
 
 function Get-OcSlashCommandList {
-    return @(
+    $commands = @(
         @{ name = '/help'; description = 'Show commands and tips' },
         @{ name = '/model'; description = 'Show or switch the current model' },
         @{ name = '/models'; description = 'List models; add refresh to discover' },
@@ -26,6 +26,18 @@ function Get-OcSlashCommandList {
         @{ name = '/clear'; description = 'Clear the screen' },
         @{ name = '/exit'; description = 'Exit OpenCode-PS' }
     )
+
+    try {
+        foreach ($custom in @(Get-OcCustomCommands)) {
+            $slash = '/' + $custom.name
+            if (-not ($commands | Where-Object { $_.name -eq $slash })) {
+                $commands += @{ name = $slash; description = $custom.description }
+            }
+        }
+    }
+    catch { }
+
+    return $commands
 }
 
 function Write-OcHelp {
@@ -112,7 +124,7 @@ function Invoke-OcSlashCommand {
     )
 
     $trimmed = $Line.Trim()
-    $result = @{ Handled = $false; Exit = $false; Text = $null }
+    $result = @{ Handled = $false; Exit = $false; Text = $null; Agent = $null; Model = $null }
     if (-not $trimmed.StartsWith('/')) { return $result }
     if ($trimmed -eq '/') {
         Write-OcHelp
@@ -463,6 +475,14 @@ Describe what this project does and where the important code lives.
             $result.Exit = $true
         }
         default {
+            $custom = Find-OcCustomCommand -Name $command
+            if ($custom) {
+                $result.Handled = $true
+                $result.Text = Expand-OcCustomCommand -Command $custom -Arguments $arguments
+                if ($custom.agent) { $result.Agent = $custom.agent }
+                if ($custom.model) { $result.Model = $custom.model }
+                return $result
+            }
             Write-OcWarning "Unknown command: $command. Use /help."
             $result.Handled = $true
         }

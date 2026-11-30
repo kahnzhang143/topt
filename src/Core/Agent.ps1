@@ -153,6 +153,25 @@ function Invoke-OcRepl {
             if ($line.StartsWith('/')) {
                 $commandResult = Invoke-OcSlashCommand -Line $line -AgentName $script:CurrentAgent
                 if ($commandResult.Exit) { break }
+                if ($commandResult.Text) {
+                    $previousAgent = $script:CurrentAgent
+                    $previousModel = $null
+                    if ($script:Session) { $previousModel = $script:Session.model }
+                    try {
+                        if ($commandResult.Agent) { $script:CurrentAgent = [string]$commandResult.Agent }
+                        if ($commandResult.Model -and $script:Session) {
+                            $script:Session.model = [string]$commandResult.Model
+                        }
+                        [void](Invoke-OcAgentTurn -Text ([string]$commandResult.Text))
+                    }
+                    finally {
+                        $script:CurrentAgent = $previousAgent
+                        if ($script:Session) {
+                            $script:Session.model = $previousModel
+                            Save-OcSession
+                        }
+                    }
+                }
                 continue
             }
 

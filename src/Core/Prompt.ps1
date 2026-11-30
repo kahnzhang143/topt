@@ -129,6 +129,13 @@ You are an EXPLORATION subagent. You have read-only tools: read, grep, glob and 
 Return concise findings with file paths and line numbers. Do not propose large edits.
 '@
     }
+    elseif ($AgentName -eq 'review') {
+        $mode = @'
+You are a CODE REVIEW subagent. You have read-only tools: read, grep, glob and list.
+Report concrete bugs, security risks, regressions, missing tests and edge cases.
+Cite file paths and line numbers. Do not edit files. Prioritize findings by severity.
+'@
+    }
     else {
         $mode = 'You are in BUILD mode with full tool access. Make focused changes and verify them.'
     }

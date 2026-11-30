@@ -32,6 +32,16 @@ function Get-OcDefaultConfig {
                 permission  = @{}
                 model       = $null
             }
+            review  = @{
+                description = 'Read-only code review subagent'
+                tools       = @('read', 'grep', 'glob', 'list')
+                permission  = @{
+                    edit  = 'deny'
+                    write = 'deny'
+                    bash  = 'deny'
+                }
+                model       = $null
+            }
         }
         permissions = @{
             read       = 'allow'

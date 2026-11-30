@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
     'Util', 'Config', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
-    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'Memory', 'Agent'
+    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Agent'
 )
 foreach ($name in $coreOrder) {
     $file = Join-Path $root "src\Core\$name.ps1"
@@ -692,6 +692,34 @@ Run-Test 'output: large output saved to file' {
     Assert-Equal $text (Read-OcTextFile -Path $path).Text
 }
 
+Run-Test 'commands: custom markdown slash command' {
+    $project = New-OcTestProject 'custom-command-project'
+    $commandDir = Join-Path $project '.opencode\commands'
+    New-Item -ItemType Directory -Force -Path $commandDir | Out-Null
+    $commandText = @'
+---
+name: review
+description: Review a file
+agent: explore
+---
+
+Please review $ARGUMENTS and report findings.
+'@
+    Write-OcTextFile -Path (Join-Path $commandDir 'review.md') -Text $commandText
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Reset-OcCustomCommands
+
+    $commands = @(Get-OcCustomCommands)
+    Assert-True (@($commands | Where-Object { $_.name -eq 'review' }).Count -eq 1)
+    $slashList = @(Get-OcSlashCommandList)
+    Assert-True (@($slashList | Where-Object { $_.name -eq '/review' }).Count -eq 1)
+
+    $result = Invoke-OcSlashCommand -Line '/review src/a.ps1'
+    Assert-True $result.Handled
+    Assert-Match 'src/a.ps1' ([string]$result.Text)
+    Assert-Equal 'explore' $result.Agent
+}
+
 # ---------------------------------------------------------------------------
 # Mock server integration
 # ---------------------------------------------------------------------------
@@ -1007,6 +1035,17 @@ try {
         Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
 
         $result = Invoke-OcSubagent -Description 'read note' -Prompt 'read note.txt and report' -AgentName 'explore'
+        Assert-Match 'MOCK_TOOL_OK' ([string]$result)
+        Assert-Match 'alpha beta' ([string]$result)
+    }
+
+    Run-Test 'agent: review subagent executes read-only task' {
+        $project = New-OcMockProject 'review-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-tools' -Agent 'review'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+
+        $result = Invoke-OcSubagent -Description 'review note' -Prompt 'review note.txt and report' -AgentName 'review'
         Assert-Match 'MOCK_TOOL_OK' ([string]$result)
         Assert-Match 'alpha beta' ([string]$result)
     }

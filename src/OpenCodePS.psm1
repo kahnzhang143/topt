@@ -18,6 +18,7 @@ $coreOrder = @(
     'Mcp',
     'Plugin',
     'Skill',
+    'CustomCommand',
     'Memory',
     'Agent'
 )

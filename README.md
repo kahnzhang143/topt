@@ -256,7 +256,7 @@ databricks auth token --profile DEFAULT --output json
 | `git` | status/diff/log/show/branch/commit；commit 只提交已暂存内容 |
 | `webfetch` | 抓取 HTTP(S) 并转可读文本 |
 | `todowrite` / `todoread` | 会话 todo |
-| `task` | 派发只读 `explore` 子代理 |
+| `task` | 派发只读 `explore` 或 `review` 子代理 |
 | `skill` | 按需加载 SKILL.md 正文 |
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问 |
@@ -318,8 +318,10 @@ CLI 开关：
 
 ## 子代理
 
-主 agent 可以调用 `task` 派发只读 `explore` 子代理：
+主 agent 可以调用 `task` 派发只读子代理：
 
+- `explore`：探索代码、定位文件与调用链
+- `review`：审查 bug、安全风险、回归和缺失测试
 - 独立上下文，不污染主对话
 - 只允许 `read` / `grep` / `glob` / `list`
 - 默认最多 15 步
@@ -415,6 +417,27 @@ version: 1.0
 
 系统提示只列出名称与描述；模型需要时用 `skill` 工具加载正文，节省上下文。
 
+## 自定义命令
+
+在 `.opencode\commands\` 或 `%USERPROFILE%\.opencode-ps\commands\` 放置 Markdown 文件，即可得到 `/name` 命令：
+
+```markdown
+---
+name: review
+description: Review a file
+agent: review
+---
+
+Please review $ARGUMENTS and report concrete findings.
+```
+
+- 文件名或 frontmatter `name` 作为命令名
+- `description` 显示在 `/` 列表和 Tab 候选中
+- `agent` 可指定 `explore` / `review`
+- `model` 可临时指定 `provider/model`
+- 正文中的 `$ARGUMENTS`、`{args}`、`{{args}}` 会替换为命令参数；没有占位符时参数追加到末尾
+- 内置命令优先，同名自定义命令不会覆盖
+
 ## 记忆
 
 - 全局：`%USERPROFILE%\.opencode-ps\memory\global.json`
@@ -446,7 +469,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             53 项单元/集成测试
+  run-tests.ps1             55 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
 opencode.example.json       配置示例
@@ -488,6 +511,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 安全：DPAPI 密钥、敏感文件保护、大输出落盘
 - 模型选择器、Provider 连接测试、首启向导
 - 多文件 patch、结构化 Git 工具
+- 自定义 Markdown 命令、review 子代理
 - 记忆、Skill、插件、子代理、MCP
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
