@@ -22,7 +22,8 @@ $coreOrder = @(
     'CustomCommand',
     'Memory',
     'Workspace',
-    'Agent'
+    'Agent',
+    'WebServer'
 )
 
 foreach ($name in $coreOrder) {

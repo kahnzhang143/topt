@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>topt</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="logo">topt</span>
+        <span class="version" id="version">0.1.0</span>
+      </div>
+      <button id="new-session" class="btn primary">新建会话</button>
+
+      <div class="section-title">会话</div>
+      <div id="session-list" class="session-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="meta-line"><span>模型</span><b id="model-name">-</b></div>
+        <div class="meta-line"><span>工作区</span><b id="project-name" title="">-</b></div>
+        <div class="meta-line"><span>工具</span><b id="tool-count">-</b></div>
+        <div class="meta-line"><span>模式</span><b id="mode-name">-</b></div>
+        <button id="theme-toggle" class="btn ghost">切换主题</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="status">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-text">连接中…</span>
+        </div>
+        <div class="session-title" id="session-title">新会话</div>
+        <button id="cancel" class="btn danger hidden">停止</button>
+      </header>
+
+      <div id="messages" class="messages">
+        <div class="empty" id="empty">
+          <div class="empty-logo">topt</div>
+          <p>输入消息开始对话。支持 Markdown、代码块、工具调用实时展示。</p>
+        </div>
+      </div>
+
+      <footer class="composer">
+        <textarea id="input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="send" class="btn primary">发送</button>
+      </footer>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

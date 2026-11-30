@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
     'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
-    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent'
+    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent', 'WebServer'
 )
 foreach ($name in $coreOrder) {
     $file = Join-Path $root "src\Core\$name.ps1"

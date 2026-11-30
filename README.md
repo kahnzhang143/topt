@@ -10,6 +10,7 @@
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
 | 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\topt` 并生成 `topt` 启动器 |
+| Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片、会话切换 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -49,9 +50,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_T
 # 方式三：安装到 %LOCALAPPDATA%\topt，生成 topt 启动器并（可选）加入 PATH
 .\install.ps1 -AddToPath
 topt
+
+# 方式四：网页端（同样复用 CLI 的内核）
+topt -Web                 # http://127.0.0.1:7788/
+topt -Web -WebPort 8080   # 换端口
 ```
 
 `install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.topt`，卸载用 `.\install.ps1 -Uninstall`。
+
+## Web 界面
+
+`topt -Web` 会在本地启动一个 HttpListener 服务（只绑定 `127.0.0.1`），浏览器打开即可使用同一套内核：配置、会话、工具、权限规则全部共享，CLI 和 Web 可以交替使用。
+
+| 能力 | 说明 |
+|---|---|
+| 流式输出 | SSE 实时推送模型文本与思考过程 |
+| Markdown | 标题、列表、引用、行内代码、代码块（带复制按钮） |
+| 工具调用 | 每个工具一张可折叠卡片，显示参数与结果，运行中有高亮 |
+| 会话 | 侧栏列出最近会话，可新建、切换（会加载历史消息） |
+| 主题 | 深色 / 浅色切换，浏览器记住选择 |
+| 状态 | 模型、工作区、工具数、只读模式、连接状态 |
+
+本地接口（只在本机监听，无鉴权，请勿暴露到公网）：
+
+```text
+GET  /api/state         配置、会话、模型、工具数
+POST /api/chat          发送消息 {"text": "..."}
+GET  /api/stream        SSE 事件流
+POST /api/cancel        取消当前回合
+POST /api/session/new   新建会话
+POST /api/session/open  打开会话 {"id": "..."}
+```
+
+Web 端的权限行为与 `-Yes` 相同（自动批准），需要严格限制时用 `topt -Web -ReadOnly` 启动。
 
 首次使用需要配置一个 provider。两种方式：
 

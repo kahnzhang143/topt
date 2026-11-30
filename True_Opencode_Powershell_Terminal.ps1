@@ -24,6 +24,8 @@ param(
     [switch]$Yes,
     [switch]$ReadOnly,
     [switch]$Json,
+    [switch]$Web,
+    [int]$WebPort = 7788,
     [switch]$DebugLog,
     [switch]$NoColor,
     [switch]$Version,
@@ -58,6 +60,8 @@ Options:
   -Yes                  Auto-approve tool permissions
   -ReadOnly             Deny all writes and shell commands
   -Json                 Emit JSONL events in -Run mode
+  -Web                  Start the local web UI instead of the REPL
+  -WebPort <port>       Web UI port (default 7788)
   -DebugLog             Write debug logs
   -NoColor              Disable ANSI colors
 
@@ -108,6 +112,8 @@ $options = @{
     Yes       = [bool]$Yes
     ReadOnly  = [bool]$ReadOnly
     Json      = [bool]$Json
+    Web       = [bool]$Web
+    WebPort   = [int]$WebPort
     Debug     = [bool]$DebugLog
     NoColor   = [bool]$NoColor
     ScriptDir = $PSScriptRoot

@@ -2,6 +2,12 @@
 
 $script:AppOptions = $null
 $script:CancelSource = $null
+$script:OcEventSink = $null
+
+function Set-OcEventSink {
+    param([scriptblock]$Sink = $null)
+    $script:OcEventSink = $Sink
+}
 
 function Write-OcJsonEvent {
     param([string]$Type, $Data = $null)
@@ -15,6 +21,10 @@ function Write-OcJsonEvent {
     }
     elseif ($null -ne $Data) {
         $payload.data = $Data
+    }
+
+    if ($script:OcEventSink) {
+        try { & $script:OcEventSink $payload } catch { }
     }
     [Console]::Out.WriteLine((ConvertTo-OcJson -InputObject $payload))
 }
@@ -58,7 +68,7 @@ function Start-OpenCode {
     Initialize-OcPlugins
     Invoke-OcPluginHook -Name 'OnSessionStart' -Arguments @($script:Session) | Out-Null
 
-    if (-not $Options.Run) {
+    if (-not $Options.Run -and -not $Options.Web) {
         Initialize-OcInput
         Invoke-OcFirstRunSetup
     }
@@ -69,7 +79,12 @@ function Start-OpenCode {
             Initialize-OcMcpServers
         }
 
-        if ($Options.Run) {
+        if ($Options.Web) {
+            $port = 7788
+            if ($Options.WebPort) { $port = [int]$Options.WebPort }
+            $exitCode = Start-OcWebServer -Port $port
+        }
+        elseif ($Options.Run) {
             $exitCode = Invoke-OcRun -Text $Options.Run -Json ([bool]$Options.Json)
         }
         else {
@@ -77,7 +92,7 @@ function Start-OpenCode {
         }
     }
     finally {
-        if (-not $Options.Run) { Restore-OcInput }
+        if (-not $Options.Run -and -not $Options.Web) { Restore-OcInput }
         try { Stop-OcMcpServers } catch { }
         Invoke-OcPluginHook -Name 'OnShutdown' -Arguments @($script:Session) | Out-Null
         try { Save-OcSession } catch { }
