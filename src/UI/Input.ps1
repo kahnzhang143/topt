@@ -4,6 +4,7 @@ $script:InputReady = $false
 $script:OriginalHistoryPath = $null
 $script:OriginalTabExpansion2 = $null
 $script:GlobalTabExpansionDefined = $false
+$script:SlashHandlerBound = $false
 
 function Initialize-OcInput {
     if ($env:OPENCODE_PS_NO_PSREADLINE -eq '1') {
@@ -58,6 +59,36 @@ function Initialize-OcInput {
         Write-OcLog -Level 'WARN' -Message "Tab completion setup failed: $($_.Exception.Message)"
     }
 
+    try {
+        Set-PSReadLineKeyHandler -Chord '/' -ScriptBlock {
+            param($key, $arg)
+
+            $line = ''
+            $cursor = 0
+            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+
+            $before = ''
+            if ($null -ne $line -and $cursor -gt 0) {
+                $before = $line.Substring(0, [Math]::Min($cursor, $line.Length))
+            }
+
+            [Microsoft.PowerShell.PSConsoleReadLine]::Insert('/')
+
+            if ([string]::IsNullOrWhiteSpace($before)) {
+                try {
+                    [Microsoft.PowerShell.PSConsoleReadLine]::MenuComplete($key, $arg)
+                }
+                catch {
+                    Write-OcLog -Level 'WARN' -Message "Slash menu failed: $($_.Exception.Message)"
+                }
+            }
+        }
+        $script:SlashHandlerBound = $true
+    }
+    catch {
+        Write-OcLog -Level 'WARN' -Message "Slash menu setup failed: $($_.Exception.Message)"
+    }
+
     $script:InputReady = $true
 }
 
@@ -78,6 +109,10 @@ function Restore-OcInput {
         Remove-Variable -Name OcTabCompleter -Scope Global -ErrorAction SilentlyContinue
         Remove-Variable -Name OcOriginalTabExpansion2 -Scope Global -ErrorAction SilentlyContinue
         $script:GlobalTabExpansionDefined = $false
+    }
+    if ($script:SlashHandlerBound) {
+        try { Set-PSReadLineKeyHandler -Chord '/' -Function SelfInsert } catch { }
+        $script:SlashHandlerBound = $false
     }
     $script:InputReady = $false
 }

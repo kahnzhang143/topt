@@ -233,6 +233,7 @@ databricks auth token --profile DEFAULT --output json
 
 - `@path/to/file`：把文件内容附加到下一条消息（支持 `@"path with space"`）
 - `!command`：直接在当前项目执行 PowerShell，不经过模型
+- 输入 `/`：自动弹出命令菜单；用方向键选择，Esc 取消
 - `Tab`：补全 `/命令`、`@文件`、模型名、provider、agent、skill
 - `Ctrl+Enter`：换行；行尾 `\` 也可续行
 - `Ctrl+C`：取消当前请求（在支持的宿主中）

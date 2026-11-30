@@ -307,6 +307,6 @@ function Write-OcBanner {
     }
     Write-OcColor -Text '  project ' -Color 'border'
     Write-OcColorLine -Text $ProjectRoot -Color 'muted'
-    Write-OcColorLine -Text '  /help for commands, /exit to quit, Ctrl+Enter for a new line' -Color 'border'
+    Write-OcColorLine -Text '  Type / for the command menu, /exit to quit, Ctrl+Enter for a new line' -Color 'border'
     Write-OcBlankLine
 }
