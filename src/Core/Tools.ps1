@@ -1,0 +1,827 @@
+# Tool registry and built-in tools.
+
+$script:Tools = @{}
+$script:ToolsInitialized = $false
+
+function Register-OcTool {
+    param(
+        [string]$Name,
+        [string]$Description,
+        [hashtable]$Parameters,
+        [scriptblock]$Handler,
+        [string]$Permission = '',
+        [scriptblock]$Resource = $null,
+        [string]$Source = 'builtin',
+        [bool]$Hidden = $false
+    )
+
+    if (-not $Permission) { $Permission = $Name }
+    if ($null -eq $Parameters) { $Parameters = @{ type = 'object'; properties = @{} } }
+    if (-not $Parameters.type) { $Parameters.type = 'object' }
+    if (-not $Parameters.properties) { $Parameters.properties = @{} }
+
+    $script:Tools[$Name] = @{
+        name        = $Name
+        description = $Description
+        parameters  = $Parameters
+        handler     = $Handler
+        permission  = $Permission
+        resource    = $Resource
+        source      = $Source
+        hidden      = $Hidden
+    }
+}
+
+function Get-OcTool {
+    param([string]$Name)
+    if (-not $script:ToolsInitialized) { Initialize-OcTools }
+    if ($script:Tools.ContainsKey($Name)) { return $script:Tools[$Name] }
+    return $null
+}
+
+function Get-OcToolNames {
+    if (-not $script:ToolsInitialized) { Initialize-OcTools }
+    return @($script:Tools.Keys | Sort-Object)
+}
+
+function Get-OcToolDefinitions {
+    if (-not $script:ToolsInitialized) { Initialize-OcTools }
+
+    $agent = Get-OcAgentConfig -Name $script:CurrentAgent
+    $allowed = $null
+    if ($agent -and $agent.tools) { $allowed = @($agent.tools) }
+
+    $definitions = @()
+    foreach ($name in ($script:Tools.Keys | Sort-Object)) {
+        $tool = $script:Tools[$name]
+        if ($tool.hidden) { continue }
+        if ($null -ne $allowed -and $name -notin $allowed) { continue }
+        $decision = Get-OcPermissionDecision -Action $tool.permission -Resource '*'
+        if ($decision -eq 'deny') { continue }
+        $definitions += @{
+            name        = $tool.name
+            description = $tool.description
+            parameters  = $tool.parameters
+        }
+    }
+    return $definitions
+}
+
+function Invoke-OcTool {
+    param(
+        [string]$Name,
+        $Arguments,
+        [switch]$SkipPermission
+    )
+
+    $tool = Get-OcTool -Name $Name
+    if ($null -eq $tool) {
+        return "Unknown tool: $Name"
+    }
+
+    $argsHash = ConvertTo-OcHashtable -InputObject $Arguments
+    if ($null -eq $argsHash -or $argsHash -isnot [System.Collections.IDictionary]) { $argsHash = @{} }
+
+    $required = @()
+    if ($tool.parameters.required) { $required = @($tool.parameters.required) }
+    foreach ($key in $required) {
+        if (-not $argsHash.Contains($key) -or $null -eq $argsHash[$key]) {
+            return "Tool '$Name' is missing required argument '$key'."
+        }
+    }
+
+    $action = $tool.permission
+    $resource = '*'
+    if ($tool.resource) {
+        try { $resource = [string](& $tool.resource $argsHash) } catch { $resource = '*' }
+    }
+    else {
+        $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
+    }
+
+    if (-not $SkipPermission) {
+        $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash
+        if (-not $permission.Allowed) {
+            return "Permission denied by user for tool '$Name'."
+        }
+        if ($permission.EditedCommand) {
+            $argsHash.command = $permission.EditedCommand
+        }
+    }
+
+    Write-OcLog -Level 'INFO' -Message "tool $Name args=$((Format-OcToolArgs -Name $Name -Arguments $argsHash))"
+
+    try {
+        $result = & $tool.handler $argsHash
+    }
+    catch {
+        Write-OcLog -Level 'ERROR' -Message "tool $Name failed: $($_.Exception.Message)"
+        return "Tool '$Name' failed: $($_.Exception.Message)"
+    }
+
+    $text = ''
+    if ($null -eq $result) {
+        $text = '(no output)'
+    }
+    elseif ($result -is [string]) {
+        $text = $result
+    }
+    elseif ($result -is [System.Collections.IEnumerable] -and -not ($result -is [string])) {
+        $text = (@($result) | ForEach-Object { [string]$_ }) -join "`n"
+    }
+    else {
+        $text = [string]$result
+    }
+
+    if ([string]::IsNullOrEmpty($text)) { $text = '(no output)' }
+
+    $maxLength = 50000
+    if ($script:Config -and $script:Config.options -and $script:Config.options.maxToolOutput) {
+        $maxLength = [int]$script:Config.options.maxToolOutput
+    }
+    return Limit-OcText -Text $text -MaxLength $maxLength -MaxLines 2000
+}
+
+function Initialize-OcTools {
+    $script:Tools = @{}
+    Register-OcBuiltinTools
+    $script:ToolsInitialized = $true
+}
+
+function Register-OcBuiltinTools {
+    Register-OcTool -Name 'read' -Description 'Read a text file with line numbers, or list a directory. Use offset and limit to page through large files.' -Permission 'read' -Parameters @{
+        type = 'object'
+        properties = @{
+            path   = @{ type = 'string'; description = 'File or directory path, relative to the project root.' }
+            offset = @{ type = 'integer'; description = 'Zero-based line offset.' }
+            limit  = @{ type = 'integer'; description = 'Maximum lines to return (default 2000).' }
+        }
+        required = @('path')
+    } -Handler { param($a) Invoke-OcReadTool -Arguments $a }
+
+    Register-OcTool -Name 'write' -Description 'Create or completely replace a text file. Creates missing parent directories. Prefer edit for small changes.' -Permission 'edit' -Parameters @{
+        type = 'object'
+        properties = @{
+            path    = @{ type = 'string'; description = 'File path relative to the project root.' }
+            content = @{ type = 'string'; description = 'Full file content.' }
+        }
+        required = @('path', 'content')
+    } -Handler { param($a) Invoke-OcWriteTool -Arguments $a }
+
+    Register-OcTool -Name 'edit' -Description 'Replace an exact string in a file. oldString must match once unless replaceAll is true. Read the file first.' -Permission 'edit' -Parameters @{
+        type = 'object'
+        properties = @{
+            path       = @{ type = 'string'; description = 'File path relative to the project root.' }
+            oldString  = @{ type = 'string'; description = 'Exact text to replace.' }
+            newString  = @{ type = 'string'; description = 'Replacement text.' }
+            replaceAll = @{ type = 'boolean'; description = 'Replace every occurrence.' }
+        }
+        required = @('path', 'oldString', 'newString')
+    } -Handler { param($a) Invoke-OcEditTool -Arguments $a }
+
+    Register-OcTool -Name 'list' -Description 'List the entries of a directory (non-recursive).' -Permission 'list' -Parameters @{
+        type = 'object'
+        properties = @{
+            path = @{ type = 'string'; description = 'Directory path relative to the project root.' }
+        }
+        required = @()
+    } -Handler { param($a) Invoke-OcListTool -Arguments $a }
+
+    Register-OcTool -Name 'glob' -Description 'Find files by a glob pattern such as **/*.ps1. Searches the project root unless path is set.' -Permission 'glob' -Parameters @{
+        type = 'object'
+        properties = @{
+            pattern = @{ type = 'string'; description = 'Glob pattern using *, ? and **.' }
+            path    = @{ type = 'string'; description = 'Directory to search, relative to the project root.' }
+            hidden  = @{ type = 'boolean'; description = 'Include hidden files.' }
+            limit   = @{ type = 'integer'; description = 'Maximum results (default 100).' }
+        }
+        required = @('pattern')
+    } -Resource { param($a) [string]$a.pattern } -Handler { param($a) Invoke-OcGlobTool -Arguments $a }
+
+    Register-OcTool -Name 'grep' -Description 'Search file contents with a regular expression (or literal text) and return path:line matches.' -Permission 'grep' -Parameters @{
+        type = 'object'
+        properties = @{
+            pattern       = @{ type = 'string'; description = 'Regular expression, or literal text when literal is true.' }
+            path          = @{ type = 'string'; description = 'File or directory to search.' }
+            include       = @{ type = 'string'; description = 'Glob filter such as *.ps1.' }
+            literal       = @{ type = 'boolean'; description = 'Treat pattern as literal text.' }
+            caseSensitive = @{ type = 'boolean'; description = 'Case-sensitive search.' }
+            limit         = @{ type = 'integer'; description = 'Maximum matching lines (default 100).' }
+        }
+        required = @('pattern')
+    } -Resource { param($a) [string]$a.pattern } -Handler { param($a) Invoke-OcGrepTool -Arguments $a }
+
+    Register-OcTool -Name 'bash' -Description 'Run PowerShell code in a fresh runspace in the project directory. Use workdir instead of cd. Interactive commands are not supported.' -Permission 'bash' -Parameters @{
+        type = 'object'
+        properties = @{
+            command = @{ type = 'string'; description = 'PowerShell code to run.' }
+            workdir = @{ type = 'string'; description = 'Working directory relative to the project root.' }
+            timeout = @{ type = 'integer'; description = 'Timeout in milliseconds (default 120000).' }
+        }
+        required = @('command')
+    } -Handler { param($a) Invoke-OcBashTool -Arguments $a }
+
+    Register-OcTool -Name 'webfetch' -Description 'Fetch an HTTP or HTTPS URL and return readable text (HTML is converted to text).' -Permission 'webfetch' -Parameters @{
+        type = 'object'
+        properties = @{
+            url     = @{ type = 'string'; description = 'Absolute http(s) URL.' }
+            format  = @{ type = 'string'; enum = @('text', 'markdown', 'html'); description = 'Output format.' }
+            timeout = @{ type = 'integer'; description = 'Timeout in seconds (default 30).' }
+        }
+        required = @('url')
+    } -Handler { param($a) Invoke-OcWebFetchTool -Arguments $a }
+
+    Register-OcTool -Name 'todowrite' -Description 'Replace the session todo list. Use it to track multi-step work.' -Permission 'todowrite' -Parameters @{
+        type = 'object'
+        properties = @{
+            todos = @{
+                type = 'array'
+                items = @{
+                    type = 'object'
+                    properties = @{
+                        content = @{ type = 'string' }
+                        status  = @{ type = 'string'; enum = @('pending', 'in_progress', 'completed', 'cancelled') }
+                    }
+                    required = @('content')
+                }
+            }
+        }
+        required = @('todos')
+    } -Handler { param($a) Invoke-OcTodoWriteTool -Arguments $a }
+
+    Register-OcTool -Name 'todoread' -Description 'Read the current session todo list.' -Permission 'todoread' -Parameters @{
+        type = 'object'
+        properties = @{}
+        required = @()
+    } -Handler { param($a) Invoke-OcTodoReadTool -Arguments $a }
+
+    Register-OcTool -Name 'task' -Description 'Delegate a read-only exploration task to a subagent. Returns the subagent final answer.' -Permission 'task' -Parameters @{
+        type = 'object'
+        properties = @{
+            description = @{ type = 'string'; description = 'Short task label.' }
+            prompt      = @{ type = 'string'; description = 'Complete instructions for the subagent.' }
+            agent       = @{ type = 'string'; description = 'Subagent name (default explore).' }
+        }
+        required = @('description', 'prompt')
+    } -Resource { param($a) if ($a.agent) { [string]$a.agent } else { 'explore' } } -Handler { param($a) Invoke-OcTaskTool -Arguments $a }
+
+    Register-OcTool -Name 'skill' -Description 'Load the full instructions of an available skill by name.' -Permission 'skill' -Parameters @{
+        type = 'object'
+        properties = @{
+            name = @{ type = 'string'; description = 'Skill name.' }
+        }
+        required = @('name')
+    } -Handler { param($a) Invoke-OcSkillTool -Arguments $a }
+
+    Register-OcTool -Name 'memory' -Description 'Save, search, get, list or forget project/global memories.' -Permission 'memory' -Parameters @{
+        type = 'object'
+        properties = @{
+            action  = @{ type = 'string'; enum = @('save', 'search', 'get', 'list', 'forget') }
+            title   = @{ type = 'string' }
+            content = @{ type = 'string' }
+            tags    = @{ type = 'array'; items = @{ type = 'string' } }
+            scope   = @{ type = 'string'; enum = @('project', 'global') }
+            query   = @{ type = 'string' }
+            id      = @{ type = 'string' }
+            limit   = @{ type = 'integer' }
+        }
+        required = @('action')
+    } -Resource { param($a) [string]$a.action } -Handler { param($a) Invoke-OcMemoryTool -Arguments $a }
+
+    Register-OcTool -Name 'question' -Description 'Ask the user one or more questions with optional choices.' -Permission 'question' -Parameters @{
+        type = 'object'
+        properties = @{
+            questions = @{
+                type = 'array'
+                items = @{
+                    type = 'object'
+                    properties = @{
+                        header   = @{ type = 'string' }
+                        question = @{ type = 'string' }
+                        options  = @{ type = 'array'; items = @{ type = 'string' } }
+                        multiple = @{ type = 'boolean' }
+                    }
+                    required = @('question')
+                }
+            }
+        }
+        required = @('questions')
+    } -Handler { param($a) Invoke-OcQuestionTool -Arguments $a }
+}
+
+function Get-OcProjectFiles {
+    param([string]$Root, [bool]$Hidden = $false)
+
+    $rootFull = [System.IO.Path]::GetFullPath($Root)
+    $exclude = '[\\/](\.git|node_modules|\.venv|venv|__pycache__|dist|build|\.next|\.cache|target|\.idea|\.vs)[\\/]'
+    $items = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force:$Hidden -ErrorAction SilentlyContinue)
+    return @($items | Where-Object { $_.FullName -notmatch $exclude })
+}
+
+function Format-OcDirectoryListing {
+    param([string]$Path, [string]$ProjectRoot)
+
+    $entries = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+    $lines = @(('Directory: ' + (Format-OcPath -Path $Path -Root $ProjectRoot)))
+    $count = 0
+    foreach ($entry in $entries) {
+        $count++
+        if ($count -gt 200) {
+            $lines += ('  ... ' + ($entries.Count - 200) + ' more entries')
+            break
+        }
+        if ($entry.PSIsContainer) {
+            $lines += ('  [dir]  ' + $entry.Name + '/')
+        }
+        else {
+            $lines += ('  [file] ' + $entry.Name + '  (' + (Format-OcBytes -Bytes $entry.Length) + ')')
+        }
+    }
+    if ($entries.Count -eq 0) { $lines += '  (empty)' }
+    return ($lines -join "`n")
+}
+
+function Invoke-OcReadTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $path = Resolve-OcPath -Path ([string]$Arguments.path) -Base $projectRoot
+    if (-not $path) { throw 'path is required' }
+    Assert-OcExternalPath -Path $path
+    if (-not (Test-Path -LiteralPath $path)) { throw "Path not found: $path" }
+
+    $item = Get-Item -LiteralPath $path
+    if ($item.PSIsContainer) {
+        return Format-OcDirectoryListing -Path $path -ProjectRoot $projectRoot
+    }
+    if ($item.Length -gt 10MB) {
+        throw "File is too large to read ($(Format-OcBytes -Bytes $item.Length))."
+    }
+    if (Test-OcBinaryFile -Path $path) {
+        throw 'Binary files are not supported by the read tool.'
+    }
+
+    $info = Read-OcTextFile -Path $path
+    $lines = @($info.Text -split "`r?`n")
+    if ($info.Text -eq '') { $lines = @() }
+
+    $offset = 0
+    if ($null -ne $Arguments.offset) { $offset = [int]$Arguments.offset }
+    $limit = 2000
+    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
+    if ($limit -le 0) { $limit = 2000 }
+    if ($offset -lt 0) { $offset = 0 }
+
+    if ($lines.Count -eq 0) { return '(empty file)' }
+    if ($offset -ge $lines.Count) {
+        throw "offset $offset is past the end of the file ($($lines.Count) lines)."
+    }
+
+    $end = [Math]::Min($lines.Count, $offset + $limit)
+    $output = New-Object System.Collections.Generic.List[string]
+    for ($index = $offset; $index -lt $end; $index++) {
+        $line = [string]$lines[$index]
+        if ($line.Length -gt 2000) { $line = $line.Substring(0, 2000) + '...' }
+        [void]$output.Add(('{0,5}| {1}' -f ($index + 1), $line))
+    }
+
+    $text = $output -join "`n"
+    if ($end -lt $lines.Count) {
+        $text += "`n[showing lines $($offset + 1)-$end of $($lines.Count); use offset=$end for more]"
+    }
+    return $text
+}
+
+function Invoke-OcWriteTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $path = Resolve-OcPath -Path ([string]$Arguments.path) -Base $projectRoot
+    if (-not $path) { throw 'path is required' }
+    Assert-OcExternalPath -Path $path
+    if (Test-Path -LiteralPath $path) {
+        $item = Get-Item -LiteralPath $path
+        if ($item.PSIsContainer) { throw "Path is a directory: $path" }
+    }
+
+    $content = [string]$Arguments.content
+    if ($null -eq $Arguments.content) { throw 'content is required' }
+
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $hasBom = $false
+    $newline = "`n"
+
+    if (Test-Path -LiteralPath $path) {
+        $info = Read-OcTextFile -Path $path
+        $encoding = $info.Encoding
+        $hasBom = $info.HasBom
+        $newline = $info.NewLine
+        Add-OcSnapshot -Path $path -Tool 'write' | Out-Null
+    }
+
+    $content = [regex]::Replace($content, "`r?`n", "`n")
+    if ($newline -eq "`r`n") { $content = $content.Replace("`n", "`r`n") }
+
+    Write-OcTextFile -Path $path -Text $content -Encoding $encoding -HasBom $hasBom
+    $relative = Format-OcPath -Path $path -Root $projectRoot
+    $lineCount = @($content -split "`r?`n").Count
+    return "Wrote $relative ($($content.Length) chars, $lineCount lines)."
+}
+
+function Invoke-OcEditTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $path = Resolve-OcPath -Path ([string]$Arguments.path) -Base $projectRoot
+    if (-not $path) { throw 'path is required' }
+    Assert-OcExternalPath -Path $path
+    if (-not (Test-Path -LiteralPath $path)) { throw "File not found: $path" }
+    $item = Get-Item -LiteralPath $path
+    if ($item.PSIsContainer) { throw "Path is a directory: $path" }
+
+    $oldString = [string]$Arguments.oldString
+    $newString = [string]$Arguments.newString
+    if ([string]::IsNullOrEmpty($oldString)) { throw 'oldString must not be empty' }
+    if ($null -eq $Arguments.newString) { throw 'newString is required' }
+    $replaceAll = ConvertTo-OcBool -Value $Arguments.replaceAll -Default $false
+
+    $info = Read-OcTextFile -Path $path
+    $original = $info.Text
+    $normalized = $original.Replace("`r`n", "`n")
+    $oldNormalized = $oldString.Replace("`r`n", "`n")
+    $newNormalized = $newString.Replace("`r`n", "`n")
+
+    $occurrences = Get-OcStringOccurrences -Text $normalized -Needle $oldNormalized
+    if ($occurrences.Count -eq 0) {
+        throw 'oldString was not found. Read the file and copy the exact text, including indentation.'
+    }
+    if ($occurrences.Count -gt 1 -and -not $replaceAll) {
+        $locations = ($occurrences.Lines -join ', ')
+        throw "oldString matches $($occurrences.Count) locations (lines $locations). Add surrounding context or set replaceAll=true."
+    }
+
+    $updatedNormalized = $normalized.Replace($oldNormalized, $newNormalized)
+    if ($info.NewLine -eq "`r`n") {
+        $updated = $updatedNormalized.Replace("`n", "`r`n")
+    }
+    else {
+        $updated = $updatedNormalized
+    }
+
+    Add-OcSnapshot -Path $path -Tool 'edit' | Out-Null
+    Write-OcTextFile -Path $path -Text $updated -Encoding $info.Encoding -HasBom $info.HasBom
+
+    $diff = @(Get-OcLineDiff -OldText $original -NewText $updated -MaxLines 120)
+    $lines = @()
+    foreach ($line in $diff) {
+        $prefix = '  '
+        if ($line.Type -eq '+') { $prefix = '+ ' }
+        elseif ($line.Type -eq '-') { $prefix = '- ' }
+        elseif ($line.Type -eq '...') { $prefix = '...' }
+        $lines += ($prefix + $line.Text)
+    }
+    $relative = Format-OcPath -Path $path -Root $projectRoot
+    return ("Edited $relative ($($occurrences.Count) replacement(s)).`n" + ($lines -join "`n"))
+}
+
+function Invoke-OcListTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $pathValue = '.'
+    if ($Arguments.path) { $pathValue = [string]$Arguments.path }
+    $path = Resolve-OcPath -Path $pathValue -Base $projectRoot
+    Assert-OcExternalPath -Path $path
+    if (-not (Test-Path -LiteralPath $path)) { throw "Path not found: $path" }
+
+    $item = Get-Item -LiteralPath $path
+    if ($item.PSIsContainer) {
+        return Format-OcDirectoryListing -Path $path -ProjectRoot $projectRoot
+    }
+    return ("File: $(Format-OcPath -Path $path -Root $projectRoot) ($(Format-OcBytes -Bytes $item.Length))")
+}
+
+function Invoke-OcGlobTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $pattern = [string]$Arguments.pattern
+    if (-not $pattern) { throw 'pattern is required' }
+    $pattern = $pattern.Replace('\', '/')
+    if ($pattern.StartsWith('./')) { $pattern = $pattern.Substring(2) }
+
+    $rootValue = '.'
+    if ($Arguments.path) { $rootValue = [string]$Arguments.path }
+    $root = Resolve-OcPath -Path $rootValue -Base $projectRoot
+    Assert-OcExternalPath -Path $root
+    if (-not (Test-Path -LiteralPath $root)) { throw "Path not found: $root" }
+
+    $limit = 100
+    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
+    if ($limit -le 0) { $limit = 100 }
+
+    $hidden = ConvertTo-OcBool -Value $Arguments.hidden -Default $false
+    $files = @(Get-OcProjectFiles -Root $root -Hidden $hidden)
+    $regex = ConvertTo-OcGlobRegex -Pattern $pattern
+    $matchedFiles = New-Object System.Collections.Generic.List[string]
+
+    foreach ($file in $files) {
+        $relative = (Get-OcRelativePath -BasePath $root -TargetPath $file.FullName).Replace('\', '/')
+        if ([regex]::IsMatch($relative, $regex, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            [void]$matchedFiles.Add($relative)
+            if ($matchedFiles.Count -ge ($limit * 20)) { break }
+        }
+    }
+
+    $sorted = @($matchedFiles | Sort-Object -Unique | Select-Object -First $limit)
+    if ($sorted.Count -eq 0) { return '(no matches)' }
+    $output = $sorted -join "`n"
+    if ($matchedFiles.Count -gt $limit) {
+        $output += "`n[showing first $limit matches]"
+    }
+    return $output
+}
+
+function Convert-OcHtmlToText {
+    param([string]$Html)
+
+    $text = [regex]::Replace($Html, '(?is)<script.*?</script>', ' ')
+    $text = [regex]::Replace($text, '(?is)<style.*?</style>', ' ')
+    $text = [regex]::Replace($text, '(?is)<br\s*/?>', "`n")
+    $text = [regex]::Replace($text, '(?is)</(p|div|li|h[1-6]|tr|section|article)>', "`n")
+    $text = [regex]::Replace($text, '<[^>]+>', ' ')
+    $text = [System.Net.WebUtility]::HtmlDecode($text)
+    $text = [regex]::Replace($text, '[ \t]+', ' ')
+    $text = [regex]::Replace($text, '(\r?\n){3,}', "`n`n")
+    return $text.Trim()
+}
+
+function Invoke-OcGrepTool {
+    param($Arguments)
+
+    $projectRoot = Get-OcProjectRoot
+    $pattern = [string]$Arguments.pattern
+    if (-not $pattern) { throw 'pattern is required' }
+
+    $rootValue = '.'
+    if ($Arguments.path) { $rootValue = [string]$Arguments.path }
+    $root = Resolve-OcPath -Path $rootValue -Base $projectRoot
+    Assert-OcExternalPath -Path $root
+    if (-not (Test-Path -LiteralPath $root)) { throw "Path not found: $root" }
+
+    $literal = ConvertTo-OcBool -Value $Arguments.literal -Default $false
+    $caseSensitive = ConvertTo-OcBool -Value $Arguments.caseSensitive -Default $false
+    $limit = 100
+    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
+    if ($limit -le 0) { $limit = 100 }
+    $include = ''
+    if ($Arguments.include) { $include = [string]$Arguments.include }
+
+    $rg = Get-Command -Name 'rg' -ErrorAction SilentlyContinue
+    if ($rg) {
+        $rgArguments = @('--line-number', '--no-heading', '--color', 'never', '--max-columns', '500', '--max-columns-preview')
+        if ($literal) { $rgArguments += '-F' }
+        if (-not $caseSensitive) { $rgArguments += '-i' }
+        if ($include) { $rgArguments += @('-g', $include) }
+        $rgArguments += @('--', $pattern, $root)
+
+        $output = @(& $rg.Source @rgArguments 2>$null)
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -le 1) {
+            if ($output.Count -eq 0) { return '(no matches)' }
+            $lines = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $output) {
+                if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
+                    $relative = Format-OcPath -Path $Matches['path'] -Root $projectRoot
+                    [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
+                    if ($lines.Count -ge $limit) { break }
+                }
+            }
+            if ($lines.Count -eq 0) { return '(no matches)' }
+            return ($lines -join "`n")
+        }
+    }
+
+    $files = @(Get-OcProjectFiles -Root $root)
+    $results = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $files) {
+        $relative = Format-OcPath -Path $file.FullName -Root $projectRoot
+        if ($include -and -not (($file.Name -like $include) -or ($relative -like $include))) { continue }
+        if (Test-OcBinaryFile -Path $file.FullName) { continue }
+        $foundMatches = @(Select-String -LiteralPath $file.FullName -Pattern $pattern -SimpleMatch:$literal -CaseSensitive:$caseSensitive -ErrorAction SilentlyContinue)
+        foreach ($match in $foundMatches) {
+            [void]$results.Add("$relative`:$($match.LineNumber): $($match.Line.Trim())")
+            if ($results.Count -ge $limit) { break }
+        }
+        if ($results.Count -ge $limit) { break }
+    }
+
+    if ($results.Count -eq 0) { return '(no matches)' }
+    return ($results -join "`n")
+}
+
+function Invoke-OcPowerShellCommand {
+    param(
+        [string]$Command,
+        [string]$Cwd,
+        [int]$TimeoutMs = 120000
+    )
+
+    if (-not $Cwd) { $Cwd = Get-OcProjectRoot }
+    if ($TimeoutMs -le 0) { $TimeoutMs = 120000 }
+    if ($TimeoutMs -gt 600000) { $TimeoutMs = 600000 }
+
+    $scriptText = @"
+`$ErrorActionPreference = 'Continue'
+`$ProgressPreference = 'SilentlyContinue'
+`$OutputEncoding = [System.Text.Encoding]::UTF8
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$Command
+"@
+
+    $powerShell = [powershell]::Create()
+    try {
+        $powerShell.Runspace.SessionStateProxy.Path.SetLocation($Cwd)
+        [void]$powerShell.AddScript($scriptText)
+        $async = $powerShell.BeginInvoke()
+
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            try { $powerShell.Stop() } catch { }
+            throw "Command timed out after $([Math]::Round($TimeoutMs / 1000.0, 1)) seconds."
+        }
+
+        $output = @()
+        $invokeError = $null
+        try { $output = @($powerShell.EndInvoke($async)) }
+        catch { $invokeError = $_.Exception.Message }
+
+        $errors = @($powerShell.Streams.Error | ForEach-Object { $_.ToString() })
+        $information = @($powerShell.Streams.Information | ForEach-Object {
+                if ($null -ne $_.MessageData) { $_.MessageData.ToString() }
+            })
+
+        $parts = @()
+        if ($output.Count -gt 0) {
+            $textOutput = ($output | Out-String -Width 200).TrimEnd()
+            if ($textOutput) { $parts += $textOutput }
+        }
+        if ($information.Count -gt 0) { $parts += ($information -join "`n") }
+        if ($errors.Count -gt 0) { $parts += (($errors | ForEach-Object { "[stderr] $_" }) -join "`n") }
+        if ($invokeError) { $parts += "[error] $invokeError" }
+
+        $result = ($parts -join "`n").Trim()
+        if (-not $result) { return '(no output)' }
+        return $result
+    }
+    finally {
+        $powerShell.Dispose()
+    }
+}
+
+function Invoke-OcBashTool {
+    param($Arguments)
+
+    $command = [string]$Arguments.command
+    if ([string]::IsNullOrWhiteSpace($command)) { throw 'command is required' }
+
+    $projectRoot = Get-OcProjectRoot
+    $cwd = $projectRoot
+    if ($Arguments.workdir) {
+        $cwd = Resolve-OcPath -Path ([string]$Arguments.workdir) -Base $projectRoot
+    }
+    Assert-OcExternalPath -Path $cwd
+    if (-not (Test-Path -LiteralPath $cwd)) { throw "Working directory not found: $cwd" }
+
+    $timeout = 120000
+    if ($null -ne $Arguments.timeout) { $timeout = [int]$Arguments.timeout }
+
+    return Invoke-OcPowerShellCommand -Command $command -Cwd $cwd -TimeoutMs $timeout
+}
+
+function Invoke-OcWebFetchTool {
+    param($Arguments)
+
+    $url = [string]$Arguments.url
+    if ($url -notmatch '^https?://') { throw 'url must start with http:// or https://' }
+    $format = 'markdown'
+    if ($Arguments.format) { $format = [string]$Arguments.format }
+    $timeout = 30
+    if ($null -ne $Arguments.timeout) { $timeout = [int]$Arguments.timeout }
+
+    $result = Invoke-OcHttp -Method 'GET' -Url $url -HeaderTimeout $timeout
+    $response = $result.Response
+    try {
+        $mediaType = ''
+        if ($response.Content.Headers.ContentType -and $response.Content.Headers.ContentType.MediaType) {
+            $mediaType = [string]$response.Content.Headers.ContentType.MediaType
+        }
+        if ($mediaType -and $mediaType -notmatch 'text|json|xml|javascript|html|x-yaml') {
+            throw "Unsupported content type: $mediaType"
+        }
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+    finally {
+        $response.Dispose()
+        if ($result.Request) { $result.Request.Dispose() }
+        if ($result.Linked) { $result.Linked.Dispose() }
+    }
+
+    if ($text.Length -gt 2MB) { $text = $text.Substring(0, 2MB) + "`n[truncated]" }
+
+    if ($format -eq 'html') { return $text }
+    if ($format -eq 'markdown' -or $mediaType -match 'html' -or $text -match '(?i)<html') {
+        return Convert-OcHtmlToText -Html $text
+    }
+    return $text
+}
+
+function Invoke-OcTodoWriteTool {
+    param($Arguments)
+
+    $session = Get-OcSession
+    $items = @()
+    foreach ($todo in @($Arguments.todos)) {
+        if ($null -eq $todo) { continue }
+        $status = 'pending'
+        if ($todo.status) { $status = [string]$todo.status }
+        if ($status -notin @('pending', 'in_progress', 'completed', 'cancelled')) {
+            $status = 'pending'
+        }
+        $items += @{
+            content = [string]$todo.content
+            status  = $status
+        }
+    }
+
+    $session.todos = $items
+    Save-OcSession
+    $text = Format-OcTodoList -Todos $items
+    if ($script:UiTodoRenderer) { & $script:UiTodoRenderer $items }
+    return $text
+}
+
+function Invoke-OcTodoReadTool {
+    param($Arguments)
+    $session = Get-OcSession
+    return Format-OcTodoList -Todos $session.todos
+}
+
+function Invoke-OcQuestionTool {
+    param($Arguments)
+
+    if ($script:PermissionOptions.NonInteractive -or [Console]::IsInputRedirected) {
+        return 'The question tool requires an interactive terminal.'
+    }
+
+    $questions = @($Arguments.questions)
+    if ($questions.Count -eq 0) { return 'No questions provided.' }
+
+    $answers = @()
+    foreach ($question in $questions) {
+        if ($null -eq $question) { continue }
+        $header = [string]$question.header
+        $promptText = [string]$question.question
+        if ($header) {
+            Write-OcColorLine -Text ("  " + $header) -Color 'accent' -Bold
+        }
+        Write-OcColorLine -Text ("  " + $promptText) -Color 'assistant'
+
+        $options = @($question.options)
+        for ($index = 0; $index -lt $options.Count; $index++) {
+            Write-OcColorLine -Text ("    [$($index + 1)] " + [string]$options[$index]) -Color 'muted'
+        }
+
+        $answer = Read-Host '  Answer'
+        if ($null -eq $answer) { $answer = '' }
+        if ($options.Count -gt 0 -and $answer -match '^\d+$') {
+            $selected = [int]$answer - 1
+            if ($selected -ge 0 -and $selected -lt $options.Count) {
+                $answer = [string]$options[$selected]
+            }
+        }
+        $answers += ("$header`: $answer")
+    }
+    return ($answers -join "`n")
+}
+
+function Invoke-OcSkillTool {
+    param($Arguments)
+    $name = [string]$Arguments.name
+    if (-not $name) { throw 'name is required' }
+    return Get-OcSkillContent -Name $name
+}
+
+function Invoke-OcMemoryTool {
+    param($Arguments)
+    return Invoke-OcMemoryAction -Arguments $Arguments
+}
+
+function Invoke-OcTaskTool {
+    param($Arguments)
+    $description = [string]$Arguments.description
+    $promptText = [string]$Arguments.prompt
+    if (-not $promptText) { throw 'prompt is required' }
+    $agentName = 'explore'
+    if ($Arguments.agent) { $agentName = [string]$Arguments.agent }
+    return Invoke-OcSubagent -Description $description -Prompt $promptText -AgentName $agentName
+}

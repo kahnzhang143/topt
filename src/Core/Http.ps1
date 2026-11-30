@@ -1,0 +1,315 @@
+# HTTP client, SSE streaming, retries and error classification.
+
+$script:OcHttpClient = $null
+
+function Get-OcHttpClient {
+    if ($script:OcHttpClient) { return $script:OcHttpClient }
+
+    Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+    try {
+        $protocol = [System.Net.ServicePointManager]::SecurityProtocol
+        [System.Net.ServicePointManager]::SecurityProtocol = $protocol -bor [System.Net.SecurityProtocolType]::Tls12
+    }
+    catch {
+        # Older .NET runtimes may not expose Tls12; SystemDefault still works.
+    }
+
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+    $handler.AllowAutoRedirect = $true
+
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("opencode-ps/$script:OcVersion")
+
+    $script:OcHttpClient = $client
+    return $client
+}
+
+function New-OcHttpError {
+    param(
+        [int]$StatusCode,
+        [string]$StatusText,
+        [string]$Body,
+        [string]$Url
+    )
+
+    $preview = ''
+    if ($Body) {
+        $preview = $Body
+        if ($preview.Length -gt 2000) { $preview = $preview.Substring(0, 2000) + '...' }
+    }
+
+    $message = "HTTP $StatusCode"
+    if ($StatusText) { $message += " $StatusText" }
+    if ($Url) { $message += " ($Url)" }
+    if ($preview) { $message += ": $preview" }
+
+    $exception = New-Object System.Exception($message)
+    $exception.Data['StatusCode'] = $StatusCode
+    $exception.Data['Body'] = $Body
+    $exception.Data['Url'] = $Url
+    return $exception
+}
+
+function Invoke-OcHttp {
+    param(
+        [string]$Method = 'POST',
+        [string]$Url,
+        [hashtable]$Headers = @{},
+        [string]$Body = $null,
+        [int]$HeaderTimeout = 300,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+    )
+
+    $client = Get-OcHttpClient
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Url)
+
+    if ($null -ne $Body -and $Body.Length -gt 0) {
+        $request.Content = [System.Net.Http.StringContent]::new($Body, [System.Text.Encoding]::UTF8, 'application/json')
+    }
+
+    foreach ($key in $Headers.Keys) {
+        $value = $Headers[$key]
+        if ($null -eq $value) { continue }
+        $null = $request.Headers.TryAddWithoutValidation([string]$key, [string]$value)
+    }
+
+    $linked = [System.Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken)
+    try {
+        $sendTask = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $linked.Token)
+        if (-not $sendTask.Wait([Math]::Max(1, $HeaderTimeout) * 1000, $linked.Token)) {
+            $linked.Cancel()
+            throw "Request timed out after $HeaderTimeout seconds while waiting for response headers."
+        }
+
+        try {
+            $response = $sendTask.GetAwaiter().GetResult()
+        }
+        catch {
+            $inner = $_.Exception
+            if ($inner.InnerException) { $inner = $inner.InnerException }
+            throw "Request failed: $($inner.Message)"
+        }
+
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -lt 200 -or $statusCode -ge 300) {
+            $statusText = [string]$response.ReasonPhrase
+            $retryAfter = $null
+            if ($response.Headers.RetryAfter) { $retryAfter = $response.Headers.RetryAfter.ToString() }
+            $errorBody = ''
+            try { $errorBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { }
+            $response.Dispose()
+            $exception = New-OcHttpError -StatusCode $statusCode -StatusText $statusText -Body $errorBody -Url $Url
+            if ($retryAfter) {
+                $exception.Data['RetryAfter'] = $retryAfter
+            }
+            throw $exception
+        }
+
+        return @{
+            Response = $response
+            Request  = $request
+            Linked   = $linked
+        }
+    }
+    catch {
+        if ($request) { $request.Dispose() }
+        if ($linked) { $linked.Dispose() }
+        throw
+    }
+}
+
+function Read-OcSseStream {
+    param(
+        $Response,
+        [scriptblock]$OnEvent,
+        [int]$ChunkTimeout = 180,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+    )
+
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+
+        $eventName = ''
+        $dataLines = New-Object System.Collections.Generic.List[string]
+
+        while ($true) {
+            $readTask = $reader.ReadLineAsync()
+            if (-not $readTask.Wait([Math]::Max(1, $ChunkTimeout) * 1000, $CancellationToken)) {
+                throw "Stream timed out after $ChunkTimeout seconds without new data."
+            }
+            $line = $readTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { break }
+
+            if ($line.Length -eq 0) {
+                if ($dataLines.Count -gt 0) {
+                    $payload = @{
+                        event = $eventName
+                        data  = ($dataLines -join "`n")
+                    }
+                    $eventName = ''
+                    $dataLines.Clear()
+                    if ($OnEvent) { & $OnEvent $payload }
+                }
+                else {
+                    $eventName = ''
+                }
+                continue
+            }
+
+            if ($line.StartsWith(':')) { continue }
+
+            $colon = $line.IndexOf(':')
+            if ($colon -lt 0) {
+                $field = $line
+                $value = ''
+            }
+            else {
+                $field = $line.Substring(0, $colon)
+                $value = $line.Substring($colon + 1)
+                if ($value.StartsWith(' ')) { $value = $value.Substring(1) }
+            }
+
+            switch ($field) {
+                'event' { $eventName = $value }
+                'data' { [void]$dataLines.Add($value) }
+                'id' { }
+                'retry' { }
+            }
+        }
+
+        if ($dataLines.Count -gt 0 -and $OnEvent) {
+            & $OnEvent @{
+                event = $eventName
+                data  = ($dataLines -join "`n")
+            }
+        }
+    }
+    finally {
+        if ($reader) { $reader.Dispose() }
+        elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Get-OcHttpRetryDelay {
+    param($ErrorRecord, [int]$Attempt)
+
+    try {
+        $retryAfter = $ErrorRecord.Exception.Data['RetryAfter']
+        if ($retryAfter) {
+            if ($retryAfter -match '^\d+$') { return [Math]::Min(15, [int]$retryAfter) }
+            $date = [datetime]::Parse($retryAfter)
+            $seconds = ($date.ToUniversalTime() - [datetime]::UtcNow).TotalSeconds
+            if ($seconds -gt 0) { return [Math]::Min(15, [int][Math]::Ceiling($seconds)) }
+        }
+    }
+    catch { }
+
+    return [Math]::Min(10, [int][Math]::Pow(2, $Attempt))
+}
+
+function Test-OcRetryableError {
+    param($ErrorRecord)
+
+    $status = $ErrorRecord.Exception.Data['StatusCode']
+    if ($status) {
+        return $status -in @(408, 409, 429, 500, 502, 503, 504, 529)
+    }
+
+    $message = [string]$ErrorRecord.Exception.Message
+    return ($message -match 'timed out|temporarily|connection (was )?(closed|reset)|unable to connect|name resolution|network')
+}
+
+function Invoke-OcChatWithRetry {
+    param(
+        [scriptblock]$Action,
+        [hashtable]$State,
+        [int]$MaxRetries = 3,
+        [scriptblock]$OnRetry = $null
+    )
+
+    $attempt = 0
+    while ($true) {
+        try {
+            return (& $Action)
+        }
+        catch {
+            $errorRecord = $_
+            if ($State -and $State.Emitted) {
+                throw
+            }
+            if (-not (Test-OcRetryableError -ErrorRecord $errorRecord) -or $attempt -ge $MaxRetries) {
+                throw
+            }
+
+            $delay = Get-OcHttpRetryDelay -ErrorRecord $errorRecord -Attempt $attempt
+            if ($OnRetry) {
+                try { & $OnRetry $attempt $delay } catch { }
+            }
+            Start-Sleep -Seconds $delay
+            $attempt++
+        }
+    }
+}
+
+function Invoke-OcRestJson {
+    param(
+        [string]$Method = 'GET',
+        [string]$Url,
+        [hashtable]$Headers = @{},
+        $Body = $null,
+        [int]$HeaderTimeout = 60
+    )
+
+    $bodyText = $null
+    if ($null -ne $Body) {
+        $bodyText = ConvertTo-OcJson -InputObject $Body
+    }
+
+    $result = Invoke-OcHttp -Method $Method -Url $Url -Headers $Headers -Body $bodyText -HeaderTimeout $HeaderTimeout
+    $response = $result.Response
+    try {
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+    finally {
+        $response.Dispose()
+        if ($result.Request) { $result.Request.Dispose() }
+        if ($result.Linked) { $result.Linked.Dispose() }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    return ConvertFrom-OcJsonc -Text $text
+}
+
+function Get-OcHttpErrorMessage {
+    param($ErrorRecord, $Provider, $Model)
+
+    $status = $ErrorRecord.Exception.Data['StatusCode']
+    $body = [string]$ErrorRecord.Exception.Data['Body']
+    $baseMessage = [string]$ErrorRecord.Exception.Message
+
+    switch ($status) {
+        401 {
+            return "Authentication failed for provider '$($Provider.id)'. Run /connect $($Provider.id), or set the API key environment variable. $baseMessage"
+        }
+        403 {
+            return "Access denied by provider '$($Provider.id)'. Check the key permissions or model access. $baseMessage"
+        }
+        404 {
+            return "Endpoint or model not found. Check provider '$($Provider.id)' baseURL and model '$($Model.modelID)'. $baseMessage"
+        }
+        429 {
+            return "Rate limited by provider '$($Provider.id)'. Wait a moment and retry. $baseMessage"
+        }
+    }
+
+    if ($body -match 'tool|function') {
+        return "Provider rejected tools. Set `"tools`": false on this model in your config and retry. $baseMessage"
+    }
+
+    return $baseMessage
+}

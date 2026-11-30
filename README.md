@@ -1,0 +1,493 @@
+# OpenCode-PS
+
+用**纯 Windows PowerShell** 重构的编码 agent，参考 [opencode](https://github.com/anomalyco/opencode) 的能力模型与配置习惯，但**不调用 opencode.exe，也不依赖 node/npm**。
+
+> 非官方项目，与 opencode 团队无隶属关系。
+
+## 特性
+
+| 能力 | 说明 |
+|---|---|
+| 直接运行 | `powershell -File .\opencode.ps1`，无需安装、无需包装 exe |
+| 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
+| 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
+| 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
+| Databricks | 复用 `databricks auth login` 的 OAuth 会话，自动取 token / 刷新 / 发现 endpoints |
+| 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、todo、子代理、skill、记忆 |
+| 权限 | `allow / ask / deny` 通配符规则，编辑前 diff，命令确认，`-ReadOnly` |
+| 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/compact` |
+| 扩展 | MCP stdio、PowerShell 插件、SKILL.md、项目/全局记忆 |
+| 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd` |
+
+界面文案为英文，是为了让所有 `.ps1` 保持纯 ASCII，避免 Windows PowerShell 5.1 的 GBK 乱码；README 与文档为中文。
+
+## 环境要求
+
+- Windows 10/11
+- Windows PowerShell 5.1（内置）或 PowerShell 7
+- 可选：`rg`（更快搜索，缺失自动降级 `Select-String`）
+- 可选：`databricks` CLI（仅 Databricks OAuth 需要）
+- 可选：Node/Python 等（仅当你自己配置的 MCP server 需要）
+
+## 快速开始
+
+```powershell
+cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
+
+# 方式一：直接运行
+.\opencode.ps1
+
+# 方式二：执行策略受限时
+powershell -NoProfile -ExecutionPolicy Bypass -File .\opencode.ps1
+```
+
+首次使用需要配置一个 provider。两种方式：
+
+1. 在 PowerShell 里设置环境变量，然后启动：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "sk-..."
+.\opencode.ps1
+```
+
+2. 复制示例配置并按需修改：
+
+```powershell
+Copy-Item .\opencode.example.json .\opencode.json
+notepad .\opencode.json
+```
+
+启动后：
+
+```text
+/connect deepseek      # 交互式保存 key
+/models                # 列出可用模型
+/model deepseek/deepseek-chat
+/status
+```
+
+非交互运行：
+
+```powershell
+.\opencode.ps1 -Run "找出所有未使用的函数并给出清理建议" -Yes
+.\opencode.ps1 -Run "解释这个项目的入口" -Json
+```
+
+## Provider 配置
+
+配置优先级从低到高：
+
+1. 内置默认值与 provider 模板
+2. `%USERPROFILE%\.opencode-ps\config.json(c)`
+3. 项目根 `opencode.json(c)`
+4. 项目 `.opencode\opencode.json(c)`
+5. `-Config <path>`
+6. 环境变量（`OPENCODE_PS_MODEL`）
+7. CLI 参数（`-Model`、`-Agent`）
+
+最小自定义服务商示例：
+
+```json
+{
+  "model": "my-gateway/qwen3-coder",
+  "providers": {
+    "my-gateway": {
+      "type": "openai",
+      "baseURL": "https://gateway.example.com/v1",
+      "apiKey": "{env:MY_GATEWAY_KEY}",
+      "models": {
+        "qwen3-coder": {
+          "name": "Qwen3 Coder",
+          "context": 128000,
+          "output": 8192,
+          "tools": true
+        }
+      }
+    }
+  }
+}
+```
+
+模型引用格式为 `provider/model`。`type` 可选：
+
+- `openai`：OpenAI Chat Completions 兼容协议（DeepSeek、Kimi、GLM、OpenRouter、Ollama、vLLM、LM Studio、内部网关等）
+- `anthropic`：Anthropic Messages 协议
+- `databricks`：复用 Databricks CLI token，走 `/serving-endpoints/chat/completions`
+
+内置 provider 模板：
+
+| id | 默认 baseURL | 凭据环境变量 |
+|---|---|---|
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `anthropic` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `ollama` | `http://127.0.0.1:11434/v1` | 无需 key |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | 无需 key |
+| `vllm` | `http://127.0.0.1:8000/v1` | 无需 key |
+| `databricks` | `{host}/serving-endpoints` | CLI OAuth 或 `DATABRICKS_TOKEN` |
+
+密钥支持 `{env:VAR}` 模板、provider 的 `env` 数组，以及默认 `<PROVIDER>_API_KEY`。密钥不会写入调试日志。
+
+## Databricks CLI 授权
+
+推荐使用 Databricks CLI 的浏览器 OAuth：
+
+```powershell
+# 安装并登录（一次性）
+databricks auth login --host https://your-workspace.cloud.databricks.com --profile DEFAULT
+
+# 验证
+databricks auth token --profile DEFAULT --output json
+```
+
+然后在项目配置中：
+
+```json
+{
+  "model": "databricks/databricks-claude-sonnet-4",
+  "providers": {
+    "databricks": {
+      "type": "databricks",
+      "host": "https://your-workspace.cloud.databricks.com",
+      "profile": "DEFAULT",
+      "auth": "cli",
+      "models": {}
+    }
+  }
+}
+```
+
+或者启动后直接运行：
+
+```text
+/connect databricks
+```
+
+它会引导你输入 workspace URL 与 profile、调用 `databricks auth login --host ... --profile ...`、验证 token、拉取可用的 serving endpoints，并询问是否保存到用户配置。
+
+运行时行为：
+
+- 优先调用 `databricks auth token --profile <p> --output json`
+- 解析 `access_token` / `expires_on`，内存缓存并在过期前 5 分钟刷新
+- 通过 `GET /api/2.0/serving-endpoints` 自动发现 ready 的 chat endpoints
+- 请求发往 `POST {host}/serving-endpoints/chat/completions`
+- 没有 CLI 时可用 `DATABRICKS_HOST` + `DATABRICKS_TOKEN`
+
+## 交互命令
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 命令与快捷键 |
+| `/model [p/m]` | 查看/切换模型 |
+| `/models [refresh]` | 列出模型；刷新动态发现 |
+| `/connect [provider]` | 交互式配置 provider；`databricks` 走 OAuth |
+| `/agent [build\|plan\|explore]` | 切换 agent |
+| `/new` | 新会话 |
+| `/sessions` | 列出并恢复会话 |
+| `/compact` | 手动压缩上下文 |
+| `/undo` | 恢复最近一次文件修改 |
+| `/todo` | 查看 todo |
+| `/memory [list\|search\|get\|forget]` | 记忆管理 |
+| `/remember <text>` | 保存一条项目记忆 |
+| `/skills` / `/skill <name>` | 列出/查看 skill |
+| `/plugins` | 查看已加载插件 |
+| `/mcp [restart <name>]` | MCP 状态与重启 |
+| `/status` | 配置、模型、会话、token、工具数量 |
+| `/init` | 生成 `AGENTS.md` 模板 |
+| `/export` | 导出会话 Markdown |
+| `/paste` | 多行输入，单独一行 `.` 结束 |
+| `/theme dark\|light` | 主题 |
+| `/clear` / `/exit` | 清屏 / 退出 |
+
+输入技巧：
+
+- `@path/to/file`：把文件内容附加到下一条消息（支持 `@"path with space"`）
+- `!command`：直接在当前项目执行 PowerShell，不经过模型
+- `Tab`：补全 `/命令`、`@文件`、模型名、provider、agent、skill
+- `Ctrl+Enter`：换行；行尾 `\` 也可续行
+- `Ctrl+C`：取消当前请求（在支持的宿主中）
+
+## 工具
+
+| 工具 | 说明 |
+|---|---|
+| `read` | 带行号读取文本/列目录，支持 offset/limit |
+| `write` | 创建或整体覆盖文件，保留原编码/换行 |
+| `edit` | 精确字符串替换，要求唯一匹配或 `replaceAll` |
+| `list` | 非递归列目录 |
+| `glob` | `**/*.ps1` 等通配查找 |
+| `grep` | 正则/字面搜索，优先 `rg`，输出 `path:line` |
+| `bash` | 在独立 runspace 中执行 PowerShell，锁定项目目录，可设超时 |
+| `webfetch` | 抓取 HTTP(S) 并转可读文本 |
+| `todowrite` / `todoread` | 会话 todo |
+| `task` | 派发只读 `explore` 子代理 |
+| `skill` | 按需加载 SKILL.md 正文 |
+| `memory` | 保存/搜索/读取/遗忘记忆 |
+| `question` | 向用户提问 |
+
+工具输出超过 50KB / 2000 行会截断；`bash` 默认超时 120 秒，最大 10 分钟。
+
+## 权限
+
+默认：
+
+- `read` / `grep` / `glob` / `list` / `task` / `skill` / `memory` / `todo`：允许
+- `edit` / `write` / `bash` / `webfetch`：询问
+- 项目外路径：询问
+
+配置示例：
+
+```json
+{
+  "permissions": {
+    "read": "allow",
+    "edit": "ask",
+    "bash": {
+      "*": "ask",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "rm -rf*": "deny"
+    },
+    "webfetch": "allow",
+    "external_directory": "ask"
+  }
+}
+```
+
+规则使用 PowerShell 通配符，**最长匹配优先**。确认时：
+
+- `y` 本次允许
+- `n` 拒绝
+- `a` 本会话始终允许该动作+资源
+- `e` 仅 `bash`：编辑命令后再执行
+
+CLI 开关：
+
+- `-Yes`：自动批准所有 `ask`（`deny` 仍然拒绝）
+- `-ReadOnly`：禁止 `edit` / `write` / `bash`
+
+`plan` agent 默认拒绝编辑；`explore` 子代理只拿到只读工具。
+
+## 会话、撤销与压缩
+
+- 会话保存在 `%USERPROFILE%\.opencode-ps\projects\<hash>\sessions\`
+- `-Continue` 恢复当前项目最近会话
+- `-Session <id前缀>` 恢复指定会话
+- `/sessions` 列表选择
+- 每次 `write`/`edit` 前自动快照原文件；`/undo` 逐步恢复
+- 上下文超过模型窗口 85% 时：先裁剪旧工具输出，再用模型摘要旧对话；摘要失败则硬截断
+- `/compact` 手动触发
+
+`bash` 对文件的副作用无法撤销，请用 git 或自行备份。
+
+## 子代理
+
+主 agent 可以调用 `task` 派发只读 `explore` 子代理：
+
+- 独立上下文，不污染主对话
+- 只允许 `read` / `grep` / `glob` / `list`
+- 默认最多 15 步
+- 结果作为工具结果返回主 agent
+- 禁止递归
+
+## MCP
+
+只支持 **stdio** MCP server。配置示例：
+
+```json
+{
+  "mcp": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\work"],
+      "timeout": 30000,
+      "enabled": true
+    }
+  }
+}
+```
+
+- 自动执行 `initialize` → `notifications/initialized` → `tools/list`
+- 工具名格式 `mcp__<server>__<tool>`
+- MCP 工具默认需要权限确认
+- 启动失败只警告，不阻塞主流程
+- `/mcp restart <name>` 重启
+
+MCP server 是外部进程，请只配置可信来源。
+
+## 插件
+
+插件是普通 PowerShell `.ps1` 文件，返回一个 hashtable：
+
+```powershell
+@{
+    name = 'my-plugin'
+    version = '1.0'
+    hooks = @{
+        OnSessionStart = { param($session) }
+        OnUserMessage  = { param($text) return $text }
+        OnToolBefore   = { param($toolName, $arguments) return $true }
+        OnToolAfter    = { param($toolName, $arguments, $result) }
+        OnTurnEnd      = { param($session) }
+        OnShutdown     = { param($session) }
+    }
+    tools = @(
+        @{
+            name = 'hello'
+            description = 'Say hello'
+            parameters = @{
+                type = 'object'
+                properties = @{ name = @{ type = 'string' } }
+                required = @('name')
+            }
+            handler = { param($a) "Hello, $($a.name)!" }
+        }
+    )
+}
+```
+
+加载位置：
+
+- 全局：`%USERPROFILE%\.opencode-ps\plugins\*.ps1`（自动加载）
+- 项目：`.opencode\plugins\*.ps1` **只有**在配置 `plugins` 中显式列出时才加载，避免克隆仓库自动执行代码
+
+插件是任意 PowerShell 代码，拥有当前用户权限。只加载你信任的插件。
+
+## Skill
+
+`SKILL.md` 支持 YAML frontmatter：
+
+```markdown
+---
+name: release
+description: Prepare and verify a release
+version: 1.0
+---
+
+# Release workflow
+
+1. Run tests.
+2. Update the changelog.
+```
+
+发现位置：
+
+- `%USERPROFILE%\.opencode-ps\skills\*\SKILL.md`
+- `<project>\.opencode\skills\*\SKILL.md`
+- `<project>\.claude\skills\*\SKILL.md`
+- 配置 `skills.paths` 中的目录或文件
+
+系统提示只列出名称与描述；模型需要时用 `skill` 工具加载正文，节省上下文。
+
+## 记忆
+
+- 全局：`%USERPROFILE%\.opencode-ps\memory\global.json`
+- 项目：`%USERPROFILE%\.opencode-ps\projects\<hash>\memory.json`
+- 检索：英文词 + 中文 2-gram，标题/标签加权 + 最近使用
+- 启动时注入最多 5 条相关记忆摘要
+- `/remember <text>` 手动保存
+- `memory` 工具支持 `save/search/get/list/forget`
+
+默认不做模型自动提取记忆，避免额外 token 与误写入。
+
+## AGENTS.md
+
+启动时自动读取：
+
+- `<project>\AGENTS.md`
+- `<project>\CLAUDE.md`
+- `<project>\.opencode\AGENTS.md`
+- `%USERPROFILE%\.opencode-ps\AGENTS.md`
+
+内容会注入系统提示，适合写项目约定、构建/测试命令、禁止事项。`/init` 可生成模板。
+
+## 目录结构
+
+```text
+opencode.ps1                入口
+src/
+  OpenCodePS.psm1           模块加载
+  Core/                     配置、HTTP、Provider、Agent、工具、扩展
+  UI/                       主题、渲染、输入、命令
+tests/
+  run-tests.ps1             43 项单元/集成测试
+  mock-server.ps1           OpenAI/Anthropic/Databricks mock
+  mock-mcp-server.ps1       MCP stdio mock
+opencode.example.json       配置示例
+docs/superpowers/           设计规格与实现计划
+```
+
+运行时数据：
+
+```text
+%USERPROFILE%\.opencode-ps\
+  config.json
+  history.txt
+  projects\<hash>\
+    sessions\*.json
+    snapshots\
+    memory.json
+  memory\global.json
+  skills\
+  plugins\
+  exports\
+  logs\
+```
+
+## 测试
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
+```
+
+覆盖：
+
+- JSONC、配置合并、opencode.json 兼容、provider 规范化
+- UTF-8/UTF-16/GBK 读取与保留写回
+- SSE 流式、tool_calls 分片、Anthropic 事件、500 重试
+- Databricks CLI token 解析、endpoint 发现、env 模式调用
+- 工具读写/编辑/glob/grep/bash/todo
+- 权限规则、会话保存/恢复/undo
+- 记忆、Skill、插件、子代理、MCP
+- 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
+
+## 已知限制
+
+- 不做全屏 TUI（alt-screen），使用滚动式 REPL，保证复制/粘贴、IME 和 PS 5.1 兼容
+- 不支持图片输入、LSP 诊断、websearch、worktree、JS 插件、Code Mode、浏览器集成
+- MCP 仅 stdio，不支持 HTTP/SSE transport
+- `bash` 工具运行在干净 runspace，不继承你当前会话的函数/别名；交互式程序（如 `git rebase -i`、`vim`）不支持
+- 工具输出会截断，完整输出未落盘
+- 不做自动 git commit
+- 插件、MCP server 都是受信任代码，默认只自动加载全局插件
+
+## 安全
+
+- 默认对编辑、命令、外部路径要求确认
+- 只读场景建议 `-ReadOnly`
+- 不要在不信任的仓库中自动加载项目插件；本项目默认不加载
+- `/connect` 会把 API key 以明文写入用户配置；更安全的做法是使用环境变量
+- 不要把密钥写进项目里的 `opencode.json`
+
+## 故障排查
+
+| 现象 | 处理 |
+|---|---|
+| `No provider is configured` | 设置环境变量或 `/connect`，再 `/model` |
+| 401 / 403 | 检查 key、模型权限、baseURL |
+| Databricks 认证失败 | `databricks auth login --host ... --profile ...`，或设置 `DATABRICKS_TOKEN` |
+| Databricks 没有模型 | workspace 中没有 ready 的 chat endpoint，或 token 无权读取 serving endpoints |
+| 中文输出乱码 | 使用 Windows Terminal；脚本本身保持 ASCII，控制台设为 UTF-8 |
+| PSReadLine 补全异常 | 设置 `$env:OPENCODE_PS_NO_PSREADLINE=1` 后启动，降级为 `Read-Host` |
+| MCP 启动失败 | 检查 command 是否在 PATH、`/mcp restart <name>`、`-DebugLog` 查看日志 |
+| 想看日志 | `.\opencode.ps1 -DebugLog`，日志在 `%USERPROFILE%\.opencode-ps\logs\` |
+
+## 与 opencode 的关系
+
+本项目参考了 opencode 的产品能力与配置字段（`providers`、`models`、`permission`、`mcp`、`agents` 等），但代码是独立的 PowerShell 实现：
+
+- 不执行 opencode 的 JS/TS 代码
+- 不支持 opencode 的 npm 插件包与 `package` 运行时
+- `providers.<id>.package` 仅用于推断协议类型
+- 仅实现 opencode.json 的一个实用子集，未知字段会被忽略

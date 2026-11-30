@@ -1,0 +1,312 @@
+# Streaming Markdown, code, diff and banner rendering.
+
+function New-OcStreamRenderer {
+    param([bool]$ShowThinking = $true)
+
+    return @{
+        LineBuffer  = New-Object System.Text.StringBuilder
+        ReasonBuffer = New-Object System.Text.StringBuilder
+        InCode      = $false
+        CodeLang    = ''
+        CodeLines   = 0
+        ShowThinking = $ShowThinking
+        TextSeen    = $false
+        ThinkingSeen = $false
+        Started     = $false
+    }
+}
+
+function Format-OcInlineMarkdown {
+    param([string]$Text)
+
+    if (-not (Test-OcAnsiEnabled)) { return $Text }
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+
+    $result = $Text
+
+    $result = [regex]::Replace($result, '`([^`]+)`', {
+            param($match)
+            return (Get-OcAnsiCode -Color 'code') + $match.Groups[1].Value + (Get-OcAnsiReset)
+        })
+
+    $result = [regex]::Replace($result, '\*\*([^*]+)\*\*', {
+            param($match)
+            return "$([char]27)[1m" + $match.Groups[1].Value + (Get-OcAnsiReset)
+        })
+
+    $result = [regex]::Replace($result, '(?<!\*)\*([^*\n]+)\*(?!\*)', {
+            param($match)
+            return "$([char]27)[3m" + $match.Groups[1].Value + (Get-OcAnsiReset)
+        })
+
+    $result = [regex]::Replace($result, '\[([^\]]+)\]\(([^)]+)\)', {
+            param($match)
+            $label = $match.Groups[1].Value
+            $url = $match.Groups[2].Value
+            return (Get-OcAnsiCode -Color 'accent') + $label + (Get-OcAnsiReset) + ' (' + $url + ')'
+        })
+
+    return $result
+}
+
+function Format-OcCodeLine {
+    param([string]$Line, [string]$Language)
+
+    if (-not (Test-OcAnsiEnabled)) { return $Line }
+    if ([string]::IsNullOrEmpty($Line)) { return $Line }
+
+    $clean = $Line -replace "`e\[[0-9;]*m", ''
+    $pattern = '(?<comment>#.*$|//.*$|--.*$)|(?<string>"(?:[^"\\]|\\.)*"|''(?:[^'']|'''')*'')|(?<number>\b\d+(?:\.\d+)?\b)'
+
+    $result = [regex]::Replace($clean, $pattern, {
+            param($match)
+            if ($match.Groups['comment'].Success) {
+                return (Get-OcAnsiCode -Color 'reasoning') + $match.Value + (Get-OcAnsiReset)
+            }
+            if ($match.Groups['string'].Success) {
+                return (Get-OcAnsiCode -Color 'success') + $match.Value + (Get-OcAnsiReset)
+            }
+            if ($match.Groups['number'].Success) {
+                return (Get-OcAnsiCode -Color 'warning') + $match.Value + (Get-OcAnsiReset)
+            }
+            return $match.Value
+        })
+
+    return $result
+}
+
+function Write-OcRenderedLine {
+    param($Renderer, [string]$Line)
+
+    if ($Line.TrimStart().StartsWith('```')) {
+        if (-not $Renderer.InCode) {
+            $Renderer.InCode = $true
+            $Renderer.CodeLang = $Line.Trim().Substring(3).Trim()
+            $label = $Renderer.CodeLang
+            if (-not $label) { $label = 'code' }
+            Write-OcColorLine -Text ('  +-- ' + $label) -Color 'border'
+        }
+        else {
+            $Renderer.InCode = $false
+            $Renderer.CodeLang = ''
+            Write-OcColorLine -Text '  +--' -Color 'border'
+        }
+        return
+    }
+
+    if ($Renderer.InCode) {
+        Write-OcRaw ('  | ')
+        Write-OcRaw (Format-OcCodeLine -Line $Line -Language $Renderer.CodeLang)
+        Write-OcRaw ([Environment]::NewLine)
+        return
+    }
+
+    $trimmed = $Line.TrimEnd()
+    if ($trimmed -eq '') {
+        Write-OcRaw ([Environment]::NewLine)
+        return
+    }
+
+    if ($trimmed -match '^(#{1,6})\s+(.*)$') {
+        $level = $Matches[1].Length
+        $text = $Matches[2]
+        Write-OcRaw ('  ' + (Format-OcInlineMarkdown -Text $text))
+        Write-OcRaw ([Environment]::NewLine)
+        return
+    }
+
+    if ($trimmed -match '^\s*[-*+]\s+(.*)$') {
+        $text = $Matches[1]
+        Write-OcColor -Text '  - ' -Color 'accent'
+        Write-OcRaw ((Format-OcInlineMarkdown -Text $text) + [Environment]::NewLine)
+        return
+    }
+
+    if ($trimmed -match '^\s*(\d+)\.\s+(.*)$') {
+        $number = $Matches[1]
+        $text = $Matches[2]
+        Write-OcColor -Text ("  $number. ") -Color 'accent'
+        Write-OcRaw ((Format-OcInlineMarkdown -Text $text) + [Environment]::NewLine)
+        return
+    }
+
+    if ($trimmed -match '^>\s?(.*)$') {
+        Write-OcColorLine -Text ('  | ' + (Format-OcInlineMarkdown -Text $Matches[1])) -Color 'muted'
+        return
+    }
+
+    if ($trimmed -match '^-{3,}$') {
+        Write-OcColorLine -Text ('  ' + ('-' * 40)) -Color 'border'
+        return
+    }
+
+    if ($trimmed.StartsWith('|')) {
+        Write-OcColorLine -Text ('  ' + $trimmed) -Color 'muted'
+        return
+    }
+
+    Write-OcRaw ('  ' + (Format-OcInlineMarkdown -Text $trimmed))
+    Write-OcRaw ([Environment]::NewLine)
+}
+
+function Write-OcStreamDelta {
+    param($Renderer, [string]$Text)
+
+    if ($null -eq $Renderer -or [string]::IsNullOrEmpty($Text)) { return }
+    $Renderer.TextSeen = $true
+    [void]$Renderer.LineBuffer.Append($Text)
+    $buffer = $Renderer.LineBuffer.ToString()
+    $lastNewline = $buffer.LastIndexOf("`n")
+
+    if ($lastNewline -ge 0) {
+        $complete = $buffer.Substring(0, $lastNewline + 1)
+        $rest = $buffer.Substring($lastNewline + 1)
+        [void]$Renderer.LineBuffer.Clear()
+        [void]$Renderer.LineBuffer.Append($rest)
+
+        $complete = $complete.Replace("`r`n", "`n")
+        $lines = @($complete -split "`n")
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+            if ($lines.Count -eq 1) { $lines = @() }
+            else { $lines = $lines[0..($lines.Count - 2)] }
+        }
+        foreach ($line in $lines) {
+            Write-OcRenderedLine -Renderer $Renderer -Line $line
+        }
+    }
+}
+
+function Write-OcStreamReasoning {
+    param($Renderer, [string]$Text)
+
+    if ($null -eq $Renderer -or [string]::IsNullOrEmpty($Text)) { return }
+    if (-not $Renderer.ShowThinking) { return }
+    $Renderer.ThinkingSeen = $true
+
+    [void]$Renderer.ReasonBuffer.Append($Text)
+    $buffer = $Renderer.ReasonBuffer.ToString()
+    $lastNewline = $buffer.LastIndexOf("`n")
+    if ($lastNewline -ge 0) {
+        $complete = $buffer.Substring(0, $lastNewline + 1)
+        $rest = $buffer.Substring($lastNewline + 1)
+        [void]$Renderer.ReasonBuffer.Clear()
+        [void]$Renderer.ReasonBuffer.Append($rest)
+
+        foreach ($line in @($complete.Replace("`r`n", "`n") -split "`n")) {
+            if ($line.Trim()) {
+                Write-OcColorLine -Text ('  ~ ' + $line.TrimEnd()) -Color 'reasoning'
+            }
+        }
+    }
+}
+
+function Complete-OcStreamRenderer {
+    param($Renderer)
+
+    if ($null -eq $Renderer) { return }
+    if ($Renderer.LineBuffer.Length -gt 0) {
+        Write-OcRenderedLine -Renderer $Renderer -Line $Renderer.LineBuffer.ToString()
+        [void]$Renderer.LineBuffer.Clear()
+    }
+    if ($Renderer.ReasonBuffer.Length -gt 0) {
+        if ($Renderer.ShowThinking -and $Renderer.ReasonBuffer.ToString().Trim()) {
+            Write-OcColorLine -Text ('  ~ ' + $Renderer.ReasonBuffer.ToString().TrimEnd()) -Color 'reasoning'
+        }
+        [void]$Renderer.ReasonBuffer.Clear()
+    }
+    if ($Renderer.InCode) {
+        Write-OcColorLine -Text '  +--' -Color 'border'
+        $Renderer.InCode = $false
+    }
+    Write-OcRaw ([Environment]::NewLine)
+}
+
+function Write-OcToolStart {
+    param([string]$Name, $Arguments, [string]$Source = 'builtin')
+
+    $summary = Format-OcToolArgs -Name $Name -Arguments $Arguments
+    if ($summary.Length -gt 160) { $summary = $summary.Substring(0, 160) + '...' }
+    $label = $Name
+    if ($Source -eq 'mcp') { $label = 'mcp' }
+    elseif ($Source -eq 'plugin') { $label = 'plugin' }
+
+    Write-OcBlankLine
+    Write-OcColor -Text '  * ' -Color 'accent'
+    Write-OcColor -Text $label -Color 'tool' -Bold
+    if ($summary) {
+        Write-OcColor -Text ('  ' + $summary) -Color 'muted'
+    }
+    Write-OcRaw ([Environment]::NewLine)
+}
+
+function Write-OcToolResult {
+    param([string]$Text, [string]$ToolName = '')
+
+    $preview = [string]$Text
+    if ($preview.Length -gt 300) { $preview = $preview.Substring(0, 300) + '...' }
+    $isError = $preview -match '^(Tool .* failed|Permission denied|Unknown tool|Tool .* is missing)'
+    $color = if ($isError) { 'error' } else { 'muted' }
+
+    $lines = @($preview -split "`r?`n")
+    $first = $lines[0]
+    if ($first.Length -gt 160) { $first = $first.Substring(0, 160) + '...' }
+    Write-OcColorLine -Text ('    -> ' + $first) -Color $color
+    if ($lines.Count -gt 1) {
+        Write-OcColorLine -Text ("    (" + ($lines.Count - 1) + " more line(s))") -Color 'border'
+    }
+}
+
+function Write-OcTodoPanel {
+    param($Todos)
+
+    $items = @($Todos)
+    if ($items.Count -eq 0) {
+        Write-OcInfo 'No todos.'
+        return
+    }
+    Write-OcColorLine -Text '  Todos' -Color 'accent' -Bold
+    foreach ($todo in $items) {
+        $mark = '[ ]'
+        $color = 'muted'
+        switch ([string]$todo.status) {
+            'in_progress' { $mark = '[~]'; $color = 'warning' }
+            'completed' { $mark = '[x]'; $color = 'success' }
+            'cancelled' { $mark = '[-]'; $color = 'border' }
+        }
+        Write-OcColorLine -Text ("  $mark " + [string]$todo.content) -Color $color
+    }
+}
+
+function Write-OcBanner {
+    param([string]$ModelDisplay, [string]$ProjectRoot)
+
+    $config = Get-OcConfig
+    if ($config.ui -and $config.ui.banner -eq $false) { return }
+
+    $art = @(
+        '  ___                    _        ____  ____',
+        ' / _ \ _ __   ___ _ __ | | ___  |  _ \/ ___|',
+        '| | | | ''_ \ / _ \ ''_ \| |/ _ \ | |_) \___ \',
+        '| |_| | |_) |  __/ | | | |  __/ |  __/ ___) |',
+        ' \___/| .__/ \___|_| |_|_|\___| |_|  |____/',
+        '      |_|'
+    )
+    Write-OcBlankLine
+    foreach ($line in $art) {
+        Write-OcColorLine -Text $line -Color 'accent'
+    }
+    Write-OcBlankLine
+    Write-OcColor -Text '  OpenCode-PS ' -Color 'accent' -Bold
+    Write-OcColorLine -Text $script:OcVersion -Color 'muted'
+    if ($ModelDisplay) {
+        Write-OcColor -Text '  model ' -Color 'border'
+        Write-OcColorLine -Text $ModelDisplay -Color 'success'
+    }
+    else {
+        Write-OcColorLine -Text '  model not configured - run /connect and /model' -Color 'warning'
+    }
+    Write-OcColor -Text '  project ' -Color 'border'
+    Write-OcColorLine -Text $ProjectRoot -Color 'muted'
+    Write-OcColorLine -Text '  /help for commands, /exit to quit, Ctrl+Enter for a new line' -Color 'border'
+    Write-OcBlankLine
+}

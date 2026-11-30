@@ -1,0 +1,8 @@
+# OpenCode-PS local state and build artifacts
+*.log
+*.tmp
+tests/tmp/
+.opencode/
+node_modules/
+.DS_Store
+Thumbs.db

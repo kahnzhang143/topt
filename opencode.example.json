@@ -1,0 +1,133 @@
+{
+  "model": "deepseek/deepseek-chat",
+  "providers": {
+    "deepseek": {
+      "type": "openai",
+      "baseURL": "https://api.deepseek.com/v1",
+      "apiKey": "{env:DEEPSEEK_API_KEY}",
+      "models": {
+        "deepseek-chat": {
+          "name": "DeepSeek Chat",
+          "context": 128000,
+          "output": 8192,
+          "tools": true
+        },
+        "deepseek-reasoner": {
+          "name": "DeepSeek Reasoner",
+          "context": 128000,
+          "output": 8192,
+          "tools": false,
+          "reasoning": true,
+          "temperature": null
+        }
+      }
+    },
+    "anthropic": {
+      "type": "anthropic",
+      "baseURL": "https://api.anthropic.com",
+      "apiKey": "{env:ANTHROPIC_API_KEY}",
+      "models": {
+        "claude-sonnet-4-5": {
+          "name": "Claude Sonnet 4.5",
+          "context": 200000,
+          "output": 8192,
+          "tools": true
+        }
+      }
+    },
+    "my-gateway": {
+      "type": "openai",
+      "baseURL": "https://gateway.example.com/v1",
+      "apiKey": "{env:MY_GATEWAY_KEY}",
+      "headers": {
+        "X-Gateway-Tenant": "engineering"
+      },
+      "models": {
+        "qwen3-coder": {
+          "name": "Qwen3 Coder",
+          "context": 128000,
+          "output": 8192,
+          "tools": true
+        }
+      }
+    },
+    "ollama": {
+      "type": "openai",
+      "baseURL": "http://127.0.0.1:11434/v1",
+      "models": {}
+    },
+    "databricks": {
+      "type": "databricks",
+      "host": "https://your-workspace.cloud.databricks.com",
+      "profile": "DEFAULT",
+      "auth": "cli",
+      "models": {}
+    }
+  },
+  "agents": {
+    "build": {
+      "description": "Full-access coding agent"
+    },
+    "plan": {
+      "description": "Read-only planning agent",
+      "permission": {
+        "edit": "deny",
+        "write": "deny",
+        "bash": "ask"
+      }
+    },
+    "explore": {
+      "description": "Read-only exploration subagent",
+      "tools": ["read", "grep", "glob", "list"]
+    }
+  },
+  "permissions": {
+    "read": "allow",
+    "grep": "allow",
+    "glob": "allow",
+    "list": "allow",
+    "edit": "ask",
+    "write": "ask",
+    "bash": {
+      "*": "ask",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "rm -rf*": "deny"
+    },
+    "webfetch": "ask",
+    "external_directory": "ask",
+    "task": "allow",
+    "skill": "allow",
+    "memory": "allow",
+    "todowrite": "allow",
+    "todoread": "allow",
+    "question": "allow"
+  },
+  "mcp": {},
+  "plugins": [],
+  "skills": {
+    "paths": []
+  },
+  "memory": {
+    "enabled": true,
+    "autoInject": 5
+  },
+  "instructions": ["AGENTS.md", "CLAUDE.md", ".opencode/AGENTS.md"],
+  "ui": {
+    "theme": "dark",
+    "banner": true,
+    "showUsage": true,
+    "showThinking": true
+  },
+  "options": {
+    "maxSteps": 40,
+    "temperature": 0.2,
+    "requestTimeout": 300,
+    "chunkTimeout": 180,
+    "maxToolOutput": 50000,
+    "undo": true,
+    "maxSubagentSteps": 15,
+    "compactionThreshold": 0.85
+  }
+}

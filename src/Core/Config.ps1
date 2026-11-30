@@ -1,0 +1,817 @@
+# Configuration discovery, merging, provider normalization and model resolution.
+
+$script:Config = $null
+$script:ProjectRoot = $null
+$script:ModelCache = @{}
+
+function Get-OcDefaultConfig {
+    return @{
+        model       = $null
+        smallModel  = $null
+        providers   = @{}
+        agents      = @{
+            build   = @{
+                description = 'Full-access coding agent'
+                tools       = $null
+                permission  = @{}
+                model       = $null
+            }
+            plan    = @{
+                description = 'Read-only planning agent'
+                tools       = $null
+                permission  = @{
+                    edit  = 'deny'
+                    write = 'deny'
+                    bash  = 'ask'
+                }
+                model       = $null
+            }
+            explore = @{
+                description = 'Read-only exploration subagent'
+                tools       = @('read', 'grep', 'glob', 'list')
+                permission  = @{}
+                model       = $null
+            }
+        }
+        permissions = @{
+            read       = 'allow'
+            grep       = 'allow'
+            glob       = 'allow'
+            list       = 'allow'
+            edit       = 'ask'
+            write      = 'ask'
+            bash       = 'ask'
+            webfetch   = 'ask'
+            external_directory = 'ask'
+            task       = 'allow'
+            skill      = 'allow'
+            memory     = 'allow'
+            todowrite  = 'allow'
+            todoread   = 'allow'
+            question   = 'allow'
+        }
+        mcp         = @{}
+        plugins     = @()
+        skills      = @{
+            paths = @()
+        }
+        memory      = @{
+            enabled    = $true
+            autoInject = 5
+            autoExtract = $false
+        }
+        instructions = @('AGENTS.md', 'CLAUDE.md', '.opencode/AGENTS.md')
+        ui           = @{
+            theme        = 'dark'
+            language     = 'en'
+            showUsage    = $true
+            showThinking = $true
+            animations   = $true
+            banner       = $true
+        }
+        options      = @{
+            maxSteps            = 40
+            temperature         = 0.2
+            requestTimeout      = 300
+            chunkTimeout        = 180
+            maxToolOutput       = 50000
+            undo                = $true
+            maxSubagentSteps    = 15
+            compactionThreshold = 0.85
+        }
+        configFiles  = @()
+        projectRoot  = $null
+    }
+}
+
+function Get-OcBuiltinProviders {
+    return @{
+        openai     = @{
+            name    = 'OpenAI'
+            type    = 'openai'
+            baseURL = 'https://api.openai.com/v1'
+            env     = @('OPENAI_API_KEY')
+            models  = @{
+                'gpt-4o'       = @{ name = 'GPT-4o'; context = 128000; output = 16384; tools = $true }
+                'gpt-4o-mini'  = @{ name = 'GPT-4o mini'; context = 128000; output = 16384; tools = $true }
+                'gpt-4.1'      = @{ name = 'GPT-4.1'; context = 1000000; output = 32768; tools = $true }
+                'gpt-4.1-mini' = @{ name = 'GPT-4.1 mini'; context = 1000000; output = 32768; tools = $true }
+                'o3-mini'      = @{ name = 'o3-mini'; context = 200000; output = 100000; tools = $true; reasoning = $true; temperature = $null }
+            }
+        }
+        anthropic  = @{
+            name    = 'Anthropic'
+            type    = 'anthropic'
+            baseURL = 'https://api.anthropic.com'
+            env     = @('ANTHROPIC_API_KEY')
+            models  = @{
+                'claude-sonnet-4-5' = @{ name = 'Claude Sonnet 4.5'; context = 200000; output = 8192; tools = $true }
+                'claude-opus-4-1'   = @{ name = 'Claude Opus 4.1'; context = 200000; output = 8192; tools = $true }
+                'claude-haiku-4-5'  = @{ name = 'Claude Haiku 4.5'; context = 200000; output = 8192; tools = $true }
+            }
+        }
+        deepseek   = @{
+            name    = 'DeepSeek'
+            type    = 'openai'
+            baseURL = 'https://api.deepseek.com/v1'
+            env     = @('DEEPSEEK_API_KEY')
+            models  = @{
+                'deepseek-chat'     = @{ name = 'DeepSeek Chat'; context = 128000; output = 8192; tools = $true }
+                'deepseek-reasoner' = @{ name = 'DeepSeek Reasoner'; context = 128000; output = 8192; tools = $false; reasoning = $true; temperature = $null }
+            }
+        }
+        openrouter = @{
+            name    = 'OpenRouter'
+            type    = 'openai'
+            baseURL = 'https://openrouter.ai/api/v1'
+            env     = @('OPENROUTER_API_KEY')
+            models  = @{}
+            headers = @{
+                'HTTP-Referer' = 'https://github.com/anomalyco/opencode'
+                'X-Title'      = 'OpenCode-PS'
+            }
+        }
+        ollama     = @{
+            name       = 'Ollama'
+            type       = 'openai'
+            baseURL    = 'http://127.0.0.1:11434/v1'
+            env        = @()
+            models     = @{}
+            requiresKey = $false
+            discover   = 'ollama'
+        }
+        lmstudio   = @{
+            name       = 'LM Studio'
+            type       = 'openai'
+            baseURL    = 'http://127.0.0.1:1234/v1'
+            env        = @()
+            models     = @{}
+            requiresKey = $false
+            discover   = 'openai'
+        }
+        vllm       = @{
+            name       = 'vLLM'
+            type       = 'openai'
+            baseURL    = 'http://127.0.0.1:8000/v1'
+            env        = @()
+            models     = @{}
+            requiresKey = $false
+            discover   = 'openai'
+        }
+        databricks = @{
+            name        = 'Databricks'
+            type        = 'databricks'
+            env         = @('DATABRICKS_TOKEN')
+            auth        = 'cli'
+            models      = @{}
+            requiresKey = $false
+            discover    = 'databricks'
+        }
+    }
+}
+
+function Get-OcDefaultBaseUrl {
+    param([string]$ProviderId)
+    switch ($ProviderId) {
+        'openai' { return 'https://api.openai.com/v1' }
+        'anthropic' { return 'https://api.anthropic.com' }
+        'deepseek' { return 'https://api.deepseek.com/v1' }
+        'openrouter' { return 'https://openrouter.ai/api/v1' }
+        'ollama' { return 'http://127.0.0.1:11434/v1' }
+        'lmstudio' { return 'http://127.0.0.1:1234/v1' }
+        'vllm' { return 'http://127.0.0.1:8000/v1' }
+        default { return $null }
+    }
+}
+
+function Normalize-OcModels {
+    param(
+        [string]$ProviderId,
+        $RawModels,
+        $BuiltinModels
+    )
+
+    $result = @{}
+    if ($BuiltinModels) {
+        foreach ($key in $BuiltinModels.Keys) {
+            $result[$key] = Copy-OcModelDefinition -Key $key -Raw $BuiltinModels[$key]
+        }
+    }
+
+    if ($null -ne $RawModels) {
+        if ($RawModels -is [System.Collections.IDictionary]) {
+            foreach ($key in $RawModels.Keys) {
+                $raw = $RawModels[$key]
+                if ($raw -is [string]) {
+                    $raw = @{ name = [string]$raw }
+                }
+                if ($null -eq $raw) { $raw = @{} }
+                $result[[string]$key] = Copy-OcModelDefinition -Key ([string]$key) -Raw $raw
+            }
+        }
+        elseif ($RawModels -is [System.Collections.IEnumerable] -and -not ($RawModels -is [string])) {
+            foreach ($item in $RawModels) {
+                if ($item -is [string]) {
+                    $result[$item] = Copy-OcModelDefinition -Key $item -Raw @{}
+                }
+            }
+        }
+    }
+
+    return $result
+}
+
+function Copy-OcModelDefinition {
+    param([string]$Key, $Raw)
+
+    if ($null -eq $Raw) { $Raw = @{} }
+    $modelId = $Key
+    if ($Raw.modelID) { $modelId = [string]$Raw.modelID }
+    elseif ($Raw.id) { $modelId = [string]$Raw.id }
+
+    $context = 128000
+    if ($Raw.context) { $context = [int]$Raw.context }
+    elseif ($Raw.limit -and $Raw.limit.context) { $context = [int]$Raw.limit.context }
+
+    $output = 8192
+    if ($Raw.output) { $output = [int]$Raw.output }
+    elseif ($Raw.limit -and $Raw.limit.output) { $output = [int]$Raw.limit.output }
+
+    $tools = $true
+    if ($Raw.ContainsKey('tools')) { $tools = ConvertTo-OcBool -Value $Raw.tools -Default $true }
+    elseif ($Raw.capabilities -and $Raw.capabilities.ContainsKey('tools')) {
+        $tools = ConvertTo-OcBool -Value $Raw.capabilities.tools -Default $true
+    }
+
+    $reasoning = $false
+    if ($Raw.ContainsKey('reasoning')) { $reasoning = ConvertTo-OcBool -Value $Raw.reasoning }
+
+    $temperature = 0.2
+    if ($Raw.ContainsKey('temperature')) {
+        if ($null -eq $Raw.temperature) { $temperature = $null }
+        else { $temperature = [double]$Raw.temperature }
+    }
+
+    $headers = @{}
+    if ($Raw.headers -is [System.Collections.IDictionary]) { $headers = $Raw.headers }
+    $body = @{}
+    if ($Raw.body -is [System.Collections.IDictionary]) { $body = $Raw.body }
+
+    return @{
+        id          = $Key
+        modelID     = $modelId
+        name        = if ($Raw.name) { [string]$Raw.name } else { $Key }
+        context     = $context
+        output      = $output
+        tools       = $tools
+        reasoning   = $reasoning
+        temperature = $temperature
+        headers     = $headers
+        body        = $body
+    }
+}
+
+function Normalize-OcProvider {
+    param(
+        [string]$Id,
+        $Raw,
+        $Builtin
+    )
+
+    $provider = @{
+        id          = $Id
+        name        = $Id
+        type        = 'openai'
+        baseURL     = $null
+        apiKey      = $null
+        apiKeyEnv   = @()
+        headers     = @{}
+        body        = @{}
+        models      = @{}
+        settings    = @{}
+        auth        = 'key'
+        host        = $null
+        profile     = $null
+        enabled     = $true
+        requiresKey = $true
+        discover    = $null
+    }
+
+    if ($Builtin) { $provider = Merge-OcConfig -Base $provider -Overlay $Builtin }
+    if ($Raw) { $provider = Merge-OcConfig -Base $provider -Overlay $Raw }
+
+    if (-not $provider.name) { $provider.name = $Id }
+
+    # opencode V2 settings and V1 options.
+    if ($provider.settings -is [System.Collections.IDictionary]) {
+        if (-not $provider.baseURL -and $provider.settings.baseURL) {
+            $provider.baseURL = $provider.settings.baseURL
+        }
+    }
+    if ($provider.options -is [System.Collections.IDictionary]) {
+        if (-not $provider.baseURL -and $provider.options.baseURL) {
+            $provider.baseURL = $provider.options.baseURL
+        }
+        if (-not $provider.apiKey -and $provider.options.apiKey) {
+            $provider.apiKey = $provider.options.apiKey
+        }
+    }
+
+    # Protocol inference.
+    if ($Raw -and $Raw.ContainsKey('type') -and $Raw.type) {
+        $provider.type = [string]$Raw.type
+    }
+    elseif ($Raw -and $Raw.package) {
+        $package = [string]$Raw.package
+        if ($package -match 'anthropic') { $provider.type = 'anthropic' }
+        elseif ($package -match 'openai|azure|openrouter|google') { $provider.type = 'openai' }
+    }
+    elseif ($Id -eq 'databricks' -or ($Raw -and ($Raw.host -or $Raw.profile))) {
+        $provider.type = 'databricks'
+    }
+    elseif ($Builtin -and $Builtin.type) {
+        $provider.type = [string]$Builtin.type
+    }
+
+    # Credential environment names.
+    if ($provider.ContainsKey('env') -and $provider.env) {
+        $provider.apiKeyEnv = @($provider.env)
+    }
+    if ($provider.apiKeyEnv -is [string]) { $provider.apiKeyEnv = @($provider.apiKeyEnv) }
+
+    # Base URL.
+    if (-not $provider.baseURL) {
+        $provider.baseURL = Get-OcDefaultBaseUrl -ProviderId $Id
+    }
+    if ($provider.baseURL) {
+        $provider.baseURL = ([string]$provider.baseURL).TrimEnd('/')
+    }
+
+    # Databricks specifics.
+    if ($provider.type -eq 'databricks') {
+        if (-not $provider.host) {
+            $provider.host = [Environment]::GetEnvironmentVariable('DATABRICKS_HOST')
+        }
+        if (-not $provider.profile) {
+            $provider.profile = [Environment]::GetEnvironmentVariable('DATABRICKS_CONFIG_PROFILE')
+        }
+        if (-not $provider.profile) { $provider.profile = 'DEFAULT' }
+        if ($provider.host) { $provider.host = ([string]$provider.host).TrimEnd('/') }
+        if (-not $provider.baseURL -and $provider.host) {
+            $provider.baseURL = "$($provider.host)/serving-endpoints"
+        }
+        if (-not $provider.ContainsKey('auth') -or -not $provider.auth) { $provider.auth = 'cli' }
+    }
+
+    # Local providers do not require a key.
+    if ($Id -in @('ollama', 'lmstudio', 'vllm')) {
+        $provider.requiresKey = $false
+        if (-not $provider.apiKey) { $provider.apiKey = 'local' }
+    }
+    if ($provider.baseURL -match '^https?://(127\.0\.0\.1|localhost)') {
+        $provider.requiresKey = $false
+    }
+
+    $builtinModels = $null
+    if ($Builtin -and $Builtin.models) { $builtinModels = $Builtin.models }
+    $provider.models = Normalize-OcModels -ProviderId $Id -RawModels $provider.models -BuiltinModels $builtinModels
+
+    # Do not keep unknown nested objects in the hot path.
+    if ($provider.settings -isnot [System.Collections.IDictionary]) { $provider.settings = @{} }
+    if ($provider.headers -isnot [System.Collections.IDictionary]) { $provider.headers = @{} }
+    if ($provider.body -isnot [System.Collections.IDictionary]) { $provider.body = @{} }
+
+    return $provider
+}
+
+function Get-OcProviderApiKey {
+    param($Provider)
+
+    if ($null -eq $Provider) { return $null }
+
+    if ($Provider.apiKey) {
+        $expanded = Expand-OcEnvTemplate -Value ([string]$Provider.apiKey)
+        if ($expanded) { return $expanded }
+    }
+
+    foreach ($name in @($Provider.apiKeyEnv)) {
+        if ([string]::IsNullOrEmpty($name)) { continue }
+        $value = [Environment]::GetEnvironmentVariable([string]$name)
+        if ($value) { return $value }
+    }
+
+    $defaultName = ([string]$Provider.id).ToUpperInvariant() -replace '[^A-Z0-9]', '_'
+    if ($defaultName) {
+        $value = [Environment]::GetEnvironmentVariable("${defaultName}_API_KEY")
+        if ($value) { return $value }
+    }
+
+    if ($Provider.type -eq 'databricks') {
+        $value = [Environment]::GetEnvironmentVariable('DATABRICKS_TOKEN')
+        if ($value) { return $value }
+    }
+
+    switch ($Provider.id) {
+        'openai' { return [Environment]::GetEnvironmentVariable('OPENAI_API_KEY') }
+        'anthropic' { return [Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY') }
+        'deepseek' { return [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY') }
+        'openrouter' { return [Environment]::GetEnvironmentVariable('OPENROUTER_API_KEY') }
+        'databricks' { return [Environment]::GetEnvironmentVariable('DATABRICKS_TOKEN') }
+    }
+
+    return $null
+}
+
+function Test-OcProviderAvailable {
+    param($Provider)
+
+    if ($null -eq $Provider) { return $false }
+    if ($Provider.enabled -eq $false) { return $false }
+    if (Get-OcProviderApiKey -Provider $Provider) { return $true }
+    if ($Provider.requiresKey -eq $false) { return $true }
+    if ($Provider.type -eq 'databricks') {
+        if ($Provider.host) { return $true }
+        if (Test-OcCommand -Name 'databricks') { return $true }
+    }
+    if ($Provider.id -in @('ollama', 'lmstudio', 'vllm')) { return $true }
+    return $false
+}
+
+function New-OcModelObject {
+    param($Provider, [string]$Key, $Definition)
+
+    return @{
+        provider       = $Provider.id
+        providerType   = $Provider.type
+        providerConfig = $Provider
+        id             = $Key
+        modelID        = $Definition.modelID
+        name           = $Definition.name
+        context        = $Definition.context
+        output         = $Definition.output
+        tools          = $Definition.tools
+        reasoning      = $Definition.reasoning
+        temperature    = $Definition.temperature
+        headers        = $Definition.headers
+        body           = $Definition.body
+        display        = ('{0}/{1}' -f $Provider.id, $Key)
+    }
+}
+
+function Get-OcAvailableModels {
+    param([switch]$IncludeUnavailable)
+
+    $config = Get-OcConfig
+    $models = New-Object System.Collections.Generic.List[object]
+
+    foreach ($providerId in ($config.providers.Keys | Sort-Object)) {
+        $provider = $config.providers[$providerId]
+        if (-not $IncludeUnavailable -and -not (Test-OcProviderAvailable -Provider $provider)) { continue }
+        foreach ($key in ($provider.models.Keys | Sort-Object)) {
+            $definition = $provider.models[$key]
+            [void]$models.Add((New-OcModelObject -Provider $provider -Key $key -Definition $definition))
+        }
+    }
+
+    return $models.ToArray()
+}
+
+function Resolve-OcModel {
+    param([string]$Reference)
+
+    $config = Get-OcConfig
+    $referenceText = $Reference
+    if (-not $referenceText) { $referenceText = $config.model }
+
+    if (-not $referenceText) {
+        $available = @(Get-OcAvailableModels)
+        if ($available.Count -eq 0) {
+            throw 'No provider is configured. Set an API key or run /connect, then choose a model with /model.'
+        }
+        return $available[0]
+    }
+
+    $providerId = $null
+    $modelKey = $referenceText
+    $slash = $referenceText.IndexOf('/')
+    if ($slash -gt 0) {
+        $providerId = $referenceText.Substring(0, $slash)
+        $modelKey = $referenceText.Substring($slash + 1)
+    }
+
+    if ($providerId) {
+        if (-not $config.providers.ContainsKey($providerId)) {
+            throw "Unknown provider '$providerId'. Add it under providers in your config, or run /connect."
+        }
+        $provider = $config.providers[$providerId]
+        if (-not $provider.models.ContainsKey($modelKey)) {
+            # Try a dynamic refresh once.
+            try { [void](Update-OcProviderModels -ProviderId $providerId) } catch { }
+            $provider = $config.providers[$providerId]
+        }
+        if (-not $provider.models.ContainsKey($modelKey)) {
+            $known = @($provider.models.Keys | Sort-Object) -join ', '
+            throw "Unknown model '$modelKey' for provider '$providerId'. Available: $known"
+        }
+        return New-OcModelObject -Provider $provider -Key $modelKey -Definition $provider.models[$modelKey]
+    }
+
+    $foundModels = New-Object System.Collections.Generic.List[object]
+    foreach ($providerKey in $config.providers.Keys) {
+        $provider = $config.providers[$providerKey]
+        if ($provider.models.ContainsKey($modelKey)) {
+            [void]$foundModels.Add((New-OcModelObject -Provider $provider -Key $modelKey -Definition $provider.models[$modelKey]))
+        }
+    }
+    if ($foundModels.Count -eq 1) { return $foundModels[0] }
+    if ($foundModels.Count -gt 1) {
+        $names = ($foundModels | ForEach-Object { $_.display }) -join ', '
+        throw "Model name '$modelKey' is ambiguous. Use one of: $names"
+    }
+
+    throw "Unknown model '$referenceText'. Use /models to list configured models."
+}
+
+function Get-OcConfig {
+    if ($null -eq $script:Config) {
+        throw 'Configuration is not initialized. Call Initialize-OcConfig first.'
+    }
+    return $script:Config
+}
+
+function Get-OcProjectRoot {
+    if (-not $script:ProjectRoot) { return (Get-Location).Path }
+    return $script:ProjectRoot
+}
+
+function Get-OcUserConfigPath {
+    return (Join-Path (Get-OcDataDir) 'config.json')
+}
+
+function Get-OcConfigFiles {
+    param([string]$ProjectRoot, [string]$Explicit)
+
+    $files = New-Object System.Collections.Generic.List[string]
+    $userDir = Get-OcDataDir
+
+    foreach ($name in @('config.jsonc', 'config.json')) {
+        $path = Join-Path $userDir $name
+        if (Test-Path -LiteralPath $path) { [void]$files.Add($path) }
+    }
+
+    foreach ($name in @('opencode.jsonc', 'opencode.json')) {
+        $path = Join-Path $ProjectRoot $name
+        if (Test-Path -LiteralPath $path) { [void]$files.Add($path) }
+    }
+
+    foreach ($name in @('opencode.jsonc', 'opencode.json')) {
+        $path = Join-Path (Join-Path $ProjectRoot '.opencode') $name
+        if (Test-Path -LiteralPath $path) { [void]$files.Add($path) }
+    }
+
+    if ($Explicit) {
+        $path = Resolve-OcPath -Path $Explicit -Base $ProjectRoot
+        if (-not (Test-Path -LiteralPath $path)) {
+            throw "Config file not found: $path"
+        }
+        [void]$files.Add($path)
+    }
+
+    return $files.ToArray()
+}
+
+function Import-OcOpenCodeConfig {
+    param($Raw)
+
+    if ($null -eq $Raw) { return @{} }
+    $mapped = @{}
+
+    if ($Raw.model) { $mapped.model = $Raw.model }
+    if ($Raw.small_model) { $mapped.smallModel = $Raw.small_model }
+    if ($Raw.smallModel) { $mapped.smallModel = $Raw.smallModel }
+
+    if ($Raw.providers -is [System.Collections.IDictionary]) {
+        $mapped.providers = $Raw.providers
+    }
+    elseif ($Raw.provider -is [System.Collections.IDictionary]) {
+        $providers = @{}
+        foreach ($id in $Raw.provider.Keys) {
+            $item = $Raw.provider[$id]
+            $copy = @{}
+            if ($item -is [System.Collections.IDictionary]) {
+                foreach ($key in $item.Keys) { $copy[$key] = $item[$key] }
+                if ($item.options -is [System.Collections.IDictionary]) {
+                    if ($item.options.baseURL) { $copy.baseURL = $item.options.baseURL }
+                    if ($item.options.apiKey) { $copy.apiKey = $item.options.apiKey }
+                    if ($item.options.headers) { $copy.headers = $item.options.headers }
+                }
+                if ($item.npm) { $copy.package = $item.npm }
+            }
+            $providers[$id] = $copy
+        }
+        $mapped.providers = $providers
+    }
+
+    if ($Raw.agents -is [System.Collections.IDictionary]) {
+        $mapped.agents = $Raw.agents
+    }
+    elseif ($Raw.agent -is [System.Collections.IDictionary]) {
+        $mapped.agents = $Raw.agent
+    }
+
+    if ($Raw.permissions -is [System.Collections.IDictionary]) {
+        $mapped.permissions = $Raw.permissions
+    }
+    elseif ($Raw.permission -is [System.Collections.IDictionary]) {
+        $mapped.permissions = $Raw.permission
+    }
+
+    if ($Raw.mcp -is [System.Collections.IDictionary]) { $mapped.mcp = $Raw.mcp }
+    if ($Raw.instructions) { $mapped.instructions = @($Raw.instructions) }
+
+    $pluginList = @()
+    if ($Raw.plugins) { $pluginList += @($Raw.plugins) }
+    if ($Raw.plugin) { $pluginList += @($Raw.plugin) }
+    $psPlugins = @()
+    foreach ($item in $pluginList) {
+        if ($item -is [string] -and $item -match '\.ps1$') { $psPlugins += $item }
+        elseif ($item -is [System.Collections.IDictionary] -and $item.path -match '\.ps1$') { $psPlugins += $item.path }
+    }
+    if ($psPlugins.Count -gt 0) { $mapped.plugins = $psPlugins }
+
+    if ($Raw.skills) {
+        if ($Raw.skills -is [System.Collections.IDictionary]) {
+            $mapped.skills = $Raw.skills
+        }
+        elseif ($Raw.skills -is [System.Collections.IEnumerable] -and -not ($Raw.skills -is [string])) {
+            $mapped.skills = @{ paths = @($Raw.skills) }
+        }
+    }
+
+    if ($Raw.ui -is [System.Collections.IDictionary]) { $mapped.ui = $Raw.ui }
+    if ($Raw.options -is [System.Collections.IDictionary]) { $mapped.options = $Raw.options }
+    if ($Raw.memory -is [System.Collections.IDictionary]) { $mapped.memory = $Raw.memory }
+
+    return $mapped
+}
+
+function Initialize-OcConfig {
+    param($Options)
+
+    $projectRoot = (Get-Location).Path
+    if ($Options.Project) {
+        $projectRoot = Resolve-OcPath -Path $Options.Project -Base (Get-Location).Path
+    }
+    if (-not (Test-Path -LiteralPath $projectRoot)) {
+        throw "Project directory not found: $projectRoot"
+    }
+    $projectRoot = [System.IO.Path]::GetFullPath($projectRoot)
+
+    $config = Get-OcDefaultConfig
+    $config.projectRoot = $projectRoot
+
+    $files = Get-OcConfigFiles -ProjectRoot $projectRoot -Explicit $Options.Config
+    foreach ($file in $files) {
+        try {
+            $raw = Read-OcJsonFile -Path $file
+        }
+        catch {
+            throw "Failed to read config $file`: $($_.Exception.Message)"
+        }
+        if ($null -eq $raw) { continue }
+        $mapped = Import-OcOpenCodeConfig -Raw $raw
+        $config = Merge-OcConfig -Base $config -Overlay $mapped
+        $config.configFiles += $file
+        Write-OcLog -Level 'INFO' -Message "loaded config $file"
+    }
+
+    if ($env:OPENCODE_PS_MODEL) { $config.model = $env:OPENCODE_PS_MODEL }
+    if ($Options.Model) { $config.model = $Options.Model }
+    if ($env:OPENCODE_PS_AGENT -and -not $Options.Agent) { $Options.Agent = $env:OPENCODE_PS_AGENT }
+
+    $builtinProviders = Get-OcBuiltinProviders
+    $normalizedProviders = @{}
+    $providerIds = @($builtinProviders.Keys) + @($config.providers.Keys) | Sort-Object -Unique
+    foreach ($providerId in $providerIds) {
+        $rawProvider = $null
+        if ($config.providers.ContainsKey($providerId)) { $rawProvider = $config.providers[$providerId] }
+        $builtinProvider = $null
+        if ($builtinProviders.ContainsKey($providerId)) { $builtinProvider = $builtinProviders[$providerId] }
+        $normalizedProviders[$providerId] = Normalize-OcProvider -Id $providerId -Raw $rawProvider -Builtin $builtinProvider
+    }
+    $config.providers = $normalizedProviders
+
+    # Normalize agent defaults.
+    $defaultAgents = (Get-OcDefaultConfig).agents
+    foreach ($agentName in $defaultAgents.Keys) {
+        if (-not $config.agents.ContainsKey($agentName)) {
+            $config.agents[$agentName] = $defaultAgents[$agentName]
+        }
+        else {
+            $config.agents[$agentName] = Merge-OcConfig -Base $defaultAgents[$agentName] -Overlay $config.agents[$agentName]
+        }
+    }
+
+    if (-not $config.agents.ContainsKey('build')) {
+        $config.agents['build'] = $defaultAgents.build
+    }
+
+    if ($Options.Agent -and -not $config.agents.ContainsKey($Options.Agent)) {
+        throw "Unknown agent '$($Options.Agent)'. Available: $(($config.agents.Keys | Sort-Object) -join ', ')"
+    }
+
+    $config.ui.theme = if ($config.ui.theme) { [string]$config.ui.theme } else { 'dark' }
+    $config.options.maxSteps = [int]$config.options.maxSteps
+    $config.options.requestTimeout = [int]$config.options.requestTimeout
+    $config.options.chunkTimeout = [int]$config.options.chunkTimeout
+    $config.options.maxToolOutput = [int]$config.options.maxToolOutput
+
+    $script:Config = $config
+    $script:ProjectRoot = $projectRoot
+    $script:ModelCache = @{}
+
+    return $config
+}
+
+function Get-OcAgentConfig {
+    param([string]$Name = 'build')
+    $config = Get-OcConfig
+    if (-not $Name) { $Name = 'build' }
+    if (-not $config.agents.ContainsKey($Name)) {
+        return @{
+            description = $Name
+            tools       = $null
+            permission  = @{}
+            model       = $null
+        }
+    }
+    return $config.agents[$Name]
+}
+
+function Get-OcCurrentModel {
+    param([string]$AgentName = 'build')
+
+    $config = Get-OcConfig
+    $agent = Get-OcAgentConfig -Name $AgentName
+    $reference = $config.model
+    if ($script:Session -and $script:Session.model) { $reference = $script:Session.model }
+    if ($agent -and $agent.model) { $reference = $agent.model }
+    return Resolve-OcModel -Reference $reference
+}
+
+function Update-OcProviderModels {
+    param([string]$ProviderId)
+
+    $config = Get-OcConfig
+    if (-not $config.providers.ContainsKey($ProviderId)) {
+        throw "Unknown provider '$ProviderId'."
+    }
+    $provider = $config.providers[$ProviderId]
+
+    if ($provider.type -eq 'databricks') {
+        $discovered = Get-OcDatabricksModels -Provider $provider
+    }
+    elseif ($provider.discover -eq 'ollama' -or $ProviderId -eq 'ollama') {
+        $discovered = Get-OcOpenAiModels -Provider $provider -Path '/models'
+        if (-not $discovered -or $discovered.Count -eq 0) {
+            $discovered = Get-OcOllamaModels -Provider $provider
+        }
+    }
+    else {
+        $discovered = Get-OcOpenAiModels -Provider $provider -Path '/models'
+    }
+
+    foreach ($item in @($discovered)) {
+        if (-not $item -or -not $item.id) { continue }
+        if (-not $provider.models.ContainsKey($item.id)) {
+            $provider.models[$item.id] = @{
+                id          = $item.id
+                modelID     = $item.id
+                name        = if ($item.name) { $item.name } else { $item.id }
+                context     = if ($item.context) { [int]$item.context } else { 128000 }
+                output      = if ($item.output) { [int]$item.output } else { 8192 }
+                tools       = $true
+                reasoning   = $false
+                temperature = 0.2
+                headers     = @{}
+                body        = @{}
+            }
+        }
+    }
+    return @($provider.models.Keys | Sort-Object)
+}
+
+function Save-OcUserConfig {
+    param($Patch)
+
+    $path = Get-OcUserConfigPath
+    $existing = @{}
+    if (Test-Path -LiteralPath $path) {
+        $existing = Read-OcJsonFile -Path $path
+        if ($null -eq $existing) { $existing = @{} }
+    }
+    $merged = Merge-OcConfig -Base $existing -Overlay $Patch
+    $json = ConvertTo-OcJson -InputObject $merged -Pretty
+    Write-OcTextFile -Path $path -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+    return $path
+}

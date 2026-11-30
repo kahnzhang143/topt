@@ -1,0 +1,809 @@
+# Shared helpers: JSONC, object conversion, paths, encodings, diffs, tokens.
+
+$script:OcVersion = '0.1.0'
+$script:OcDebug = $false
+$script:OcLogPath = $null
+$script:OcDataDir = $null
+
+function Get-OcVersion {
+    return $script:OcVersion
+}
+
+function Get-OcNowIso {
+    return (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Get-OcRandomId {
+    param([int]$Length = 12)
+    $id = [guid]::NewGuid().ToString('N')
+    if ($Length -ge $id.Length) { return $id }
+    return $id.Substring(0, $Length)
+}
+
+function ConvertTo-OcHashtable {
+    param([Parameter(ValueFromPipeline = $true)]$InputObject)
+
+    process {
+        if ($null -eq $InputObject) { return $null }
+        if ($InputObject -is [string]) { return $InputObject }
+
+        if ($InputObject -is [System.Collections.IDictionary]) {
+            $result = @{}
+            foreach ($key in $InputObject.Keys) {
+                $result[$key] = ConvertTo-OcHashtable -InputObject $InputObject[$key]
+            }
+            return $result
+        }
+
+        if ($InputObject -is [System.Collections.IEnumerable]) {
+            $items = New-Object System.Collections.ArrayList
+            foreach ($item in $InputObject) {
+                [void]$items.Add((ConvertTo-OcHashtable -InputObject $item))
+            }
+            return $items.ToArray()
+        }
+
+        if ($InputObject -is [pscustomobject]) {
+            $result = @{}
+            foreach ($property in $InputObject.PSObject.Properties) {
+                $result[$property.Name] = ConvertTo-OcHashtable -InputObject $property.Value
+            }
+            return $result
+        }
+
+        return $InputObject
+    }
+}
+
+function Remove-OcJsonComments {
+    param([string]$Text)
+
+    $builder = New-Object System.Text.StringBuilder
+    $inString = $false
+    $escaped = $false
+    $index = 0
+
+    while ($index -lt $Text.Length) {
+        $character = $Text[$index]
+        $next = if ($index + 1 -lt $Text.Length) { $Text[$index + 1] } else { [char]0 }
+
+        if ($inString) {
+            [void]$builder.Append($character)
+            if ($escaped) {
+                $escaped = $false
+            }
+            elseif ($character -eq '\') {
+                $escaped = $true
+            }
+            elseif ($character -eq '"') {
+                $inString = $false
+            }
+            $index++
+            continue
+        }
+
+        if ($character -eq '"') {
+            $inString = $true
+            [void]$builder.Append($character)
+            $index++
+            continue
+        }
+
+        if ($character -eq '/' -and $next -eq '/') {
+            while ($index -lt $Text.Length -and $Text[$index] -ne "`n") { $index++ }
+            continue
+        }
+
+        if ($character -eq '/' -and $next -eq '*') {
+            $index += 2
+            while ($index + 1 -lt $Text.Length -and -not ($Text[$index] -eq '*' -and $Text[$index + 1] -eq '/')) { $index++ }
+            $index += 2
+            continue
+        }
+
+        [void]$builder.Append($character)
+        $index++
+    }
+
+    return $builder.ToString()
+}
+
+function Remove-OcJsonTrailingCommas {
+    param([string]$Text)
+
+    $builder = New-Object System.Text.StringBuilder
+    $inString = $false
+    $escaped = $false
+
+    for ($index = 0; $index -lt $Text.Length; $index++) {
+        $character = $Text[$index]
+
+        if ($inString) {
+            [void]$builder.Append($character)
+            if ($escaped) {
+                $escaped = $false
+            }
+            elseif ($character -eq '\') {
+                $escaped = $true
+            }
+            elseif ($character -eq '"') {
+                $inString = $false
+            }
+            continue
+        }
+
+        if ($character -eq '"') {
+            $inString = $true
+            [void]$builder.Append($character)
+            continue
+        }
+
+        if ($character -eq ',') {
+            $lookahead = $index + 1
+            while ($lookahead -lt $Text.Length -and [char]::IsWhiteSpace($Text[$lookahead])) { $lookahead++ }
+            if ($lookahead -lt $Text.Length -and ($Text[$lookahead] -eq '}' -or $Text[$lookahead] -eq ']')) {
+                continue
+            }
+        }
+
+        [void]$builder.Append($character)
+    }
+
+    return $builder.ToString()
+}
+
+function ConvertFrom-OcJsonc {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $clean = Remove-OcJsonComments -Text $Text
+    $clean = Remove-OcJsonTrailingCommas -Text $clean
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+
+    try {
+        $object = $clean | ConvertFrom-Json
+    }
+    catch {
+        throw "Invalid JSON: $($_.Exception.Message)"
+    }
+    return ConvertTo-OcHashtable -InputObject $object
+}
+
+function Read-OcJsonFile {
+    param([string]$Path)
+    $raw = Read-OcTextFile -Path $Path
+    return ConvertFrom-OcJsonc -Text $raw.Text
+}
+
+function ConvertTo-OcJson {
+    param($InputObject, [switch]$Pretty)
+    if ($Pretty) {
+        return ($InputObject | ConvertTo-Json -Depth 100)
+    }
+    return ($InputObject | ConvertTo-Json -Depth 100 -Compress)
+}
+
+function Merge-OcConfig {
+    param($Base, $Overlay)
+
+    if ($null -eq $Overlay) { return $Base }
+    if ($null -eq $Base) { return $Overlay }
+    if (-not ($Base -is [System.Collections.IDictionary]) -or -not ($Overlay -is [System.Collections.IDictionary])) {
+        return $Overlay
+    }
+
+    $result = @{}
+    foreach ($key in $Base.Keys) { $result[$key] = $Base[$key] }
+    foreach ($key in $Overlay.Keys) {
+        if ($result.ContainsKey($key) -and
+            $result[$key] -is [System.Collections.IDictionary] -and
+            $Overlay[$key] -is [System.Collections.IDictionary]) {
+            $result[$key] = Merge-OcConfig -Base $result[$key] -Overlay $Overlay[$key]
+        }
+        else {
+            $result[$key] = $Overlay[$key]
+        }
+    }
+    return $result
+}
+
+function Get-OcValue {
+    param($Object, [string]$Path, $Default = $null)
+
+    $current = $Object
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $current) { return $Default }
+        if ($current -is [System.Collections.IDictionary]) {
+            if (-not $current.Contains($part)) { return $Default }
+            $current = $current[$part]
+        }
+        elseif ($current -is [pscustomobject]) {
+            $property = $current.PSObject.Properties[$part]
+            if ($null -eq $property) { return $Default }
+            $current = $property.Value
+        }
+        else {
+            return $Default
+        }
+    }
+    if ($null -eq $current) { return $Default }
+    return $current
+}
+
+function ConvertTo-OcBool {
+    param($Value, [bool]$Default = $false)
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [bool]) { return $Value }
+    $text = [string]$Value
+    if ($text -match '^(1|true|yes|on)$') { return $true }
+    if ($text -match '^(0|false|no|off)$') { return $false }
+    return $Default
+}
+
+function Resolve-OcPath {
+    param([string]$Path, [string]$Base)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    if (-not $Base) { $Base = (Get-Location).Path }
+
+    if ($Path -eq '~') { $Path = $HOME }
+    elseif ($Path.StartsWith('~/') -or $Path.StartsWith('~\')) {
+        $Path = Join-Path $HOME $Path.Substring(2)
+    }
+
+    if (-not [System.IO.Path]::IsPathRooted($Path)) {
+        $Path = Join-Path $Base $Path
+    }
+    return [System.IO.Path]::GetFullPath($Path)
+}
+
+function Test-OcPathWithin {
+    param([string]$Path, [string]$Root)
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        return $fullPath.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+            ($fullPath.TrimEnd('\', '/') -eq $fullRoot.TrimEnd('\', '/'))
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-OcRelativePath {
+    param([string]$BasePath, [string]$TargetPath)
+
+    $baseFull = [System.IO.Path]::GetFullPath($BasePath).TrimEnd('\', '/')
+    $targetFull = [System.IO.Path]::GetFullPath($TargetPath)
+
+    $baseParts = @($baseFull -split '[\\/]')
+    $targetParts = @($targetFull -split '[\\/]')
+
+    $common = 0
+    while ($common -lt $baseParts.Count -and
+        $common -lt $targetParts.Count -and
+        $baseParts[$common] -ieq $targetParts[$common]) {
+        $common++
+    }
+
+    $segments = New-Object System.Collections.Generic.List[string]
+    for ($index = $common; $index -lt $baseParts.Count; $index++) {
+        if ($baseParts[$index]) { [void]$segments.Add('..') }
+    }
+    for ($index = $common; $index -lt $targetParts.Count; $index++) {
+        if ($targetParts[$index]) { [void]$segments.Add($targetParts[$index]) }
+    }
+
+    if ($segments.Count -eq 0) { return '.' }
+    return ($segments -join '\')
+}
+
+function Format-OcPath {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $fullRoot = [System.IO.Path]::GetFullPath($Root)
+        if (Test-OcPathWithin -Path $fullPath -Root $fullRoot) {
+            return Get-OcRelativePath -BasePath $fullRoot -TargetPath $fullPath
+        }
+        return $fullPath
+    }
+    catch {
+        return $Path
+    }
+}
+
+function Get-OcStringHash {
+    param([string]$Text, [int]$Length = 12)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+    if ($Length -ge $hash.Length) { return $hash }
+    return $hash.Substring(0, $Length)
+}
+
+function Get-OcProjectHash {
+    param([string]$Path)
+    $normalized = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/').ToLowerInvariant()
+    return Get-OcStringHash -Text $normalized -Length 12
+}
+
+function Get-OcDataDir {
+    if ($script:OcDataDir) { return $script:OcDataDir }
+    if ($env:OPENCODE_PS_HOME) {
+        $dir = $env:OPENCODE_PS_HOME
+    }
+    else {
+        $homeDir = $HOME
+        if (-not $homeDir) { $homeDir = [Environment]::GetFolderPath('UserProfile') }
+        $dir = Join-Path $homeDir '.opencode-ps'
+    }
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $script:OcDataDir = $dir
+    return $dir
+}
+
+function Get-OcProjectDataDir {
+    param([string]$ProjectRoot)
+    $hash = Get-OcProjectHash -Path $ProjectRoot
+    $dir = Join-Path (Get-OcDataDir) (Join-Path 'projects' $hash)
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    return $dir
+}
+
+function Initialize-OcLogging {
+    param([bool]$Enabled, [string]$ProjectRoot)
+
+    $script:OcDebug = $Enabled
+    if (-not $Enabled) { return }
+    $logDir = Join-Path (Get-OcDataDir) 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) {
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    }
+    $name = 'opencode-ps-{0}.log' -f (Get-Date).ToString('yyyyMMdd')
+    $script:OcLogPath = Join-Path $logDir $name
+    Write-OcLog -Level 'INFO' -Message ("session start project={0}" -f $ProjectRoot)
+}
+
+function Write-OcLog {
+    param([string]$Level, [string]$Message)
+    if (-not $script:OcDebug -or -not $script:OcLogPath) { return }
+    try {
+        $line = '{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, $Message, [Environment]::NewLine
+        [System.IO.File]::AppendAllText($script:OcLogPath, $line, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {
+        # Logging must never break the agent.
+    }
+}
+
+function Read-OcTextFile {
+    param([string]$Path)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $encoding = $null
+    $offset = 0
+    $hasBom = $false
+
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        $encoding = [System.Text.UTF8Encoding]::new($true)
+        $offset = 3
+        $hasBom = $true
+    }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $encoding = [System.Text.Encoding]::Unicode
+        $offset = 2
+        $hasBom = $true
+    }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        $encoding = [System.Text.Encoding]::BigEndianUnicode
+        $offset = 2
+        $hasBom = $true
+    }
+    else {
+        $strict = New-Object System.Text.UTF8Encoding($false, $true)
+        try {
+            $null = $strict.GetString($bytes)
+            $encoding = [System.Text.UTF8Encoding]::new($false)
+        }
+        catch {
+            try {
+                $encoding = [System.Text.Encoding]::GetEncoding(936)
+            }
+            catch {
+                $encoding = [System.Text.Encoding]::Default
+            }
+        }
+    }
+
+    $text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+    if ($text.Contains("`r`n")) { $newLine = "`r`n" } else { $newLine = "`n" }
+
+    return @{
+        Text       = $text
+        Encoding   = $encoding
+        HasBom     = $hasBom
+        NewLine    = $newLine
+        ByteLength = $bytes.Length
+    }
+}
+
+function Write-OcTextFile {
+    param(
+        [string]$Path,
+        [string]$Text,
+        $Encoding = $null,
+        [bool]$HasBom = $false
+    )
+
+    $parent = [System.IO.Path]::GetDirectoryName($Path)
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+
+    if ($null -eq $Encoding) {
+        $Encoding = [System.Text.UTF8Encoding]::new($false)
+    }
+
+    $bytes = $Encoding.GetBytes($Text)
+    if ($HasBom) {
+        $preamble = $Encoding.GetPreamble()
+        if ($preamble.Length -gt 0) {
+            $combined = New-Object byte[] ($preamble.Length + $bytes.Length)
+            [Array]::Copy($preamble, 0, $combined, 0, $preamble.Length)
+            [Array]::Copy($bytes, 0, $combined, $preamble.Length, $bytes.Length)
+            $bytes = $combined
+        }
+    }
+    [System.IO.File]::WriteAllBytes($Path, $bytes)
+}
+
+function Test-OcBinaryFile {
+    param([string]$Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $buffer = New-Object byte[] 8192
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        for ($index = 0; $index -lt $read; $index++) {
+            if ($buffer[$index] -eq 0) { return $true }
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+    return $false
+}
+
+function Get-OcTokenEstimate {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return 0 }
+    $ascii = 0
+    $nonAscii = 0
+    foreach ($character in $Text.ToCharArray()) {
+        if ([int]$character -lt 128) { $ascii++ } else { $nonAscii++ }
+    }
+    return [int][Math]::Ceiling(($ascii / 4.0) + $nonAscii)
+}
+
+function Get-OcMessagesTokens {
+    param($Messages)
+    $total = 0
+    foreach ($message in @($Messages)) {
+        if ($null -eq $message) { continue }
+        $total += 4
+        if ($message.content) {
+            $total += Get-OcTokenEstimate -Text ([string]$message.content)
+        }
+        if ($message.tool_calls) {
+            $total += Get-OcTokenEstimate -Text (ConvertTo-OcJson -InputObject $message.tool_calls)
+        }
+    }
+    return $total
+}
+
+function Limit-OcText {
+    param(
+        [string]$Text,
+        [int]$MaxLength = 50000,
+        [int]$MaxLines = 2000
+    )
+
+    if ($null -eq $Text) { return '' }
+    $truncated = $false
+    if ($Text.Length -gt $MaxLength) {
+        $Text = $Text.Substring(0, $MaxLength)
+        $truncated = $true
+    }
+
+    $lines = @($Text -split "`r?`n")
+    if ($MaxLines -gt 0 -and $lines.Count -gt $MaxLines) {
+        $lines = $lines[0..($MaxLines - 1)]
+        $truncated = $true
+    }
+
+    $output = ($lines -join "`n")
+    if ($truncated) {
+        $output += "`n[output truncated]"
+    }
+    return $output
+}
+
+function Get-OcLineDiff {
+    param(
+        [string]$OldText,
+        [string]$NewText,
+        [int]$MaxLines = 200
+    )
+
+    $oldLines = @()
+    if ($null -ne $OldText) { $oldLines = @($OldText -split "`r?`n") }
+    $newLines = @()
+    if ($null -ne $NewText) { $newLines = @($NewText -split "`r?`n") }
+
+    $prefix = 0
+    while ($prefix -lt $oldLines.Count -and $prefix -lt $newLines.Count -and $oldLines[$prefix] -ceq $newLines[$prefix]) {
+        $prefix++
+    }
+
+    $suffix = 0
+    while ($suffix -lt ($oldLines.Count - $prefix) -and
+        $suffix -lt ($newLines.Count - $prefix) -and
+        $oldLines[$oldLines.Count - 1 - $suffix] -ceq $newLines[$newLines.Count - 1 - $suffix]) {
+        $suffix++
+    }
+
+    $result = New-Object System.Collections.Generic.List[object]
+
+    $contextStart = [Math]::Max(0, $prefix - 2)
+    for ($index = $contextStart; $index -lt $prefix; $index++) {
+        [void]$result.Add(@{ Type = ' '; Text = $oldLines[$index] })
+    }
+
+    for ($index = $prefix; $index -lt ($oldLines.Count - $suffix); $index++) {
+        [void]$result.Add(@{ Type = '-'; Text = $oldLines[$index] })
+    }
+    for ($index = $prefix; $index -lt ($newLines.Count - $suffix); $index++) {
+        [void]$result.Add(@{ Type = '+'; Text = $newLines[$index] })
+    }
+
+    $contextEnd = [Math]::Min($oldLines.Count, ($oldLines.Count - $suffix) + 2)
+    for ($index = ($oldLines.Count - $suffix); $index -lt $contextEnd; $index++) {
+        [void]$result.Add(@{ Type = ' '; Text = $oldLines[$index] })
+    }
+
+    if ($result.Count -gt $MaxLines) {
+        $trimmed = $result.GetRange(0, $MaxLines)
+        [void]$trimmed.Add(@{ Type = '...'; Text = 'diff truncated' })
+        return $trimmed.ToArray()
+    }
+    return $result.ToArray()
+}
+
+function Get-OcStringOccurrences {
+    param([string]$Text, [string]$Needle)
+
+    if ([string]::IsNullOrEmpty($Needle)) {
+        throw 'The search string must not be empty.'
+    }
+
+    $count = 0
+    $lines = New-Object System.Collections.Generic.List[int]
+    $position = 0
+    while ($true) {
+        $found = $Text.IndexOf($Needle, $position, [System.StringComparison]::Ordinal)
+        if ($found -lt 0) { break }
+        $count++
+        $lineNumber = ($Text.Substring(0, $found) -split "`n").Count
+        [void]$lines.Add($lineNumber)
+        $position = $found + [Math]::Max(1, $Needle.Length)
+    }
+    return @{ Count = $count; Lines = $lines.ToArray() }
+}
+
+function ConvertTo-OcGlobRegex {
+    param([string]$Pattern)
+
+    $normalized = $Pattern.Replace('\', '/')
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('^')
+
+    for ($index = 0; $index -lt $normalized.Length; $index++) {
+        $character = $normalized[$index]
+        if ($character -eq '*' -and $index + 1 -lt $normalized.Length -and $normalized[$index + 1] -eq '*') {
+            if ($index + 2 -lt $normalized.Length -and $normalized[$index + 2] -eq '/') {
+                [void]$builder.Append('(?:.*/)?')
+                $index += 2
+            }
+            else {
+                [void]$builder.Append('.*')
+                $index++
+            }
+        }
+        elseif ($character -eq '*') {
+            [void]$builder.Append('[^/]*')
+        }
+        elseif ($character -eq '?') {
+            [void]$builder.Append('[^/]')
+        }
+        else {
+            [void]$builder.Append([regex]::Escape([string]$character))
+        }
+    }
+
+    [void]$builder.Append('$')
+    return $builder.ToString()
+}
+
+function Test-OcGlob {
+    param([string]$Text, [string]$Pattern)
+    $regex = ConvertTo-OcGlobRegex -Pattern $Pattern
+    return [regex]::IsMatch($Text.Replace('\', '/'), $regex, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+function Test-OcWildcard {
+    param([string]$Text, [string]$Pattern)
+    if ([string]::IsNullOrEmpty($Pattern)) { return $false }
+    return $Text -like $Pattern
+}
+
+function ConvertTo-OcArgString {
+    param([string]$Argument)
+
+    if ($null -eq $Argument) { return '""' }
+    if ($Argument -eq '') { return '""' }
+    if ($Argument -notmatch '[\s"]') { return $Argument }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $Argument.ToCharArray()) {
+        if ($character -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($character -eq '"') {
+            [void]$builder.Append('\' * ($backslashes * 2 + 1))
+            [void]$builder.Append('"')
+            $backslashes = 0
+            continue
+        }
+        if ($backslashes -gt 0) {
+            [void]$builder.Append('\' * $backslashes)
+            $backslashes = 0
+        }
+        [void]$builder.Append($character)
+    }
+    if ($backslashes -gt 0) {
+        [void]$builder.Append('\' * ($backslashes * 2))
+    }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Expand-OcEnvTemplate {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return $Value }
+    return [regex]::Replace($Value, '\{env:([A-Za-z_][A-Za-z0-9_]*)\}', {
+            param($match)
+            $name = $match.Groups[1].Value
+            $resolved = [Environment]::GetEnvironmentVariable($name)
+            if ($null -eq $resolved) { return '' }
+            return $resolved
+        })
+}
+
+function Test-OcCommand {
+    param([string]$Name)
+    return [bool](Get-Command -Name $Name -ErrorAction SilentlyContinue)
+}
+
+function Get-OcGitSummary {
+    param([string]$Cwd)
+
+    if (-not (Test-OcCommand 'git')) { return $null }
+    try {
+        $branch = (& git -C $Cwd rev-parse --abbrev-ref HEAD 2>$null | Select-Object -First 1)
+        if (-not $branch) { return $null }
+        $changes = @(& git -C $Cwd status --porcelain 2>$null)
+        $summary = "branch=$branch"
+        if ($changes.Count -gt 0) {
+            $summary += "; changes=$($changes.Count) files"
+        }
+        else {
+            $summary += '; clean'
+        }
+        return $summary
+    }
+    catch {
+        return $null
+    }
+}
+
+function Format-OcBytes {
+    param([long]$Bytes)
+    if ($Bytes -lt 1024) { return "$Bytes B" }
+    if ($Bytes -lt 1048576) { return ('{0:N1} KB' -f ($Bytes / 1024.0)) }
+    return ('{0:N1} MB' -f ($Bytes / 1048576.0))
+}
+
+function Format-OcDuration {
+    param([double]$Seconds)
+    if ($Seconds -lt 1) { return ('{0:N0} ms' -f ($Seconds * 1000)) }
+    if ($Seconds -lt 60) { return ('{0:N1}s' -f $Seconds) }
+    $minutes = [Math]::Floor($Seconds / 60)
+    $rest = $Seconds - ($minutes * 60)
+    return ('{0}m {1:N0}s' -f $minutes, $rest)
+}
+
+function Format-OcToolArgs {
+    param([string]$Name, $Arguments)
+
+    if ($null -eq $Arguments) { return '' }
+    switch ($Name) {
+        'read' { return [string]$Arguments.path }
+        'write' { return [string]$Arguments.path }
+        'edit' { return [string]$Arguments.path }
+        'bash' { return [string]$Arguments.command }
+        'grep' { return ('{0} in {1}' -f $Arguments.pattern, $(if ($Arguments.path) { $Arguments.path } else { '.' })) }
+        'glob' { return [string]$Arguments.pattern }
+        'list' { return [string]$Arguments.path }
+        'webfetch' { return [string]$Arguments.url }
+        'task' { return [string]$Arguments.description }
+        'skill' { return [string]$Arguments.name }
+        'memory' { return ('{0} {1}' -f $Arguments.action, $(if ($Arguments.title) { $Arguments.title } else { $Arguments.query })) }
+        default {
+            if ($Arguments -is [System.Collections.IDictionary]) {
+                $pairs = @()
+                foreach ($key in $Arguments.Keys) {
+                    $value = [string]$Arguments[$key]
+                    if ($value.Length -gt 40) { $value = $value.Substring(0, 40) + '...' }
+                    $pairs += "$key=$value"
+                }
+                return ($pairs -join ', ')
+            }
+            return ''
+        }
+    }
+}
+
+function Get-OcTerminalWidth {
+    try {
+        $width = $Host.UI.RawUI.WindowSize.Width
+        if ($width -lt 40) { return 80 }
+        if ($width -gt 200) { return 200 }
+        return $width
+    }
+    catch {
+        return 100
+    }
+}
+
+function Get-OcTempPath {
+    param([string]$Name = 'opencode-ps')
+    $base = [System.IO.Path]::GetTempPath()
+    $dir = Join-Path $base $Name
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    return $dir
+}
+
+function Get-OcFileLineCount {
+    param([string]$Path)
+    try {
+        return ([System.IO.File]::ReadAllLines($Path)).Count
+    }
+    catch {
+        return 0
+    }
+}

@@ -1,0 +1,118 @@
+# Read-only subagent used by the task tool.
+
+$script:SubagentDepth = 0
+
+function Invoke-OcSubagent {
+    param(
+        [string]$Description,
+        [string]$Prompt,
+        [string]$AgentName = 'explore'
+    )
+
+    if (-not $Prompt) { throw 'Subagent prompt is required.' }
+    if ($script:SubagentDepth -ge 2) {
+        return 'Subagent nesting limit reached.'
+    }
+
+    $config = Get-OcConfig
+    if (-not $config.agents.ContainsKey($AgentName)) {
+        return "Unknown subagent '$AgentName'."
+    }
+
+    $agentConfig = Get-OcAgentConfig -Name $AgentName
+    $allowedTools = @('read', 'grep', 'glob', 'list')
+    if ($agentConfig.tools) {
+        $allowedTools = @($agentConfig.tools | Where-Object { $_ -in @('read', 'grep', 'glob', 'list') })
+    }
+
+    $previousAgent = $script:CurrentAgent
+    $script:CurrentAgent = $AgentName
+    $script:SubagentDepth++
+
+    try {
+        $model = Get-OcCurrentModel -AgentName $AgentName
+        $systemPrompt = Build-OcSystemPrompt -AgentName $AgentName -UserQuery $Prompt
+        $messages = @(
+            @{ role = 'system'; content = $systemPrompt },
+            @{ role = 'user'; content = $Prompt }
+        )
+
+        $allDefinitions = @(Get-OcToolDefinitions)
+        $toolDefinitions = @($allDefinitions | Where-Object { $_.name -in $allowedTools })
+
+        $maxSteps = 15
+        if ($config.options -and $config.options.maxSubagentSteps) {
+            $maxSteps = [int]$config.options.maxSubagentSteps
+        }
+
+        Write-OcLog -Level 'INFO' -Message "subagent $AgentName start: $Description"
+
+        for ($step = 0; $step -lt $maxSteps; $step++) {
+            $result = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages `
+                -Tools $toolDefinitions -Options @{
+                    RequestTimeout = [int]$config.options.requestTimeout
+                    ChunkTimeout   = [int]$config.options.chunkTimeout
+                }
+
+            $assistantMessage = @{
+                role       = 'assistant'
+                content    = $result.text
+                tool_calls = $result.toolCalls
+            }
+            $messages += $assistantMessage
+
+            if (-not $result.toolCalls -or @($result.toolCalls).Count -eq 0) {
+                $answer = [string]$result.text
+                if (-not $answer) { $answer = '(subagent produced no answer)' }
+                return $answer
+            }
+
+            foreach ($call in @($result.toolCalls)) {
+                $name = [string]$call.function.name
+                if ($name -notin $allowedTools) {
+                    $messages += @{
+                        role         = 'tool'
+                        tool_call_id = [string]$call.id
+                        name         = $name
+                        content      = "Tool '$name' is not available to this subagent."
+                    }
+                    continue
+                }
+
+                $arguments = @{}
+                try {
+                    if ($call.function.arguments) {
+                        $arguments = ConvertFrom-OcJsonc -Text ([string]$call.function.arguments)
+                    }
+                    if ($null -eq $arguments) { $arguments = @{} }
+                }
+                catch {
+                    $messages += @{
+                        role         = 'tool'
+                        tool_call_id = [string]$call.id
+                        name         = $name
+                        content      = "Invalid JSON arguments: $($_.Exception.Message)"
+                    }
+                    continue
+                }
+
+                $toolResult = Invoke-OcTool -Name $name -Arguments $arguments -SkipPermission
+                $messages += @{
+                    role         = 'tool'
+                    tool_call_id = [string]$call.id
+                    name         = $name
+                    content      = [string]$toolResult
+                }
+            }
+        }
+
+        return 'Subagent stopped after reaching the step limit.'
+    }
+    catch {
+        return "Subagent failed: $($_.Exception.Message)"
+    }
+    finally {
+        $script:SubagentDepth--
+        $script:CurrentAgent = $previousAgent
+    }
+}

@@ -1,0 +1,604 @@
+# Provider adapters: OpenAI-compatible, Anthropic Messages, Databricks.
+
+function Get-OcChatCompletionsUrl {
+    param($Provider)
+
+    $base = [string]$Provider.baseURL
+    if ([string]::IsNullOrEmpty($base)) {
+        throw "Provider '$($Provider.id)' has no baseURL. Set providers.$($Provider.id).baseURL in your config."
+    }
+    $base = $base.TrimEnd('/')
+    if ($base -match '/chat/completions$') { return $base }
+    return "$base/chat/completions"
+}
+
+function Invoke-OcChat {
+    param(
+        $Provider,
+        $Model,
+        $Messages,
+        $Tools,
+        [scriptblock]$OnDelta = $null,
+        [scriptblock]$OnReasoning = $null,
+        $Options = $null,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+    )
+
+    if ($null -eq $Options) { $Options = @{} }
+
+    switch ($Provider.type) {
+        'anthropic' {
+            return Invoke-OcAnthropicChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
+                -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken
+        }
+        'databricks' {
+            $token = Get-OcDatabricksToken -Provider $Provider
+            try {
+                return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
+                    -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken
+            }
+            catch {
+                if ($_.Exception.Data['StatusCode'] -eq 401) {
+                    $token = Get-OcDatabricksToken -Provider $Provider -ForceRefresh
+                    return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
+                        -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken
+                }
+                throw
+            }
+        }
+        default {
+            return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
+                -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken
+        }
+    }
+}
+
+function ConvertTo-OcOpenAiMessages {
+    param($Messages)
+
+    $wire = New-Object System.Collections.Generic.List[object]
+    foreach ($message in @($Messages)) {
+        if ($null -eq $message) { continue }
+        $role = [string]$message.role
+        $item = @{ role = $role }
+
+        if ($role -eq 'assistant') {
+            if ($null -ne $message.content) { $item.content = [string]$message.content }
+            else { $item.content = $null }
+            if ($message.tool_calls) {
+                $calls = @()
+                foreach ($call in @($message.tool_calls)) {
+                    $calls += @{
+                        id       = [string]$call.id
+                        type     = 'function'
+                        function = @{
+                            name      = [string]$call.function.name
+                            arguments = [string]$call.function.arguments
+                        }
+                    }
+                }
+                if ($calls.Count -gt 0) { $item.tool_calls = $calls }
+            }
+            if ($null -eq $item.content -and -not $item.ContainsKey('tool_calls')) {
+                $item.content = ''
+            }
+        }
+        elseif ($role -eq 'tool') {
+            $item.content = if ($null -ne $message.content) { [string]$message.content } else { '' }
+            if ($message.tool_call_id) { $item.tool_call_id = [string]$message.tool_call_id }
+            if ($message.name) { $item.name = [string]$message.name }
+        }
+        else {
+            $item.content = if ($null -ne $message.content) { [string]$message.content } else { '' }
+        }
+
+        [void]$wire.Add($item)
+    }
+    return $wire.ToArray()
+}
+
+function ConvertTo-OcOpenAiTools {
+    param($Tools)
+
+    $result = @()
+    foreach ($tool in @($Tools)) {
+        if ($null -eq $tool) { continue }
+        $parameters = $tool.parameters
+        if ($null -eq $parameters) {
+            $parameters = @{ type = 'object'; properties = @{} }
+        }
+        $result += @{
+            type     = 'function'
+            function = @{
+                name        = [string]$tool.name
+                description = [string]$tool.description
+                parameters  = $parameters
+            }
+        }
+    }
+    return $result
+}
+
+function Merge-OcChatBody {
+    param($Base, $Extra)
+    if ($null -eq $Extra) { return $Base }
+    if ($Extra -isnot [System.Collections.IDictionary]) { return $Base }
+    return Merge-OcConfig -Base $Base -Overlay $Extra
+}
+
+function Invoke-OcOpenAiChat {
+    param(
+        $Provider,
+        $Model,
+        $Messages,
+        $Tools,
+        [scriptblock]$OnDelta = $null,
+        [scriptblock]$OnReasoning = $null,
+        $Options = @{},
+        $ApiKey = $null,
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+    )
+
+    $key = $ApiKey
+    if ($null -eq $key) { $key = Get-OcProviderApiKey -Provider $Provider }
+
+    $url = Get-OcChatCompletionsUrl -Provider $Provider
+    $wireMessages = ConvertTo-OcOpenAiMessages -Messages $Messages
+    $wireTools = @(ConvertTo-OcOpenAiTools -Tools $Tools)
+
+    $body = @{
+        model    = [string]$Model.modelID
+        messages = $wireMessages
+        stream   = $true
+    }
+
+    if ($wireTools.Count -gt 0 -and $Model.tools -ne $false) {
+        $body.tools = $wireTools
+        $body.tool_choice = 'auto'
+    }
+
+    $temperature = $Model.temperature
+    if ($Options.ContainsKey('Temperature')) { $temperature = $Options.Temperature }
+    if ($null -ne $temperature) {
+        $body.temperature = [double]$temperature
+    }
+    if ($Model.output) {
+        $body.max_tokens = [int]$Model.output
+    }
+    if ($Options.ContainsKey('MaxTokens') -and $Options.MaxTokens) {
+        $body.max_tokens = [int]$Options.MaxTokens
+    }
+
+    # Request usage in the final stream chunk when the provider supports it.
+    if ($Provider.id -in @('openai', 'deepseek', 'openrouter')) {
+        $body.stream_options = @{ include_usage = $true }
+    }
+
+    $body = Merge-OcChatBody -Base $body -Extra $Provider.body
+    $body = Merge-OcChatBody -Base $body -Extra $Model.body
+
+    $headers = @{}
+    foreach ($name in @($Provider.headers).Keys) { $headers[$name] = $Provider.headers[$name] }
+    foreach ($name in @($Model.headers).Keys) { $headers[$name] = $Model.headers[$name] }
+    if ($key) { $headers['Authorization'] = "Bearer $key" }
+
+    $state = @{
+        Emitted     = $false
+        Text        = New-Object System.Text.StringBuilder
+        Reasoning   = New-Object System.Text.StringBuilder
+        ToolCalls   = @{}
+        Usage       = @{ input = 0; output = 0 }
+        FinishReason = $null
+    }
+
+    $eventHandler = {
+        param($event)
+
+        $data = $event.data
+        if ([string]::IsNullOrWhiteSpace($data)) { return }
+        if ($data.Trim() -eq '[DONE]') { return }
+
+        try {
+            $chunk = $data | ConvertFrom-Json
+        }
+        catch {
+            return
+        }
+
+        if ($chunk.error) {
+            $message = 'Provider returned an error'
+            if ($chunk.error.message) { $message = [string]$chunk.error.message }
+            elseif ($chunk.error -is [string]) { $message = [string]$chunk.error }
+            throw $message
+        }
+
+        if ($chunk.usage) {
+            $inputTokens = 0
+            $outputTokens = 0
+            if ($null -ne $chunk.usage.prompt_tokens) { $inputTokens = [int]$chunk.usage.prompt_tokens }
+            elseif ($null -ne $chunk.usage.input_tokens) { $inputTokens = [int]$chunk.usage.input_tokens }
+            if ($null -ne $chunk.usage.completion_tokens) { $outputTokens = [int]$chunk.usage.completion_tokens }
+            elseif ($null -ne $chunk.usage.output_tokens) { $outputTokens = [int]$chunk.usage.output_tokens }
+            if ($inputTokens -gt 0 -or $outputTokens -gt 0) {
+                $state.Usage.input = $inputTokens
+                $state.Usage.output = $outputTokens
+            }
+        }
+
+        $choices = @($chunk.choices)
+        if ($choices.Count -eq 0) { return }
+        $choice = $choices[0]
+        if ($null -eq $choice) { return }
+
+        if ($choice.delta) {
+            $content = $choice.delta.content
+            if ($null -ne $content -and [string]$content -ne '') {
+                [void]$state.Text.Append([string]$content)
+                $state.Emitted = $true
+                if ($OnDelta) { & $OnDelta ([string]$content) }
+            }
+
+            $reasoning = $choice.delta.reasoning_content
+            if ($null -eq $reasoning) { $reasoning = $choice.delta.reasoning }
+            if ($null -ne $reasoning -and [string]$reasoning -ne '') {
+                [void]$state.Reasoning.Append([string]$reasoning)
+                $state.Emitted = $true
+                if ($OnReasoning) { & $OnReasoning ([string]$reasoning) }
+            }
+
+            foreach ($toolCall in @($choice.delta.tool_calls)) {
+                if ($null -eq $toolCall) { continue }
+                $index = 0
+                if ($null -ne $toolCall.index) { $index = [int]$toolCall.index }
+                if (-not $state.ToolCalls.ContainsKey($index)) {
+                    $state.ToolCalls[$index] = @{ id = ''; name = ''; arguments = '' }
+                }
+                $slot = $state.ToolCalls[$index]
+                if ($toolCall.id) { $slot.id = [string]$toolCall.id }
+                if ($toolCall.function) {
+                    if ($toolCall.function.name) { $slot.name += [string]$toolCall.function.name }
+                    if ($null -ne $toolCall.function.arguments) { $slot.arguments += [string]$toolCall.function.arguments }
+                }
+            }
+        }
+
+        if ($choice.finish_reason) {
+            $state.FinishReason = [string]$choice.finish_reason
+        }
+    }
+
+    $action = {
+        $result = Invoke-OcHttp -Method 'POST' -Url $url -Headers $headers -Body (ConvertTo-OcJson -InputObject $body) `
+            -HeaderTimeout ([int]$Options.RequestTimeout) -CancellationToken $CancellationToken
+        $response = $result.Response
+        try {
+            Read-OcSseStream -Response $response -OnEvent $eventHandler `
+                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken
+        }
+        finally {
+            $response.Dispose()
+            if ($result.Request) { $result.Request.Dispose() }
+            if ($result.Linked) { $result.Linked.Dispose() }
+        }
+    }
+
+    try {
+        Invoke-OcChatWithRetry -Action $action -State $state -OnRetry {
+            param($attempt, $delay)
+            Write-OcLog -Level 'WARN' -Message "provider retry $attempt in ${delay}s ($($Provider.id)/$($Model.id))"
+        } | Out-Null
+    }
+    catch {
+        throw (Get-OcHttpErrorMessage -ErrorRecord $_ -Provider $Provider -Model $Model)
+    }
+
+    $toolCalls = @()
+    foreach ($index in @($state.ToolCalls.Keys | Sort-Object)) {
+        $slot = $state.ToolCalls[$index]
+        if (-not $slot.name) { continue }
+        $arguments = $slot.arguments
+        if ([string]::IsNullOrWhiteSpace($arguments)) { $arguments = '{}' }
+        $id = $slot.id
+        if (-not $id) { $id = "call_$index" }
+        $toolCalls += @{
+            id       = $id
+            type     = 'function'
+            function = @{
+                name      = $slot.name
+                arguments = $arguments
+            }
+        }
+    }
+
+    return @{
+        text         = $state.Text.ToString()
+        reasoning    = $state.Reasoning.ToString()
+        toolCalls    = $toolCalls
+        usage        = $state.Usage
+        finishReason = $state.FinishReason
+    }
+}
+
+function Add-OcAnthropicMessage {
+    param($List, [string]$Role, $Blocks)
+
+    if ($List.Count -gt 0) {
+        $last = $List[$List.Count - 1]
+        if ($last.role -eq $Role) {
+            $combined = @($last.content) + @($Blocks)
+            $last.content = $combined
+            return
+        }
+    }
+    [void]$List.Add(@{ role = $Role; content = @($Blocks) })
+}
+
+function ConvertTo-OcAnthropicPayload {
+    param($Messages)
+
+    $systemParts = New-Object System.Collections.Generic.List[string]
+    $list = New-Object System.Collections.Generic.List[object]
+
+    foreach ($message in @($Messages)) {
+        if ($null -eq $message) { continue }
+        switch ([string]$message.role) {
+            'system' {
+                if ($message.content) { [void]$systemParts.Add([string]$message.content) }
+            }
+            'user' {
+                Add-OcAnthropicMessage -List $list -Role 'user' -Blocks @(@{ type = 'text'; text = [string]$message.content })
+            }
+            'assistant' {
+                $blocks = @()
+                if ($message.content) { $blocks += @{ type = 'text'; text = [string]$message.content } }
+                foreach ($call in @($message.tool_calls)) {
+                    if ($null -eq $call) { continue }
+                    $inputObject = @{}
+                    try {
+                        if ($call.function.arguments) {
+                            $inputObject = ConvertFrom-OcJsonc -Text ([string]$call.function.arguments)
+                        }
+                    }
+                    catch {
+                        $inputObject = @{}
+                    }
+                    if ($null -eq $inputObject) { $inputObject = @{} }
+                    $blocks += @{
+                        type  = 'tool_use'
+                        id    = [string]$call.id
+                        name  = [string]$call.function.name
+                        input = $inputObject
+                    }
+                }
+                if ($blocks.Count -eq 0) { $blocks += @{ type = 'text'; text = '' } }
+                Add-OcAnthropicMessage -List $list -Role 'assistant' -Blocks $blocks
+            }
+            'tool' {
+                $content = [string]$message.content
+                if ([string]::IsNullOrEmpty($content)) { $content = '(no output)' }
+                Add-OcAnthropicMessage -List $list -Role 'user' -Blocks @(@{
+                        type        = 'tool_result'
+                        tool_use_id = [string]$message.tool_call_id
+                        content     = $content
+                    })
+            }
+        }
+    }
+
+    return @{
+        system   = ($systemParts -join "`n`n")
+        messages = $list.ToArray()
+    }
+}
+
+function ConvertTo-OcAnthropicTools {
+    param($Tools)
+
+    $result = @()
+    foreach ($tool in @($Tools)) {
+        if ($null -eq $tool) { continue }
+        $parameters = $tool.parameters
+        if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }
+        $result += @{
+            name         = [string]$tool.name
+            description  = [string]$tool.description
+            input_schema = $parameters
+        }
+    }
+    return $result
+}
+
+function Get-OcAnthropicMessagesUrl {
+    param($Provider)
+
+    $base = [string]$Provider.baseURL
+    if ([string]::IsNullOrEmpty($base)) {
+        throw "Provider '$($Provider.id)' has no baseURL."
+    }
+    $base = $base.TrimEnd('/')
+    if ($base -match '/messages$') { return $base }
+    if ($base -match '/v1$') { return "$base/messages" }
+    return "$base/v1/messages"
+}
+
+function Invoke-OcAnthropicChat {
+    param(
+        $Provider,
+        $Model,
+        $Messages,
+        $Tools,
+        [scriptblock]$OnDelta = $null,
+        [scriptblock]$OnReasoning = $null,
+        $Options = @{},
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+    )
+
+    $key = Get-OcProviderApiKey -Provider $Provider
+    if (-not $key) {
+        throw "Anthropic requires an API key. Run /connect anthropic or set ANTHROPIC_API_KEY."
+    }
+
+    $url = Get-OcAnthropicMessagesUrl -Provider $Provider
+    $payload = ConvertTo-OcAnthropicPayload -Messages $Messages
+    $wireTools = @(ConvertTo-OcAnthropicTools -Tools $Tools)
+
+    $body = @{
+        model      = [string]$Model.modelID
+        max_tokens = if ($Model.output) { [int]$Model.output } else { 8192 }
+        messages   = $payload.messages
+        stream     = $true
+    }
+    if ($payload.system) { $body.system = $payload.system }
+    if ($wireTools.Count -gt 0 -and $Model.tools -ne $false) {
+        $body.tools = $wireTools
+    }
+
+    $temperature = $Model.temperature
+    if ($Options.ContainsKey('Temperature')) { $temperature = $Options.Temperature }
+    if ($null -ne $temperature) {
+        $body.temperature = [Math]::Max(0, [Math]::Min(1, [double]$temperature))
+    }
+    if ($Options.ContainsKey('MaxTokens') -and $Options.MaxTokens) {
+        $body.max_tokens = [int]$Options.MaxTokens
+    }
+
+    $body = Merge-OcChatBody -Base $body -Extra $Provider.body
+    $body = Merge-OcChatBody -Base $body -Extra $Model.body
+
+    $headers = @{
+        'x-api-key'         = $key
+        'anthropic-version' = '2023-06-01'
+    }
+    foreach ($name in @($Provider.headers).Keys) { $headers[$name] = $Provider.headers[$name] }
+    foreach ($name in @($Model.headers).Keys) { $headers[$name] = $Model.headers[$name] }
+
+    $state = @{
+        Emitted      = $false
+        Text         = New-Object System.Text.StringBuilder
+        Reasoning    = New-Object System.Text.StringBuilder
+        ToolCalls    = @{}
+        Usage        = @{ input = 0; output = 0 }
+        FinishReason = $null
+    }
+
+    $eventHandler = {
+        param($event)
+
+        $data = $event.data
+        if ([string]::IsNullOrWhiteSpace($data)) { return }
+
+        try {
+            $chunk = $data | ConvertFrom-Json
+        }
+        catch {
+            return
+        }
+
+        $type = [string]$event.event
+        if (-not $type -and $chunk.type) { $type = [string]$chunk.type }
+
+        switch ($type) {
+            'message_start' {
+                if ($chunk.message -and $chunk.message.usage -and $null -ne $chunk.message.usage.input_tokens) {
+                    $state.Usage.input = [int]$chunk.message.usage.input_tokens
+                }
+            }
+            'content_block_start' {
+                $index = 0
+                if ($null -ne $chunk.index) { $index = [int]$chunk.index }
+                if ($chunk.content_block -and $chunk.content_block.type -eq 'tool_use') {
+                    $state.ToolCalls[$index] = @{
+                        id        = [string]$chunk.content_block.id
+                        name      = [string]$chunk.content_block.name
+                        arguments = ''
+                    }
+                }
+            }
+            'content_block_delta' {
+                $index = 0
+                if ($null -ne $chunk.index) { $index = [int]$chunk.index }
+                $delta = $chunk.delta
+                if ($null -eq $delta) { return }
+
+                if ($delta.type -eq 'text_delta' -and $null -ne $delta.text) {
+                    [void]$state.Text.Append([string]$delta.text)
+                    $state.Emitted = $true
+                    if ($OnDelta) { & $OnDelta ([string]$delta.text) }
+                }
+                elseif ($delta.type -eq 'thinking_delta' -and $null -ne $delta.thinking) {
+                    [void]$state.Reasoning.Append([string]$delta.thinking)
+                    $state.Emitted = $true
+                    if ($OnReasoning) { & $OnReasoning ([string]$delta.thinking) }
+                }
+                elseif ($delta.type -eq 'input_json_delta' -and $null -ne $delta.partial_json) {
+                    if (-not $state.ToolCalls.ContainsKey($index)) {
+                        $state.ToolCalls[$index] = @{ id = ''; name = ''; arguments = '' }
+                    }
+                    $state.ToolCalls[$index].arguments += [string]$delta.partial_json
+                }
+            }
+            'message_delta' {
+                if ($chunk.delta -and $chunk.delta.stop_reason) {
+                    $state.FinishReason = [string]$chunk.delta.stop_reason
+                }
+                if ($chunk.usage -and $null -ne $chunk.usage.output_tokens) {
+                    $state.Usage.output = [int]$chunk.usage.output_tokens
+                }
+            }
+            'error' {
+                $message = 'Anthropic returned an error'
+                if ($chunk.error -and $chunk.error.message) { $message = [string]$chunk.error.message }
+                throw $message
+            }
+        }
+    }
+
+    $action = {
+        $result = Invoke-OcHttp -Method 'POST' -Url $url -Headers $headers -Body (ConvertTo-OcJson -InputObject $body) `
+            -HeaderTimeout ([int]$Options.RequestTimeout) -CancellationToken $CancellationToken
+        $response = $result.Response
+        try {
+            Read-OcSseStream -Response $response -OnEvent $eventHandler `
+                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken
+        }
+        finally {
+            $response.Dispose()
+            if ($result.Request) { $result.Request.Dispose() }
+            if ($result.Linked) { $result.Linked.Dispose() }
+        }
+    }
+
+    try {
+        Invoke-OcChatWithRetry -Action $action -State $state -OnRetry {
+            param($attempt, $delay)
+            Write-OcLog -Level 'WARN' -Message "anthropic retry $attempt in ${delay}s"
+        } | Out-Null
+    }
+    catch {
+        throw (Get-OcHttpErrorMessage -ErrorRecord $_ -Provider $Provider -Model $Model)
+    }
+
+    $toolCalls = @()
+    foreach ($index in @($state.ToolCalls.Keys | Sort-Object)) {
+        $slot = $state.ToolCalls[$index]
+        if (-not $slot.name) { continue }
+        $arguments = $slot.arguments
+        if ([string]::IsNullOrWhiteSpace($arguments)) { $arguments = '{}' }
+        $toolCalls += @{
+            id       = [string]$slot.id
+            type     = 'function'
+            function = @{
+                name      = [string]$slot.name
+                arguments = $arguments
+            }
+        }
+    }
+
+    return @{
+        text         = $state.Text.ToString()
+        reasoning    = $state.Reasoning.ToString()
+        toolCalls    = $toolCalls
+        usage        = $state.Usage
+        finishReason = $state.FinishReason
+    }
+}
