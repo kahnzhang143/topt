@@ -1,11 +1,11 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs OpenCode-PS into a local folder and creates an opencode-ps launcher.
+    Installs OpenCode-PS into a local folder and creates a topt launcher.
 
 .DESCRIPTION
-    Copies the runtime files to InstallDir, then writes opencode-ps.cmd and
-    opencode-ps.ps1. Runtime data (config, sessions, memory) stays in
+    Copies the runtime files to InstallDir, then writes topt.cmd and
+    topt.ps1. Runtime data (config, sessions, memory) stays in
     %USERPROFILE%\.opencode-ps and is never touched by this script.
 
 .EXAMPLE
@@ -58,7 +58,7 @@ function Add-UserPath {
     $updated = (@($entries) + $Directory) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
     Write-InstallOk ('Added to user PATH: ' + $Directory)
-    Write-InstallNote 'Restart your terminal (or log off) to use the opencode-ps command.'
+    Write-InstallNote 'Restart your terminal (or log off) to use the topt command.'
 }
 
 function Remove-UserPath {
@@ -106,11 +106,20 @@ foreach ($item in $items) {
     Write-InstallOk ('Copied ' + $item)
 }
 
+# Remove launchers written by older installs.
+foreach ($legacy in @('opencode-ps.cmd', 'opencode-ps.ps1')) {
+    $legacyPath = Join-Path $InstallDir $legacy
+    if (Test-Path -LiteralPath $legacyPath) {
+        Remove-Item -LiteralPath $legacyPath -Force
+        Write-InstallOk ('Removed legacy launcher ' + $legacy)
+    }
+}
+
 $launcherCmd = @'
 @echo off
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershell_Terminal.ps1" %*
 '@
-$cmdPath = Join-Path $InstallDir 'opencode-ps.cmd'
+$cmdPath = Join-Path $InstallDir 'topt.cmd'
 Set-Content -LiteralPath $cmdPath -Value $launcherCmd -Encoding ASCII -Force
 Write-InstallOk ('Wrote ' + $cmdPath)
 
@@ -118,7 +127,7 @@ $launcherPs1 = @'
 #requires -Version 5.1
 & (Join-Path $PSScriptRoot 'True_Opencode_Powershell_Terminal.ps1') @args
 '@
-$ps1Path = Join-Path $InstallDir 'opencode-ps.ps1'
+$ps1Path = Join-Path $InstallDir 'topt.ps1'
 Set-Content -LiteralPath $ps1Path -Value $launcherPs1 -Encoding UTF8 -Force
 Write-InstallOk ('Wrote ' + $ps1Path)
 
@@ -127,10 +136,10 @@ if ($AddToPath) { [void](Add-UserPath -Directory $InstallDir) }
 Write-Host ''
 Write-InstallOk ('OpenCode-PS installed at ' + $InstallDir)
 Write-Host '   Run it with:' -ForegroundColor Gray
-Write-Host ('     ' + (Join-Path $InstallDir 'opencode-ps.cmd')) -ForegroundColor Gray
+Write-Host ('     ' + (Join-Path $InstallDir 'topt.cmd')) -ForegroundColor Gray
 if ($AddToPath) {
     Write-Host '   or after restarting the terminal:' -ForegroundColor Gray
-    Write-Host '     opencode-ps' -ForegroundColor Gray
+    Write-Host '     topt' -ForegroundColor Gray
 }
 else {
     Write-Host '   Add it to PATH with: .\install.ps1 -AddToPath' -ForegroundColor Gray

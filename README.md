@@ -9,7 +9,7 @@
 | 能力 | 说明 |
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
-| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\OpenCode-PS` 并生成 `opencode-ps` 启动器 |
+| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\OpenCode-PS` 并生成 `topt` 启动器 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -45,9 +45,9 @@ cd C:\Users\kahnz\Downloads\True_Opencode_Powershell_Terminal
 # 方式二：执行策略受限时
 powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
 
-# 方式三：安装到 %LOCALAPPDATA%\OpenCode-PS，生成 opencode-ps 启动器并（可选）加入 PATH
+# 方式三：安装到 %LOCALAPPDATA%\OpenCode-PS，生成 topt 启动器并（可选）加入 PATH
 .\install.ps1 -AddToPath
-opencode-ps
+topt
 ```
 
 `install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.opencode-ps`，卸载用 `.\install.ps1 -Uninstall`。
@@ -90,7 +90,7 @@ notepad .\opencode.json
 
 ```powershell
 # 启动时指定（目录必须已存在）
-opencode-ps -Project C:\Users\kahnz\Downloads\Projects\新项目
+topt -Project C:\Users\kahnz\Downloads\Projects\新项目
 ```
 
 运行中：
