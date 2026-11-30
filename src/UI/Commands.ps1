@@ -114,6 +114,11 @@ function Invoke-OcSlashCommand {
     $trimmed = $Line.Trim()
     $result = @{ Handled = $false; Exit = $false; Text = $null }
     if (-not $trimmed.StartsWith('/')) { return $result }
+    if ($trimmed -eq '/') {
+        Write-OcHelp
+        $result.Handled = $true
+        return $result
+    }
 
     $space = $trimmed.IndexOf(' ')
     if ($space -lt 0) {

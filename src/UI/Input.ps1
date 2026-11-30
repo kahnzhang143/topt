@@ -5,9 +5,12 @@ $script:OriginalHistoryPath = $null
 $script:OriginalTabExpansion2 = $null
 $script:GlobalTabExpansionDefined = $false
 $script:SlashHandlerBound = $false
+$script:TabHandlerBound = $false
+$script:OriginalTabFunction = 'TabCompleteNext'
 
 function Initialize-OcInput {
     if ($env:OPENCODE_PS_NO_PSREADLINE -eq '1') {
+        Write-OcWarning 'PSReadLine is disabled by OPENCODE_PS_NO_PSREADLINE; slash hints and Tab completion are unavailable.'
         Write-OcLog -Level 'INFO' -Message 'PSReadLine disabled by OPENCODE_PS_NO_PSREADLINE'
         return
     }
@@ -60,6 +63,65 @@ function Initialize-OcInput {
     }
 
     try {
+        $existingTab = @(Get-PSReadLineKeyHandler -Bound | Where-Object { $_.Key -eq 'Tab' } | Select-Object -First 1)
+        if ($existingTab.Count -gt 0 -and $existingTab[0].Function) {
+            $script:OriginalTabFunction = [string]$existingTab[0].Function
+        }
+    }
+    catch { }
+
+    try {
+        Set-PSReadLineKeyHandler -Chord Tab -ScriptBlock {
+            param($key, $arg)
+
+            $line = ''
+            $cursor = 0
+            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+
+            $before = ''
+            if ($null -ne $line -and $cursor -gt 0) {
+                $before = $line.Substring(0, [Math]::Min($cursor, $line.Length))
+            }
+
+            $trimmed = $before.TrimStart()
+            $start = Get-OcTokenStart -Line $line -Cursor $cursor
+            $token = ''
+            if ($cursor -gt $start) {
+                $token = $line.Substring($start, $cursor - $start)
+            }
+
+            if ($trimmed.StartsWith('/') -or $token.StartsWith('@')) {
+                $results = @(Get-OcTabCompletion -Line $line -Cursor $cursor)
+                if ($results.Count -eq 0) { return }
+
+                $length = [Math]::Max(0, $cursor - $start)
+
+                if ($results.Count -eq 1) {
+                    [Microsoft.PowerShell.PSConsoleReadLine]::Replace($start, $length, [string]$results[0].CompletionText)
+                    return
+                }
+
+                $texts = @($results | ForEach-Object { [string]$_.CompletionText })
+                $prefix = Get-OcCommonPrefix -Values $texts
+                $currentToken = ''
+                if ($length -gt 0) { $currentToken = $line.Substring($start, $length) }
+                if ($prefix.Length -gt $currentToken.Length) {
+                    [Microsoft.PowerShell.PSConsoleReadLine]::Replace($start, $length, $prefix)
+                }
+
+                Write-OcSlashHints -Results $results
+                return
+            }
+
+            [Microsoft.PowerShell.PSConsoleReadLine]::TabCompleteNext($key, $arg)
+        }
+        $script:TabHandlerBound = $true
+    }
+    catch {
+        Write-OcLog -Level 'WARN' -Message "Tab handler setup failed: $($_.Exception.Message)"
+    }
+
+    try {
         Set-PSReadLineKeyHandler -Chord '/' -ScriptBlock {
             param($key, $arg)
 
@@ -76,10 +138,10 @@ function Initialize-OcInput {
 
             if ([string]::IsNullOrWhiteSpace($before)) {
                 try {
-                    [Microsoft.PowerShell.PSConsoleReadLine]::MenuComplete($key, $arg)
+                    Write-OcSlashHints
                 }
                 catch {
-                    Write-OcLog -Level 'WARN' -Message "Slash menu failed: $($_.Exception.Message)"
+                    Write-OcLog -Level 'WARN' -Message "Slash hints failed: $($_.Exception.Message)"
                 }
             }
         }
@@ -109,6 +171,12 @@ function Restore-OcInput {
         Remove-Variable -Name OcTabCompleter -Scope Global -ErrorAction SilentlyContinue
         Remove-Variable -Name OcOriginalTabExpansion2 -Scope Global -ErrorAction SilentlyContinue
         $script:GlobalTabExpansionDefined = $false
+    }
+    if ($script:TabHandlerBound) {
+        $restoreFunction = $script:OriginalTabFunction
+        if (-not $restoreFunction -or $restoreFunction -match '<') { $restoreFunction = 'TabCompleteNext' }
+        try { Set-PSReadLineKeyHandler -Chord Tab -Function $restoreFunction } catch { }
+        $script:TabHandlerBound = $false
     }
     if ($script:SlashHandlerBound) {
         try { Set-PSReadLineKeyHandler -Chord '/' -Function SelfInsert } catch { }
@@ -230,6 +298,78 @@ function New-OcCompletionResult {
     )
 
     return New-Object System.Management.Automation.CompletionResult($Text, $Display, $Type, $ToolTip)
+}
+
+function Get-OcTokenStart {
+    param([string]$Line, [int]$Cursor)
+
+    if (-not $Line -or $Cursor -le 0) { return 0 }
+    $limit = [Math]::Min($Cursor, $Line.Length)
+    $start = 0
+    for ($index = $limit - 1; $index -ge 0; $index--) {
+        if ([char]::IsWhiteSpace($Line[$index])) {
+            $start = $index + 1
+            break
+        }
+    }
+    return $start
+}
+
+function Get-OcCommonPrefix {
+    param([string[]]$Values)
+
+    if (-not $Values -or $Values.Count -eq 0) { return '' }
+    $prefix = [string]$Values[0]
+    foreach ($value in $Values) {
+        $text = [string]$value
+        $limit = [Math]::Min($prefix.Length, $text.Length)
+        $index = 0
+        while ($index -lt $limit -and $prefix[$index] -eq $text[$index]) { $index++ }
+        $prefix = $prefix.Substring(0, $index)
+        if (-not $prefix) { break }
+    }
+    return $prefix
+}
+
+function Write-OcSlashHints {
+    param($Results = $null)
+
+    if ($null -ne $Results -and @($Results).Count -gt 0) {
+        $items = @($Results | Select-Object -First 20)
+        Write-OcBlankLine
+        Write-OcColorLine -Text '  Completions' -Color 'accent' -Bold
+        foreach ($item in $items) {
+            $text = [string]$item.CompletionText.Trim()
+            $tip = [string]$item.ToolTip
+            if ($tip -and $tip -ne $text) {
+                Write-OcColor -Text ('  ' + $text.PadRight(28)) -Color 'prompt'
+                Write-OcColorLine -Text $tip -Color 'muted'
+            }
+            else {
+                Write-OcColorLine -Text ('  ' + $text) -Color 'muted'
+            }
+        }
+        if (@($Results).Count -gt 20) {
+            Write-OcColorLine -Text '  ... more matches' -Color 'border'
+        }
+        return
+    }
+
+    $commands = @(Get-OcSlashCommandList)
+    if ($commands.Count -eq 0) { return }
+
+    Write-OcBlankLine
+    Write-OcColorLine -Text '  Commands' -Color 'accent' -Bold
+    $columns = 4
+    $width = 18
+    for ($index = 0; $index -lt $commands.Count; $index += $columns) {
+        $cells = @()
+        for ($offset = 0; $offset -lt $columns -and ($index + $offset) -lt $commands.Count; $offset++) {
+            $cells += ([string]$commands[$index + $offset].name).PadRight($width)
+        }
+        Write-OcColorLine -Text ('  ' + ($cells -join '')) -Color 'muted'
+    }
+    Write-OcColorLine -Text '  Type a command or press Tab to narrow.' -Color 'border'
 }
 
 function Get-OcTabCompletion {

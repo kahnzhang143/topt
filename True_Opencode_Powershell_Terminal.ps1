@@ -68,7 +68,7 @@ Interactive commands:
   !command        Run a PowerShell command directly
   @path           Attach a file to your message
   Ctrl+Enter      Insert a new line
-  /               Open the command menu at an empty prompt
+  /               List commands at an empty prompt
 
 Config:
   %USERPROFILE%\.opencode-ps\config.json(c)

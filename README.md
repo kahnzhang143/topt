@@ -233,7 +233,8 @@ databricks auth token --profile DEFAULT --output json
 
 - `@path/to/file`：把文件内容附加到下一条消息（支持 `@"path with space"`）
 - `!command`：直接在当前项目执行 PowerShell，不经过模型
-- 输入 `/`：自动弹出命令菜单；用方向键选择，Esc 取消
+- 输入 `/`：在提示符下方列出全部命令
+- 输入前缀后按 `Tab`：列出匹配的命令、模型、provider 或 `@文件`
 - `Tab`：补全 `/命令`、`@文件`、模型名、provider、agent、skill
 - `Ctrl+Enter`：换行；行尾 `\` 也可续行
 - `Ctrl+C`：取消当前请求（在支持的宿主中）
@@ -510,7 +511,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | Databricks 认证失败 | `databricks auth login --host ... --profile ...`，或设置 `DATABRICKS_TOKEN` |
 | Databricks 没有模型 | workspace 中没有 ready 的 chat endpoint，或 token 无权读取 serving endpoints |
 | 中文输出乱码 | 使用 Windows Terminal；脚本本身保持 ASCII，控制台设为 UTF-8 |
-| PSReadLine 补全异常 | 设置 `$env:OPENCODE_PS_NO_PSREADLINE=1` 后启动，降级为 `Read-Host` |
+| PSReadLine 补全/斜杠提示不生效 | 确认使用控制台宿主，且没有设置 `$env:OPENCODE_PS_NO_PSREADLINE=1`；该变量会禁用 PSReadLine |
 | MCP 启动失败 | 检查 command 是否在 PATH、`/mcp restart <name>`、`-DebugLog` 查看日志 |
 | 想看日志 | `.\True_Opencode_Powershell_Terminal.ps1 -DebugLog`，日志在 `%USERPROFILE%\.opencode-ps\logs\` |
 
