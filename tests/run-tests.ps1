@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
     'Util', 'Config', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
-    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Agent'
+    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent'
 )
 foreach ($name in $coreOrder) {
     $file = Join-Path $root "src\Core\$name.ps1"
@@ -527,6 +527,49 @@ Run-Test 'lint: syntax check and edit hints' {
 
     $lintTool = Get-OcTool -Name 'lint'
     Assert-True ($null -ne $lintTool)
+}
+
+Run-Test 'workspace: index, create, switch and list' {
+    $project = New-OcTestProject 'workspace-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $script:PermissionAlways = @{}
+    Initialize-OcTools
+
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+
+    $target = Join-Path $env:OPENCODE_PS_HOME 'workspace-new'
+    [void](Add-OcWorkspaceIndexEntry -Path $project)
+    $entries = @(Get-OcWorkspaceIndex)
+    Assert-True (@($entries | Where-Object { $_.path -eq $project }).Count -eq 1)
+
+    try {
+        $switched = Switch-OcWorkspace -Path $target -Create
+        Assert-Equal $target $switched
+        Assert-Equal $target (Get-OcProjectRoot)
+        Assert-True (Test-Path -LiteralPath $target)
+        Assert-True ($null -ne (Get-OcSession))
+
+        Invoke-OcWorkspaceCommand -Arguments 'list'
+        Invoke-OcWorkspaceCommand -Arguments 'current'
+        Invoke-OcWorkspaceCommand -Arguments ''
+
+        $index = @(Get-OcWorkspaceIndex)
+        $number = 0
+        for ($i = 0; $i -lt $index.Count; $i++) {
+            if ($index[$i].path -eq $project) { $number = $i + 1 }
+        }
+        Assert-True ($number -gt 0)
+        [void](Switch-OcWorkspace -Path (Resolve-OcWorkspaceReference -Reference ([string]$number)))
+        Assert-Equal $project (Get-OcProjectRoot)
+
+        Assert-Throws { Switch-OcWorkspace -Path (Join-Path $env:OPENCODE_PS_HOME 'workspace-missing') } 'Workspace not found'
+    }
+    finally {
+        if ((Get-OcProjectRoot) -ne $project) { [void](Switch-OcWorkspace -Path $project) }
+    }
 }
 
 Run-Test 'agent: parallel read-only tool calls' {

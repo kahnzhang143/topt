@@ -18,6 +18,7 @@
 | 工具 | 读、写、改、搜索、glob、PowerShell 命令、webfetch、**websearch**、**lint**、todo、子代理、skill、记忆、图片输入 |
 | 代码质量 | `lint` 工具优先 PSScriptAnalyzer，缺失时用 PS 语法解析；改完 `.ps1` 自动提示语法错误 |
 | 权限 | `allow / ask / deny` 通配符规则，编辑前 diff，命令确认，`-ReadOnly` |
+| 工作区 | `/workspace` 新建、切换、列出工作区；会话/记忆/快照按工作区隔离 |
 | 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/undo all`、`/compact` 结构化压缩 |
 | 工作流 | `/diff` 改动汇总、`/review` 评审子代理、`/commit` 生成 message 并提交 |
 | 扩展 | MCP stdio + Streamable HTTP、PowerShell 插件、SKILL.md、项目/全局记忆 |
@@ -82,6 +83,27 @@ notepad .\opencode.json
 .\True_Opencode_Powershell_Terminal.ps1 -Run "找出所有未使用的函数并给出清理建议" -Yes
 .\True_Opencode_Powershell_Terminal.ps1 -Run "解释这个项目的入口" -Json
 ```
+
+## 工作区切换
+
+工作区就是项目根目录。会话、快照、记忆、日志按工作区隔离（`%USERPROFILE%\.opencode-ps\projects\<hash>\`）。
+
+```powershell
+# 启动时指定（目录必须已存在）
+opencode-ps -Project C:\Users\kahnz\Downloads\Projects\新项目
+```
+
+运行中：
+
+| 命令 | 作用 |
+|---|---|
+| `/workspace` | 显示当前工作区、模型、会话与数据目录 |
+| `/workspace list` | 列出保存过的工作区，`*` 为当前，`[missing]` 表示目录已不在 |
+| `/workspace new ..\新项目` | 新建目录并切过去（相对路径基于当前工作区） |
+| `/workspace switch 2` 或 `/workspace 2` | 按列表编号切换 |
+| `/workspace switch C:\path\to\dir` | 按路径切换 |
+
+切换时会先保存旧会话、停掉旧工作区的 MCP 连接，然后重新加载配置、会话、工具表、插件、技能与自定义命令；新工作区没有历史会话时会自动新建一个。索引存在 `%USERPROFILE%\.opencode-ps\workspaces.json`，最多保留 30 条。
 
 ## Provider 配置
 
@@ -224,6 +246,7 @@ databricks auth token --profile DEFAULT --output json
 | `/models [refresh]` | 列出模型；刷新动态发现 |
 | `/connect [provider]` | 交互式向导：选择/新建 provider、baseURL、密钥、模型 |
 | `/agent [build\|plan\|explore]` | 切换 agent |
+| `/workspace [new\|switch\|list\|current] <path\|number>` | 查看、新建、切换或列出工作区 |
 | `/new` | 新会话 |
 | `/sessions` | 列出并恢复会话 |
 | `/compact` | 手动压缩上下文 |

@@ -7,6 +7,7 @@ function Get-OcSlashCommandList {
         @{ name = '/models'; description = 'List models; add refresh to discover' },
         @{ name = '/connect'; description = 'Interactive provider wizard' },
         @{ name = '/agent'; description = 'Switch build, plan or explore agent' },
+        @{ name = '/workspace'; description = 'Show, create, switch or list workspaces' },
         @{ name = '/new'; description = 'Start a new session' },
         @{ name = '/sessions'; description = 'List and resume sessions' },
         @{ name = '/compact'; description = 'Compact the conversation context' },
@@ -410,6 +411,15 @@ function Invoke-OcSlashCommand {
             }
             else {
                 Write-OcError "Unknown agent: $arguments"
+            }
+            $result.Handled = $true
+        }
+        '/workspace' {
+            try {
+                Invoke-OcWorkspaceCommand -Arguments $arguments
+            }
+            catch {
+                Write-OcError $_.Exception.Message
             }
             $result.Handled = $true
         }

@@ -20,6 +20,7 @@ $coreOrder = @(
     'Skill',
     'CustomCommand',
     'Memory',
+    'Workspace',
     'Agent'
 )
 
