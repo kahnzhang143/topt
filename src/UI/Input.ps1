@@ -110,6 +110,7 @@ function Initialize-OcInput {
                 }
 
                 Write-OcSlashHints -Results $results
+                Invoke-OcPromptRedraw
                 return
             }
 
@@ -139,6 +140,7 @@ function Initialize-OcInput {
             if ([string]::IsNullOrWhiteSpace($before)) {
                 try {
                     Write-OcSlashHints
+                    Invoke-OcPromptRedraw
                 }
                 catch {
                     Write-OcLog -Level 'WARN' -Message "Slash hints failed: $($_.Exception.Message)"
@@ -185,6 +187,39 @@ function Restore-OcInput {
     $script:InputReady = $false
 }
 
+function Invoke-OcPromptRedraw {
+    $promptText = $script:ActivePrompt
+    if (-not $promptText) { $promptText = '> ' }
+
+    $original = $null
+    try {
+        $original = Get-Item -Path function:global:prompt -ErrorAction SilentlyContinue
+    }
+    catch {
+        $original = $null
+    }
+
+    try {
+        # InvokePrompt redraws through the global prompt function, which would
+        # show the PowerShell prompt instead of the topt one.
+        $replacement = [scriptblock]::Create("'" + $promptText.Replace("'", "''") + "'")
+        Set-Item -Path function:global:prompt -Value $replacement -Force
+        [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt()
+    }
+    catch { }
+    finally {
+        try {
+            if ($null -ne $original) {
+                Set-Item -Path function:global:prompt -Value $original.ScriptBlock -Force
+            }
+            else {
+                Remove-Item -Path function:global:prompt -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch { }
+    }
+}
+
 function Read-OcUserInput {
     param([string]$Prompt = '>')
 
@@ -192,7 +227,8 @@ function Read-OcUserInput {
         return (Read-Host -Prompt $Prompt)
     }
 
-    Write-OcColor -Text ($Prompt + ' ') -Color 'prompt' -Bold
+    $script:ActivePrompt = $Prompt + ' '
+    Write-OcColor -Text $script:ActivePrompt -Color 'prompt' -Bold
     try {
         $line = [Microsoft.PowerShell.PSConsoleReadLine]::ReadLine($Host.Runspace, $ExecutionContext)
     }
