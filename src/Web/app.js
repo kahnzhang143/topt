@@ -14,7 +14,14 @@
   var projectName = document.getElementById("project-name");
   var toolCount = document.getElementById("tool-count");
   var modeName = document.getElementById("mode-name");
-  var themeToggle = document.getElementById("theme-toggle");
+  var settingsBtn = document.getElementById("settings-btn");
+  var settingsModal = document.getElementById("settings-modal");
+  var settingModel = document.getElementById("setting-model");
+  var settingAgent = document.getElementById("setting-agent");
+  var settingLanguage = document.getElementById("setting-language");
+  var settingTheme = document.getElementById("setting-theme");
+  var settingMode = document.getElementById("setting-mode");
+  var settingsSave = document.getElementById("settings-save");
   var newSessionBtn = document.getElementById("new-session");
 
   var state = {
@@ -393,6 +400,77 @@
       .catch(function () { });
   }
 
+  function postJson(url, body) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    }).then(function (res) { return res.json(); });
+  }
+
+  function openSettings() {
+    fetch("/api/settings")
+      .then(function (res) { return res.json(); })
+      .then(function (info) {
+        settingModel.innerHTML = "";
+        var models = info.models || [];
+        var hasCurrent = false;
+        models.forEach(function (item) {
+          var option = document.createElement("option");
+          option.value = item.display;
+          option.textContent = item.display + (item.context ? "  ctx=" + item.context : "");
+          if (item.display === info.model) { option.selected = true; hasCurrent = true; }
+          settingModel.appendChild(option);
+        });
+        if (!hasCurrent && info.model) {
+          var extra = document.createElement("option");
+          extra.value = info.model;
+          extra.textContent = info.model;
+          extra.selected = true;
+          settingModel.insertBefore(extra, settingModel.firstChild);
+        }
+
+        settingAgent.innerHTML = "";
+        (info.agents || []).forEach(function (agent) {
+          var option = document.createElement("option");
+          option.value = agent;
+          option.textContent = agent;
+          if (agent === info.agent) { option.selected = true; }
+          settingAgent.appendChild(option);
+        });
+
+        settingLanguage.value = info.language || "zh";
+        settingTheme.value = document.documentElement.getAttribute("data-theme") || "dark";
+        settingMode.textContent = info.readOnly ? "只读" : "读写";
+        settingsModal.classList.remove("hidden");
+      })
+      .catch(function () {
+        settingsModal.classList.remove("hidden");
+      });
+  }
+
+  function closeSettings() {
+    settingsModal.classList.add("hidden");
+  }
+
+  function saveSettings() {
+    var tasks = [];
+    if (settingModel.value) { tasks.push(postJson("/api/model", { model: settingModel.value })); }
+    if (settingAgent.value) { tasks.push(postJson("/api/agent", { agent: settingAgent.value })); }
+    if (settingLanguage.value) { tasks.push(postJson("/api/language", { language: settingLanguage.value })); }
+
+    applyTheme(settingTheme.value);
+
+    Promise.all(tasks)
+      .then(function () {
+        closeSettings();
+        refreshState();
+      })
+      .catch(function () {
+        closeSettings();
+      });
+  }
+
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     try { localStorage.setItem("topt-theme", theme); } catch (err) { }
@@ -421,9 +499,10 @@
   sendBtn.addEventListener("click", send);
   cancelBtn.addEventListener("click", cancel);
   newSessionBtn.addEventListener("click", newSession);
-  themeToggle.addEventListener("click", function () {
-    var current = document.documentElement.getAttribute("data-theme") || "dark";
-    applyTheme(current === "dark" ? "light" : "dark");
+  settingsBtn.addEventListener("click", openSettings);
+  settingsSave.addEventListener("click", saveSettings);
+  settingsModal.addEventListener("click", function (event) {
+    if (event.target.closest("[data-close]")) { closeSettings(); }
   });
 
   try {

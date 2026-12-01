@@ -103,17 +103,20 @@ function Start-OcWebTurn {
     $sessionId = [string]$State.SessionId
     $readOnly = [bool]$State.ReadOnly
     $queue = $State.Events
+    $agentName = [string]$State.AgentName
+    if (-not $agentName) { $agentName = 'build' }
 
     $State.Busy = $true
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $Queue, $ReadOnly, $State)
+            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $Queue, $ReadOnly, $State, $AgentName)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
             Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
-            [void](Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId })
+            [void](Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName })
+            $script:CurrentAgent = $AgentName
             Set-OcEventSink -Sink ({ param($event) $Queue.Enqueue($event) }.GetNewClosure())
 
             try {
@@ -126,7 +129,7 @@ function Start-OcWebTurn {
                 $Queue.Enqueue(@{ type = 'done'; at = (Get-OcNowIso) })
                 $State.Busy = $false
             }
-        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State)
+        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State).AddArgument($agentName)
 
     $State.TurnPowerShell = $powerShell
     $State.TurnHandle = $powerShell.BeginInvoke()
@@ -202,7 +205,7 @@ function Invoke-OcWebRequest {
         Send-OcWebJson -Context $Context -Object @{
             project  = (Get-OcProjectRoot)
             model    = $modelDisplay
-            agent    = $script:CurrentAgent
+            agent    = $State.AgentName
             readOnly = [bool]$State.ReadOnly
             busy     = [bool]$State.Busy
             tools    = @(Get-OcToolNames).Count
@@ -276,6 +279,85 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'GET' -and $path -eq '/api/settings') {
+        $config = Get-OcConfig
+
+        $models = @()
+        try {
+            foreach ($item in @(Get-OcAvailableModels)) {
+                $models += @{ display = $item.display; name = $item.name; context = $item.context }
+            }
+        }
+        catch { }
+
+        $agents = @()
+        if ($config.agents) { $agents = @($config.agents.Keys | Sort-Object) }
+
+        $currentModel = $null
+        try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
+
+        Send-OcWebJson -Context $Context -Object @{
+            model    = $currentModel
+            language = (Get-OcLanguage)
+            theme    = $config.ui.theme
+            agent    = $State.AgentName
+            agents   = $agents
+            models   = $models
+            readOnly = [bool]$State.ReadOnly
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/model') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $reference = [string]$body.model
+        if (-not $reference) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'model is required' } -StatusCode 400
+            return
+        }
+        try {
+            $model = Resolve-OcModel -Reference $reference
+            $script:Config.model = $model.display
+            [void](Save-OcUserConfig -Patch @{ model = $model.display })
+            if ($script:Session) {
+                $script:Session.model = $model.display
+                Save-OcSession
+            }
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; model = $model.display }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/agent') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $agent = [string]$body.agent
+        $config = Get-OcConfig
+        if (-not $agent -or -not $config.agents.ContainsKey($agent)) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'unknown agent' } -StatusCode 400
+            return
+        }
+        $State.AgentName = $agent
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; agent = $agent }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/language') {
+        $body = Read-OcWebJsonBody -Context $Context
+        try {
+            $language = ConvertTo-OcLanguageCode -Language ([string]$body.language)
+            $script:Config.ui.language = $language
+            [void](Save-OcUserConfig -Patch @{ ui = @{ language = $language } })
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; language = $language }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
     Send-OcWebResponse -Context $Context -StatusCode 404 -ContentType 'text/plain; charset=utf-8' -Body 'not found'
 }
 
@@ -288,6 +370,7 @@ function Start-OcWebServer {
     $state = @{
         Project        = $projectRoot
         SessionId      = $(if ($session) { $session.id } else { $null })
+        AgentName      = $script:CurrentAgent
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
         Events         = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
         Busy           = $false

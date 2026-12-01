@@ -23,7 +23,7 @@
         <div class="meta-line"><span>工作区</span><b id="project-name" title="">-</b></div>
         <div class="meta-line"><span>工具</span><b id="tool-count">-</b></div>
         <div class="meta-line"><span>模式</span><b id="mode-name">-</b></div>
-        <button id="theme-toggle" class="btn ghost">切换主题</button>
+        <button id="settings-btn" class="btn ghost">设置</button>
       </div>
     </aside>
 
@@ -49,6 +49,47 @@
         <button id="send" class="btn primary">发送</button>
       </footer>
     </main>
+  </div>
+
+  <div class="modal hidden" id="settings-modal">
+    <div class="modal-backdrop" data-close="1"></div>
+    <div class="modal-panel">
+      <div class="modal-head">
+        <span class="modal-title">设置</span>
+        <button class="btn ghost" data-close="1">关闭</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span class="field-label">模型</span>
+          <select id="setting-model" class="select"></select>
+        </label>
+        <label class="field">
+          <span class="field-label">Agent</span>
+          <select id="setting-agent" class="select"></select>
+        </label>
+        <label class="field">
+          <span class="field-label">界面语言</span>
+          <select id="setting-language" class="select">
+            <option value="zh">中文</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">主题</span>
+          <select id="setting-theme" class="select">
+            <option value="dark">深色</option>
+            <option value="light">浅色</option>
+          </select>
+        </label>
+        <div class="field">
+          <span class="field-label">权限模式</span>
+          <b id="setting-mode">读写</b>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="settings-save" class="btn primary">应用</button>
+      </div>
+    </div>
   </div>
 
   <script src="/app.js"></script>
