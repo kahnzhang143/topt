@@ -206,37 +206,59 @@ function Invoke-OcRepl {
     return 0
 }
 
+function Initialize-OcConsoleCancelHook {
+    if ('ToptConsoleCancel' -as [type]) { return $true }
+
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Threading;
+
+public static class ToptConsoleCancel
+{
+    private static CancellationTokenSource _source;
+
+    public static void Attach(CancellationTokenSource source)
+    {
+        Detach();
+        _source = source;
+        Console.CancelKeyPress += OnCancelKeyPress;
+    }
+
+    public static void Detach()
+    {
+        Console.CancelKeyPress -= OnCancelKeyPress;
+        _source = null;
+    }
+
+    private static void OnCancelKeyPress(object sender, ConsoleCancelEventArgs args)
+    {
+        args.Cancel = true;
+        var source = _source;
+        if (source == null) { return; }
+        try { source.Cancel(); } catch { }
+    }
+}
+'@ -ErrorAction Stop
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Start-OcCancelWatcher {
     param([System.Threading.CancellationTokenSource]$CancellationSource)
 
-    $powerShell = $null
+    # Ctrl+C comes from a .NET handler instead of a background ReadKey poller:
+    # polling raced with PSReadLine and could block Stop() forever, which left
+    # the REPL stuck after a while.
+    if (-not (Initialize-OcConsoleCancelHook)) { return $null }
     try {
-        $powerShell = [powershell]::Create()
-        [void]$powerShell.AddScript({
-                param($cts)
-                try {
-                    while (-not $cts.IsCancellationRequested) {
-                        if ([Console]::KeyAvailable) {
-                            $key = [Console]::ReadKey($true)
-                            if ($key.Key -eq [System.ConsoleKey]::C -and
-                                (($key.Modifiers -band [System.ConsoleModifiers]::Control) -ne 0)) {
-                                $cts.Cancel()
-                                break
-                            }
-                        }
-                        else {
-                            [System.Threading.Thread]::Sleep(40)
-                        }
-                    }
-                }
-                catch { }
-            })
-        [void]$powerShell.AddArgument($CancellationSource)
-        $handle = $powerShell.BeginInvoke()
-        return @{ PowerShell = $powerShell; Handle = $handle }
+        [ToptConsoleCancel]::Attach($CancellationSource)
+        return @{ Attached = $true }
     }
     catch {
-        if ($powerShell) { try { $powerShell.Dispose() } catch { } }
         return $null
     }
 }
@@ -245,8 +267,7 @@ function Stop-OcCancelWatcher {
     param($Watcher)
 
     if ($null -eq $Watcher) { return }
-    try { $Watcher.PowerShell.Stop() } catch { }
-    try { $Watcher.PowerShell.Dispose() } catch { }
+    try { [ToptConsoleCancel]::Detach() } catch { }
 }
 
 function Invoke-OcAgentTurn {
@@ -345,7 +366,10 @@ function Invoke-OcAgentTurn {
             if (-not $Quiet) {
                 try {
                     $originalTreatControlC = [Console]::TreatControlCAsInput
-                    [Console]::TreatControlCAsInput = $true
+                    # Keep Ctrl+C as a console signal so CancelKeyPress fires.
+                    # With TreatControlCAsInput=true the key was swallowed by a
+                    # background poller that could block PSReadLine.
+                    [Console]::TreatControlCAsInput = $false
                     $requestWatcher = Start-OcCancelWatcher -CancellationSource $cancelSource
                     if ($null -eq $requestWatcher) {
                         [Console]::TreatControlCAsInput = $originalTreatControlC
