@@ -1,28 +1,49 @@
 (function () {
   "use strict";
 
-  var messagesEl = document.getElementById("messages");
-  var emptyEl = document.getElementById("empty");
-  var inputEl = document.getElementById("input");
-  var sendBtn = document.getElementById("send");
-  var cancelBtn = document.getElementById("cancel");
-  var connDot = document.getElementById("conn-dot");
-  var connText = document.getElementById("conn-text");
-  var sessionTitle = document.getElementById("session-title");
-  var sessionList = document.getElementById("session-list");
-  var modelName = document.getElementById("model-name");
-  var projectName = document.getElementById("project-name");
-  var toolCount = document.getElementById("tool-count");
-  var modeName = document.getElementById("mode-name");
-  var settingsBtn = document.getElementById("settings-btn");
-  var settingsModal = document.getElementById("settings-modal");
-  var settingModel = document.getElementById("setting-model");
-  var settingAgent = document.getElementById("setting-agent");
-  var settingLanguage = document.getElementById("setting-language");
-  var settingTheme = document.getElementById("setting-theme");
-  var settingMode = document.getElementById("setting-mode");
-  var settingsSave = document.getElementById("settings-save");
-  var newSessionBtn = document.getElementById("new-session");
+  var $ = function (id) { return document.getElementById(id); };
+
+  var messagesEl = $("messages");
+  var emptyEl = $("empty");
+  var inputEl = $("input");
+  var sendBtn = $("send");
+  var cancelBtn = $("cancel");
+  var connDot = $("conn-dot");
+  var connText = $("conn-text");
+  var sessionTitle = $("session-title");
+  var sessionList = $("session-list");
+  var modelName = $("model-name");
+  var agentName = $("agent-name");
+  var projectName = $("project-name");
+  var settingsBtn = $("settings-btn");
+  var settingsModal = $("settings-drawer");
+  var settingModel = $("setting-model");
+  var settingAgent = $("setting-agent");
+  var settingLanguage = $("setting-language");
+  var settingTheme = $("setting-theme");
+  var settingMode = $("setting-mode");
+  var settingsSave = $("settings-save");
+  var activity = $("activity");
+  var activityText = $("activity-text");
+  var scrollBottomBtn = $("scroll-bottom");
+  var newSessionBtn = $("new-session");
+
+  var memorySearch = $("memory-search");
+  var memorySearchBtn = $("memory-search-btn");
+  var memoryList = $("memory-list");
+  var memoryTitle = $("memory-title");
+  var memoryContent = $("memory-content");
+  var memoryAdd = $("memory-add");
+  var skillList = $("skill-list");
+  var skillDetail = $("skill-detail");
+  var mcpList = $("mcp-list");
+
+  var TOOL_ICONS = {
+    read: "R", write: "W", edit: "E", bash: "$", grep: "G", glob: "F",
+    list: "L", webfetch: "U", websearch: "S", lint: "!", git: "G",
+    patch: "P", task: "T", tasks: "T", todowrite: "o", todoread: "o",
+    skill: "K", memory: "M", question: "?"
+  };
 
   var state = {
     busy: false,
@@ -31,8 +52,11 @@
     reasoning: null,
     pendingTools: [],
     renderQueued: false,
-    connected: false
+    connected: false,
+    lastActivity: ""
   };
+
+  /* ---------------- helpers ---------------- */
 
   function escapeHtml(text) {
     return String(text).replace(/[&<>"']/g, function (ch) {
@@ -82,15 +106,39 @@
     return src;
   }
 
-  function scrollIfNearBottom() {
+  function scrollIfNearBottom(force) {
     if (!messagesEl) { return; }
     var gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-    if (gap < 160) { messagesEl.scrollTop = messagesEl.scrollHeight; }
+    if (force || gap < 180) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
   }
 
   function ensureEmptyHidden() {
-    if (emptyEl && emptyEl.parentNode) { emptyEl.parentNode.removeChild(emptyEl); emptyEl = null; }
+    if (emptyEl && emptyEl.parentNode) {
+      emptyEl.parentNode.removeChild(emptyEl);
+      emptyEl = null;
+    }
   }
+
+  function setActivity(text) {
+    state.lastActivity = text || "";
+    if (!text) {
+      activity.classList.add("hidden");
+      return;
+    }
+    activityText.textContent = text;
+    activity.classList.remove("hidden");
+  }
+
+  function clearTyping() {
+    var nodes = document.querySelectorAll(".md.typing");
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].classList.remove("typing");
+    }
+  }
+
+  /* ---------------- messages ---------------- */
 
   function appendUser(text) {
     ensureEmptyHidden();
@@ -113,15 +161,19 @@
 
   function startAssistant() {
     ensureEmptyHidden();
+    clearTyping();
     var wrap = document.createElement("div");
     wrap.className = "msg assistant";
     var bubble = document.createElement("div");
     bubble.className = "bubble";
     var role = document.createElement("div");
     role.className = "role";
-    role.textContent = "topt";
+    var dot = document.createElement("span");
+    dot.className = "role-dot";
+    role.appendChild(dot);
+    role.appendChild(document.createTextNode("topt"));
     var body = document.createElement("div");
-    body.className = "md typing";
+    body.className = "md";
     bubble.appendChild(role);
     bubble.appendChild(body);
     wrap.appendChild(bubble);
@@ -156,13 +208,14 @@
     if (!state.reasoning) {
       var details = document.createElement("details");
       details.className = "reasoning";
+      details.open = true;
       var summary = document.createElement("summary");
-      summary.textContent = "思考过程";
+      summary.innerHTML = '<span class="reason-dot"></span>思考过程';
       var pre = document.createElement("pre");
       details.appendChild(summary);
       details.appendChild(pre);
       state.current.parentNode.parentNode.insertBefore(details, state.current.parentNode);
-      state.reasoning = { pre: pre, text: "" };
+      state.reasoning = { el: details, pre: pre, text: "" };
     }
     state.reasoning.text += chunk;
     state.reasoning.pre.textContent = state.reasoning.text;
@@ -177,16 +230,21 @@
     var summary = document.createElement("summary");
     var icon = document.createElement("span");
     icon.className = "tool-icon";
-    icon.textContent = ">";
+    icon.textContent = TOOL_ICONS[name] || "•";
     var label = document.createElement("span");
     label.className = "tool-name";
     label.textContent = name || "tool";
     var argsEl = document.createElement("span");
     argsEl.className = "tool-args";
-    argsEl.textContent = String(args || "").replace(/\s+/g, " ").slice(0, 160);
+    argsEl.textContent = String(args || "").replace(/\s+/g, " ").slice(0, 140);
+    var status = document.createElement("span");
+    status.className = "tool-status";
+    status.innerHTML = '<span class="dot-mini"></span>';
+
     summary.appendChild(icon);
     summary.appendChild(label);
     summary.appendChild(argsEl);
+    summary.appendChild(status);
 
     var body = document.createElement("div");
     body.className = "tool-body";
@@ -197,7 +255,7 @@
     details.appendChild(summary);
     details.appendChild(body);
     state.current.parentNode.parentNode.appendChild(details);
-    state.pendingTools.push({ name: name, el: details, pre: pre });
+    state.pendingTools.push({ name: name, el: details, pre: pre, status: status, startedAt: Date.now() });
     scrollIfNearBottom();
   }
 
@@ -208,7 +266,12 @@
     }
     if (!entry && state.pendingTools.length) { entry = state.pendingTools[0]; }
     if (!entry) { return; }
+
+    var elapsed = ((Date.now() - entry.startedAt) / 1000).toFixed(1) + "s";
+    var failed = String(text || "").toLowerCase().indexOf("error") === 0;
     entry.el.classList.remove("running");
+    entry.el.classList.add(failed ? "failed" : "done");
+    entry.status.innerHTML = '<span class="dot-mini"></span>' + elapsed;
     entry.pre.textContent = text || "(no output)";
     state.pendingTools = state.pendingTools.filter(function (item) { return item !== entry; });
     scrollIfNearBottom();
@@ -217,8 +280,7 @@
   function showError(message) {
     if (!state.current) { startAssistant(); }
     var box = document.createElement("div");
-    box.className = "tool";
-    box.style.borderColor = "var(--danger)";
+    box.className = "tool failed";
     var summary = document.createElement("summary");
     summary.textContent = "错误：" + (message || "未知错误");
     box.appendChild(summary);
@@ -233,8 +295,10 @@
       cancelBtn.classList.remove("hidden");
     } else {
       cancelBtn.classList.add("hidden");
+      setActivity(null);
+      clearTyping();
     }
-    if (state.current) { state.current.classList.toggle("typing", busy); }
+    if (busy && state.current) { state.current.classList.add("typing"); }
   }
 
   function finishTurn() {
@@ -251,15 +315,19 @@
     switch (evt.type) {
       case "text":
         appendAssistantText(String(evt.text || ""));
+        setActivity("生成中…");
         break;
       case "reasoning":
         appendReasoning(String(evt.text || ""));
+        setActivity("思考中…");
         break;
       case "tool":
         addToolCard(evt.name, evt.arguments);
+        setActivity("调用 " + (evt.name || "工具") + "…");
         break;
       case "tool_result":
         finishToolCard(evt.name, evt.text);
+        setActivity("思考中…");
         break;
       case "error":
         showError(evt.message);
@@ -297,6 +365,8 @@
     };
   }
 
+  /* ---------------- sidebar ---------------- */
+
   function renderSessions(sessions, currentId) {
     sessionList.innerHTML = "";
     (sessions || []).forEach(function (item) {
@@ -314,10 +384,9 @@
       .then(function (res) { return res.json(); })
       .then(function (info) {
         modelName.textContent = info.model || "未配置";
+        agentName.textContent = info.agent || "-";
         projectName.textContent = (info.project || "").split("\\").pop() || info.project || "-";
         projectName.title = info.project || "";
-        toolCount.textContent = String(info.tools || 0);
-        modeName.textContent = info.readOnly ? "只读" : "读写";
         if (info.session) {
           sessionTitle.textContent = info.session.title || info.session.id;
           renderSessions(info.sessions, info.session.id);
@@ -354,6 +423,8 @@
       .catch(function () { });
   }
 
+  /* ---------------- composer ---------------- */
+
   function autoResize() {
     inputEl.style.height = "auto";
     inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + "px";
@@ -367,6 +438,7 @@
     appendUser(text);
     startAssistant();
     setBusy(true);
+    setActivity("已发送，等待响应…");
     fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -400,6 +472,8 @@
       .catch(function () { });
   }
 
+  /* ---------------- settings drawer ---------------- */
+
   function postJson(url, body) {
     return fetch(url, {
       method: "POST",
@@ -408,7 +482,7 @@
     }).then(function (res) { return res.json(); });
   }
 
-  function openSettings() {
+  function loadGeneral() {
     fetch("/api/settings")
       .then(function (res) { return res.json(); })
       .then(function (info) {
@@ -442,39 +516,176 @@
         settingLanguage.value = info.language || "zh";
         settingTheme.value = document.documentElement.getAttribute("data-theme") || "dark";
         settingMode.textContent = info.readOnly ? "只读" : "读写";
-        settingsModal.classList.remove("hidden");
       })
-      .catch(function () {
-        settingsModal.classList.remove("hidden");
+      .catch(function () { });
+  }
+
+  function saveGeneral() {
+    var tasks = [];
+    if (settingModel.value) { tasks.push(postJson("/api/model", { model: settingModel.value })); }
+    if (settingAgent.value) { tasks.push(postJson("/api/agent", { agent: settingAgent.value })); }
+    if (settingLanguage.value) { tasks.push(postJson("/api/language", { language: settingLanguage.value })); }
+    applyTheme(settingTheme.value);
+    Promise.all(tasks).then(function () { refreshState(); }).catch(function () { });
+  }
+
+  function renderMemory(items) {
+    memoryList.innerHTML = "";
+    if (!items || !items.length) {
+      memoryList.innerHTML = '<div class="hint">没有记忆条目</div>';
+      return;
+    }
+    items.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "item";
+      var head = document.createElement("div");
+      head.className = "item-head";
+      var title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.title || item.id;
+      var actions = document.createElement("div");
+      actions.className = "item-actions";
+      var del = document.createElement("button");
+      del.className = "btn ghost small";
+      del.textContent = "删除";
+      del.addEventListener("click", function () {
+        postJson("/api/memory/forget", { id: item.id }).then(function () { loadMemory(); });
       });
+      actions.appendChild(del);
+      head.appendChild(title);
+      head.appendChild(actions);
+      var body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = item.content || "";
+      row.appendChild(head);
+      row.appendChild(body);
+      memoryList.appendChild(row);
+    });
+  }
+
+  function loadMemory(query) {
+    var url = "/api/memory" + (query ? "?query=" + encodeURIComponent(query) : "");
+    fetch(url)
+      .then(function (res) { return res.json(); })
+      .then(function (info) { renderMemory(info.items || []); })
+      .catch(function () { });
+  }
+
+  function addMemory() {
+    var title = memoryTitle.value.trim();
+    var content = memoryContent.value.trim();
+    if (!title && !content) { return; }
+    postJson("/api/memory", { title: title || content, content: content || title }).then(function () {
+      memoryTitle.value = "";
+      memoryContent.value = "";
+      loadMemory();
+    });
+  }
+
+  function renderSkills(items) {
+    skillList.innerHTML = "";
+    skillDetail.classList.add("hidden");
+    if (!items || !items.length) {
+      skillList.innerHTML = '<div class="hint">没有可用的 Skill</div>';
+      return;
+    }
+    items.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "item";
+      var head = document.createElement("div");
+      head.className = "item-head";
+      var title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.name;
+      var view = document.createElement("button");
+      view.className = "btn ghost small";
+      view.textContent = "查看";
+      view.addEventListener("click", function () {
+        fetch("/api/skills?name=" + encodeURIComponent(item.name))
+          .then(function (res) { return res.json(); })
+          .then(function (info) {
+            skillDetail.textContent = info.content || "(no content)";
+            skillDetail.classList.remove("hidden");
+          });
+      });
+      head.appendChild(title);
+      head.appendChild(view);
+      var body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = item.description || "";
+      row.appendChild(head);
+      row.appendChild(body);
+      skillList.appendChild(row);
+    });
+  }
+
+  function loadSkills() {
+    fetch("/api/skills")
+      .then(function (res) { return res.json(); })
+      .then(function (info) { renderSkills(info.items || []); })
+      .catch(function () { });
+  }
+
+  function renderMcp(items) {
+    mcpList.innerHTML = "";
+    if (!items || !items.length) {
+      mcpList.innerHTML = '<div class="hint">没有 MCP 服务</div>';
+      return;
+    }
+    items.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "item";
+      var head = document.createElement("div");
+      head.className = "item-head";
+      var title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.name;
+      var chip = document.createElement("span");
+      chip.className = "chip " + (item.running ? "on" : "off");
+      chip.textContent = item.running ? "运行中" : "已停止";
+      var restart = document.createElement("button");
+      restart.className = "btn ghost small";
+      restart.textContent = "重启";
+      restart.addEventListener("click", function () {
+        postJson("/api/mcp/restart", { name: item.name }).then(function () { loadMcp(); });
+      });
+      head.appendChild(title);
+      head.appendChild(chip);
+      head.appendChild(restart);
+      var body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = (item.transport || "stdio") + " · " + (item.tools || 0) + " 个工具";
+      row.appendChild(head);
+      row.appendChild(body);
+      mcpList.appendChild(row);
+    });
+  }
+
+  function loadMcp() {
+    fetch("/api/mcp")
+      .then(function (res) { return res.json(); })
+      .then(function (info) { renderMcp(info.items || []); })
+      .catch(function () { });
+  }
+
+  function openSettings() {
+    loadGeneral();
+    loadMemory();
+    loadSkills();
+    loadMcp();
+    settingsModal.classList.remove("hidden");
   }
 
   function closeSettings() {
     settingsModal.classList.add("hidden");
   }
 
-  function saveSettings() {
-    var tasks = [];
-    if (settingModel.value) { tasks.push(postJson("/api/model", { model: settingModel.value })); }
-    if (settingAgent.value) { tasks.push(postJson("/api/agent", { agent: settingAgent.value })); }
-    if (settingLanguage.value) { tasks.push(postJson("/api/language", { language: settingLanguage.value })); }
-
-    applyTheme(settingTheme.value);
-
-    Promise.all(tasks)
-      .then(function () {
-        closeSettings();
-        refreshState();
-      })
-      .catch(function () {
-        closeSettings();
-      });
-  }
-
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     try { localStorage.setItem("topt-theme", theme); } catch (err) { }
   }
+
+  /* ---------------- events ---------------- */
 
   messagesEl.addEventListener("click", function (event) {
     var button = event.target.closest(".copy-btn");
@@ -486,6 +697,13 @@
         setTimeout(function () { button.textContent = "复制"; }, 1200);
       });
     }
+  });
+
+  scrollBottomBtn.addEventListener("click", function () { scrollIfNearBottom(true); });
+
+  messagesEl.addEventListener("scroll", function () {
+    var gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+    scrollBottomBtn.classList.toggle("hidden", gap < 200);
   });
 
   inputEl.addEventListener("input", autoResize);
@@ -500,9 +718,25 @@
   cancelBtn.addEventListener("click", cancel);
   newSessionBtn.addEventListener("click", newSession);
   settingsBtn.addEventListener("click", openSettings);
-  settingsSave.addEventListener("click", saveSettings);
+  settingsSave.addEventListener("click", saveGeneral);
+  memorySearchBtn.addEventListener("click", function () { loadMemory(memorySearch.value.trim()); });
+  memorySearch.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { loadMemory(memorySearch.value.trim()); }
+  });
+  memoryAdd.addEventListener("click", addMemory);
+
   settingsModal.addEventListener("click", function (event) {
     if (event.target.closest("[data-close]")) { closeSettings(); }
+  });
+
+  document.querySelectorAll(".tab").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      document.querySelectorAll(".tab").forEach(function (item) { item.classList.remove("active"); });
+      document.querySelectorAll(".panel").forEach(function (item) { item.classList.add("hidden"); });
+      tab.classList.add("active");
+      var panel = document.querySelector('.panel[data-panel="' + tab.getAttribute("data-tab") + '"]');
+      if (panel) { panel.classList.remove("hidden"); }
+    });
   });
 
   try {

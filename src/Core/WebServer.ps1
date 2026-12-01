@@ -358,6 +358,100 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'GET' -and $path -eq '/api/memory') {
+        $query = [string]$Context.Request.QueryString['query']
+        $items = @()
+
+        if ($query) {
+            $items = @(Search-OcMemory -Query $query -Limit 50)
+        }
+        else {
+            foreach ($scopeName in @('project', 'global')) {
+                foreach ($memory in @(Read-OcMemoryStore -Scope $scopeName)) {
+                    $copy = @{}
+                    foreach ($key in $memory.Keys) { $copy[$key] = $memory[$key] }
+                    $copy.scope = $scopeName
+                    $items += $copy
+                }
+            }
+            $items = @($items | Sort-Object -Property updatedAt -Descending)
+        }
+
+        $list = @()
+        foreach ($item in $items) {
+            $list += @{
+                id        = [string]$item.id
+                title     = [string]$item.title
+                content   = [string]$item.content
+                scope     = [string]$item.scope
+                updatedAt = [string]$item.updatedAt
+            }
+        }
+        Send-OcWebJson -Context $Context -Object @{ items = $list }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/memory') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $title = [string]$body.title
+        $content = [string]$body.content
+        if ([string]::IsNullOrWhiteSpace($content) -and [string]::IsNullOrWhiteSpace($title)) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'title or content is required' } -StatusCode 400
+            return
+        }
+        try {
+            $entry = Add-OcMemory -Title $title -Content $content -Scope 'project'
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; id = $entry.id }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/memory/forget') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $id = [string]$body.id
+        if (-not $id) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
+            return
+        }
+        $result = Invoke-OcMemoryAction -Arguments @{ action = 'forget'; id = $id }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; result = $result }
+        return
+    }
+
+    if ($method -eq 'GET' -and $path -eq '/api/skills') {
+        $name = [string]$Context.Request.QueryString['name']
+        if ($name) {
+            try {
+                $content = Get-OcSkillContent -Name $name
+                Send-OcWebJson -Context $Context -Object @{ name = $name; content = $content }
+            }
+            catch {
+                Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 404
+            }
+            return
+        }
+
+        $list = @()
+        foreach ($skill in @(Get-OcSkills)) {
+            $list += @{ name = [string]$skill.name; description = [string]$skill.description }
+        }
+        Send-OcWebJson -Context $Context -Object @{ items = $list }
+        return
+    }
+
+    if ($method -eq 'GET' -and $path -eq '/api/mcp') {
+        Send-OcWebJson -Context $Context -Object @{ items = @($State.Mcp) }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/mcp/restart') {
+        Send-OcWebJson -Context $Context -Object @{ error = 'Restart from the CLI with /mcp restart <name>.' } -StatusCode 501
+        return
+    }
+
     Send-OcWebResponse -Context $Context -StatusCode 404 -ContentType 'text/plain; charset=utf-8' -Body 'not found'
 }
 
@@ -376,6 +470,17 @@ function Start-OcWebServer {
         Busy           = $false
         TurnPowerShell = $null
         TurnHandle     = $null
+        Mcp            = @()
+    }
+
+    # MCP servers live in this runspace; API workers get this snapshot.
+    foreach ($server in @(Get-OcMcpStatus)) {
+        $state.Mcp += @{
+            name      = $server.name
+            tools     = $server.tools
+            running   = $server.running
+            transport = $server.transport
+        }
     }
 
     $listener = New-Object System.Net.HttpListener
