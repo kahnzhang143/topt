@@ -85,6 +85,8 @@ function Send-OcWebStatic {
     $response = $Context.Response
     $response.StatusCode = 200
     $response.ContentType = $contentType
+    # Always revalidate so a rebuilt UI is picked up without a hard refresh.
+    try { $response.Headers.Add('Cache-Control', 'no-cache, no-store, must-revalidate') } catch { }
     $response.ContentLength64 = $bytes.Length
     try {
         $response.OutputStream.Write($bytes, 0, $bytes.Length)
