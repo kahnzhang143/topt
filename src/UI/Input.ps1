@@ -39,9 +39,12 @@ function Initialize-OcInput {
             $script:OriginalTabExpansion2 = $existing.ScriptBlock
         }
         $global:OcOriginalTabExpansion2 = $script:OriginalTabExpansion2
+        # Same as the MCP tool handlers: capture the command object so the closure
+        # does not depend on module scope at invocation time.
+        $tabCompletion = Get-Command -Name Get-OcTabCompletion -CommandType Function -ErrorAction Stop
         $global:OcTabCompleter = {
             param($line, $cursor)
-            Get-OcTabCompletion -Line $line -Cursor $cursor
+            & $tabCompletion -Line $line -Cursor $cursor
         }.GetNewClosure()
 
         function global:TabExpansion2 {

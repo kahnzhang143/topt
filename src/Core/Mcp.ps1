@@ -230,9 +230,13 @@ function Register-OcMcpToolSet {
 
         $serverName = $Name
         $mcpToolName = [string]$tool.name
+        # Capture the command object instead of calling it by name: a GetNewClosure()
+        # scriptblock executes in a detached scope where module/script functions are
+        # not resolvable by name (fails on some PowerShell 7 builds).
+        $invokeMcpTool = Get-Command -Name Invoke-OcMcpTool -CommandType Function -ErrorAction Stop
         $handler = {
             param($arguments)
-            Invoke-OcMcpTool -ServerName $serverName -ToolName $mcpToolName -Arguments $arguments
+            & $invokeMcpTool -ServerName $serverName -ToolName $mcpToolName -Arguments $arguments
         }.GetNewClosure()
 
         Register-OcTool -Name $toolName -Description ("[MCP:$Name] " + $description) `

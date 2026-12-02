@@ -1285,7 +1285,9 @@ try {
                     command = 'powershell'
                     args    = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mock-mcp-server.ps1'))
                     cwd     = $project
-                    timeout = 20000
+                    # Generous: a cold powershell.exe start on a loaded CI runner can
+                    # take far longer than the local machine needs.
+                    timeout = 60000
                 }
             }
         }
