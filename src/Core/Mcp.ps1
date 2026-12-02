@@ -8,6 +8,39 @@ function Get-OcMcpTimeout {
     return 30000
 }
 
+function Get-OcMcpDiagnostics {
+    param($Server)
+
+    $parts = @()
+    try {
+        if ($Server.Process.HasExited) {
+            $parts += "process exited with code $($Server.Process.ExitCode)"
+        }
+        else {
+            $parts += 'process still running'
+        }
+    }
+    catch { }
+
+    try {
+        if ($Server.StdErrTask -and $Server.StdErrTask.IsCompleted) {
+            $text = [string]$Server.StdErrTask.GetAwaiter().GetResult()
+            if ($text) {
+                $oneLine = ($text -replace '\s+', ' ').Trim()
+                if ($oneLine.Length -gt 400) { $oneLine = $oneLine.Substring(0, 400) + '...' }
+                $parts += "stderr: $oneLine"
+            }
+        }
+        elseif ($Server.StdErrTask) {
+            $parts += 'stderr: no output'
+        }
+    }
+    catch { }
+
+    if (-not $parts.Count) { return '' }
+    return ' (' + ($parts -join '; ') + ')'
+}
+
 function Read-OcMcpLine {
     param($Server, [int]$TimeoutMs)
 
@@ -17,7 +50,7 @@ function Read-OcMcpLine {
 
     $task = $Server.Process.StandardOutput.ReadLineAsync()
     if (-not $task.Wait([Math]::Max(1, $TimeoutMs))) {
-        throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms."
+        throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms.$(Get-OcMcpDiagnostics -Server $Server)"
     }
     $line = $task.GetAwaiter().GetResult()
     if ($null -eq $line) {
@@ -367,6 +400,10 @@ function Start-OcMcpServer {
         Timeout   = (Get-OcMcpTimeout -Config $Config)
         Tools     = @()
     }
+
+    # Keep draining stderr. A redirected but unread pipe fills up (4 KB) and then
+    # blocks the server, which hangs the first request. Many MCP servers log there.
+    try { $server.StdErrTask = $process.StandardError.ReadToEndAsync() } catch { }
 
     try {
         $initialize = Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{

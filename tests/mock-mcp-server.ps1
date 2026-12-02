@@ -1,10 +1,19 @@
 #Requires -Version 5.1
 # Minimal MCP stdio server used by tests.
+#
+# Read and write the raw standard handles instead of [Console]::In / [Console]::Out.
+# The console host layer behaves differently when an ancestor process has its own
+# stdin redirected (as on CI runners), and there the child can stop reading input
+# altogether. The raw streams are the stdin/stdout the client actually connected.
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 try { [Console]::OutputEncoding = $utf8 } catch { }
 
-while ($null -ne ($line = [Console]::In.ReadLine())) {
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+$writer = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+$writer.AutoFlush = $true
+
+while ($null -ne ($line = $reader.ReadLine())) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     try {
         $message = $line | ConvertFrom-Json
@@ -74,7 +83,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     }
 
     if ($null -ne $response) {
-        [Console]::Out.WriteLine(($response | ConvertTo-Json -Depth 20 -Compress))
-        [Console]::Out.Flush()
+        $writer.WriteLine(($response | ConvertTo-Json -Depth 20 -Compress))
     }
 }
