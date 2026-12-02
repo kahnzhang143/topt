@@ -1,0 +1,236 @@
+// Slash-command metadata, palette widget and client dispatcher.
+import { iconMarkup } from "./icons.js";
+import { t } from "./i18n.js";
+import { getJson, postJson } from "./api.js";
+
+let commands = [
+  { name: "/help", description: "Show commands and tips" },
+  { name: "/new", description: "Start a new session" },
+  { name: "/diff", description: "Show session edits and the git diff" },
+  { name: "/undo", description: "Restore the last file change, or all with /undo all" },
+  { name: "/compact", description: "Compact the conversation context" },
+  { name: "/todo", description: "Show the session todo list" },
+  { name: "/status", description: "Show configuration and session status" },
+  { name: "/export", description: "Export the session to Markdown" },
+  { name: "/init", description: "Create an AGENTS.md template" },
+  { name: "/theme", description: "Switch dark or light theme" },
+  { name: "/language", description: "Switch UI language (en or zh)" },
+  { name: "/clear", description: "Clear the transcript" }
+];
+
+const CLIENT_COMMANDS = ["/help", "/new", "/clear", "/theme", "/language", "/settings", "/shortcuts"];
+const SERVER_COMMANDS = ["/diff", "/undo", "/compact", "/todo", "/status", "/export", "/init"];
+
+export function setCommands(list) {
+  if (Array.isArray(list) && list.length) { commands = list; }
+}
+
+export function allCommands() {
+  return commands.slice();
+}
+
+export function matchCommands(prefix) {
+  const needle = String(prefix || "").toLowerCase();
+  return commands.filter(function (command) { return command.name.toLowerCase().indexOf(needle) === 0; });
+}
+
+export async function loadCommands() {
+  try {
+    const payload = await getJson("/api/commands");
+    if (payload && payload.commands) { setCommands(payload.commands); }
+  } catch (err) { /* keep the built-in list */ }
+}
+
+/* ---------------- palette ---------------- */
+
+export function createPalette(element) {
+  let items = [];
+  let size = 0;
+  let selected = 0;
+  let open = false;
+  let pick = null;
+
+  function renderList() {
+    element.innerHTML = "";
+    if (!items.length) {
+      const hint = document.createElement("div");
+      hint.className = "palette-empty";
+      hint.textContent = pick ? (pick.emptyText || "") : "";
+      element.appendChild(hint);
+      return;
+    }
+    items.forEach(function (item, index) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "palette-item" + (index === selected ? " selected" : "");
+      row.setAttribute("role", "option");
+      row.innerHTML = '<span class="palette-icon">' + iconMarkup(item.icon || "chevronRight", 15) + "</span>" +
+        '<span class="palette-main"><span class="palette-title"></span><span class="palette-sub"></span></span>';
+      row.querySelector(".palette-title").textContent = item.title;
+      row.querySelector(".palette-sub").textContent = item.subtitle || "";
+      row.addEventListener("mousedown", function (event) {
+        event.preventDefault();
+        if (pick && pick.onPick) { pick.onPick(item); }
+      });
+      element.appendChild(row);
+    });
+  }
+
+  return {
+    isOpen: function () { return open; },
+    show: function (config) {
+      items = config.items || [];
+      size = items.length;
+      selected = 0;
+      pick = config;
+      open = true;
+      element.classList.remove("hidden");
+      renderList();
+    },
+    update: function (nextItems) {
+      items = nextItems || [];
+      selected = 0;
+      renderList();
+    },
+    close: function () {
+      open = false;
+      element.classList.add("hidden");
+      element.innerHTML = "";
+    },
+    keydown: function (event) {
+      if (!open) { return false; }
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (size) { selected = (selected + 1) % size; renderList(); }
+        return true;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (size) { selected = (selected - 1 + size) % size; renderList(); }
+        return true;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        if (size) {
+          event.preventDefault();
+          if (pick && pick.onPick) { pick.onPick(items[selected]); }
+          return true;
+        }
+        return false;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.close();
+        return true;
+      }
+      return false;
+    }
+  };
+}
+
+/* ---------------- dispatcher ---------------- */
+
+function downloadMarkdown(title, markdown) {
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = (String(title || "session").replace(/[\\/:*?"<>|]/g, "_")) + ".md";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+}
+
+export function createDispatcher(services) {
+  return async function dispatch(line) {
+    const trimmed = String(line || "").trim();
+    if (!trimmed.startsWith("/")) { return false; }
+    const space = trimmed.indexOf(" ");
+    const name = (space < 0 ? trimmed : trimmed.slice(0, space)).toLowerCase();
+    const args = space < 0 ? "" : trimmed.slice(space + 1).trim();
+
+    switch (name) {
+      case "/help":
+        services.showNotice(commands.map(function (command) {
+          return "- `" + command.name + "` — " + command.description;
+        }).join("\n"), "info");
+        return true;
+      case "/new":
+        services.newSession();
+        return true;
+      case "/clear":
+        services.clearView();
+        return true;
+      case "/settings":
+        services.openSettingsTab("general");
+        return true;
+      case "/shortcuts":
+        services.showShortcuts();
+        return true;
+      case "/theme":
+        if (args !== "dark" && args !== "light") {
+          services.toast(t("setting.theme") + ": dark | light", "info");
+          return true;
+        }
+        services.applyTheme(args);
+        try { await postJson("/api/theme", { theme: args }); } catch (err) { /* best effort */ }
+        services.toast(t("setting.theme") + ": " + args, "success");
+        return true;
+      case "/language": {
+        if (args !== "en" && args !== "zh") {
+          services.toast(t("setting.language") + ": en | zh", "info");
+          return true;
+        }
+        await postJson("/api/language", { language: args });
+        services.setLanguage(args);
+        services.toast(t("setting.language") + ": " + args, "success");
+        return true;
+      }
+      case "/model":
+        if (!args) { services.openSettingsTab("general"); return true; }
+        await postJson("/api/model", { model: args });
+        services.refreshState();
+        services.toast(t("meta.model") + ": " + args, "success");
+        return true;
+      case "/agent":
+        if (!args) { services.openSettingsTab("general"); return true; }
+        await postJson("/api/agent", { agent: args });
+        services.refreshState();
+        services.toast(t("meta.agent") + ": " + args, "success");
+        return true;
+      case "/memory":
+      case "/remember":
+        services.openSettingsTab("memory");
+        return true;
+      case "/skills":
+      case "/skill":
+        services.openSettingsTab("skills");
+        return true;
+      case "/mcp":
+        services.openSettingsTab("mcp");
+        return true;
+      case "/review":
+      case "/commit":
+        services.toast(t("mcp.restartUnsupported"), "info");
+        return true;
+      default:
+        break;
+    }
+
+    if (SERVER_COMMANDS.indexOf(name) >= 0) {
+      try {
+        const result = await postJson("/api/command", { name: name, args: args });
+        services.showNotice(result.markdown || "", result.kind || "info");
+        if (name === "/export" && result.markdown) { downloadMarkdown(result.title, result.markdown); }
+        services.refreshState();
+      } catch (err) {
+        services.toast(err.message || t("toast.requestFailed"), "error");
+      }
+      return true;
+    }
+
+    // Unknown command: keep it in the composer so the user can fix the spelling.
+    services.toast(name + " — " + t("commands.empty"), "error");
+    return true;
+  };
+}

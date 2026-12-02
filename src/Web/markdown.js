@@ -1,0 +1,330 @@
+// Self-contained Markdown renderer + syntax highlighter. No CDN, no build step.
+import { t } from "./i18n.js";
+
+export function escapeHtml(text) {
+  return String(text == null ? "" : text).replace(/[&<>"']/g, function (ch) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+  });
+}
+
+/* ---------------- syntax highlighting ---------------- */
+
+const LANGS = {
+  js: "js", javascript: "js", jsx: "js", mjs: "js", cjs: "js", ts: "js", tsx: "js", typescript: "js", node: "js",
+  json: "json", jsonc: "json",
+  ps1: "ps1", powershell: "ps1", pwsh: "ps1",
+  html: "html", htm: "html", xml: "html", svg: "html", vue: "html",
+  css: "css", scss: "css", less: "css",
+  bash: "bash", sh: "bash", shell: "bash", zsh: "bash", console: "bash", ps: "bash",
+  py: "py", python: "py",
+  go: "go", golang: "go",
+  diff: "diff", patch: "diff"
+};
+
+const SPECS = {
+  js: { flags: "g", parts: [
+    { cls: "comment", re: "\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/" },
+    { cls: "string", re: "\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|`(?:\\\\.|[^`\\\\])*`" },
+    { cls: "number", re: "\\b(?:0[xXbBoO][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b" },
+    { cls: "keyword", re: "\\b(?:const|let|var|function|return|if|else|for|while|do|switch|case|default|break|continue|new|class|extends|super|this|typeof|instanceof|in|of|try|catch|finally|throw|async|await|yield|import|export|from|delete|void|static|get|set)\\b" },
+    { cls: "literal", re: "\\b(?:true|false|null|undefined|NaN|Infinity)\\b" }
+  ] },
+  json: { flags: "g", parts: [
+    { cls: "key", re: "\"(?:\\\\.|[^\"\\\\])*\"(?=\\s*:)" },
+    { cls: "string", re: "\"(?:\\\\.|[^\"\\\\])*\"" },
+    { cls: "number", re: "-?\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b" },
+    { cls: "literal", re: "\\b(?:true|false|null)\\b" }
+  ] },
+  ps1: { flags: "gi", parts: [
+    { cls: "comment", re: "#[^\\n]*|<#[\\s\\S]*?#>" },
+    { cls: "string", re: "'(?:''|[^'])*'|\"(?:[^\"]|\"\")*\"" },
+    { cls: "literal", re: "\\$(?:true|false|null)\\b" },
+    { cls: "variable", re: "\\$[A-Za-z_][\\w:]*|\\$\\{[^}]+\\}" },
+    { cls: "number", re: "\\b\\d+(?:\\.\\d+)?\\b" },
+    { cls: "keyword", re: "\\b(?:function|param|if|else|elseif|foreach|for|while|switch|return|try|catch|finally|throw|class|enum|begin|process|end|filter|do|until|break|continue|exit|import|using|module|in)\\b" }
+  ] },
+  html: { flags: "gi", parts: [
+    { cls: "comment", re: "<!--[\\s\\S]*?-->" },
+    { cls: "comment", re: "<!DOCTYPE[^>]*>|<\\?[\\s\\S]*?\\?>" },
+    { cls: "string", re: "\"(?:[^\"]*)\"|'(?:[^']*)'" },
+    { cls: "keyword", re: "<\\/?[A-Za-z][\\w:-]*|\\/?>" },
+    { cls: "meta", re: "&[a-zA-Z#0-9]+;" }
+  ] },
+  css: { flags: "g", parts: [
+    { cls: "comment", re: "\\/\\*[\\s\\S]*?\\*\\/" },
+    { cls: "string", re: "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'" },
+    { cls: "keyword", re: "@[\\w-]+" },
+    { cls: "key", re: "[a-zA-Z-]+(?=\\s*:)" },
+    { cls: "number", re: "#[0-9a-fA-F]{3,8}\\b|\\b\\d+(?:\\.\\d+)?(?:px|em|rem|%|vh|vw|vmin|vmax|s|ms|deg|fr|pt)?\\b" }
+  ] },
+  bash: { flags: "g", parts: [
+    { cls: "comment", re: "#[^\\n]*" },
+    { cls: "string", re: "\"(?:\\\\.|[^\"\\\\])*\"|'[^']*'" },
+    { cls: "variable", re: "\\$\\{?[A-Za-z_][\\w]*\\}?" },
+    { cls: "number", re: "\\b\\d+\\b" },
+    { cls: "keyword", re: "\\b(?:if|then|else|elif|fi|for|while|do|done|case|esac|function|return|export|local|set|unset|echo|exit|cd|source|read)\\b" }
+  ] },
+  py: { flags: "g", parts: [
+    { cls: "comment", re: "#[^\\n]*" },
+    { cls: "string", re: "\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'" },
+    { cls: "keyword", re: "@[\\w.]+" },
+    { cls: "number", re: "\\b\\d+(?:\\.\\d+)?\\b" },
+    { cls: "keyword", re: "\\b(?:def|class|return|if|elif|else|for|while|try|except|finally|with|as|import|from|lambda|pass|break|continue|global|nonlocal|yield|assert|del|raise|in|is|not|and|or|None|True|False|async|await|self)\\b" }
+  ] },
+  go: { flags: "g", parts: [
+    { cls: "comment", re: "\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/" },
+    { cls: "string", re: "\"(?:\\\\.|[^\"\\\\])*\"|`[^`]*`" },
+    { cls: "number", re: "\\b\\d+(?:\\.\\d+)?\\b" },
+    { cls: "keyword", re: "\\b(?:func|package|import|var|const|type|struct|interface|map|chan|go|defer|return|if|else|for|range|switch|case|break|continue|select|nil|true|false)\\b" }
+  ] }
+};
+
+function escapeLineForDiff(line) {
+  const safe = escapeHtml(line);
+  if (/^@@/.test(line)) { return '<span class="tok-meta">' + safe + "</span>"; }
+  if (/^\+\+\+|^---/.test(line)) { return '<span class="tok-meta">' + safe + "</span>"; }
+  if (/^\+/.test(line)) { return '<span class="tok-add">' + safe + "</span>"; }
+  if (/^-/.test(line)) { return '<span class="tok-del">' + safe + "</span>"; }
+  return safe;
+}
+
+export function highlightCode(code, lang) {
+  const text = String(code == null ? "" : code);
+  const key = LANGS[String(lang || "").trim().toLowerCase()];
+  if (!key) { return escapeHtml(text); }
+  if (key === "diff") { return text.split("\n").map(escapeLineForDiff).join("\n"); }
+
+  const spec = SPECS[key];
+  if (!spec) { return escapeHtml(text); }
+
+  try {
+    const pattern = spec.parts.map(function (part) { return "(" + part.re + ")"; }).join("|");
+    const regex = new RegExp(pattern, spec.flags);
+    let out = "";
+    let last = 0;
+    let match = regex.exec(text);
+    while (match) {
+      if (match.index > last) { out += escapeHtml(text.slice(last, match.index)); }
+      let cls = "string";
+      for (let i = 0; i < spec.parts.length; i++) {
+        if (match[i + 1] !== undefined) { cls = spec.parts[i].cls; break; }
+      }
+      out += '<span class="tok-' + cls + '">' + escapeHtml(match[0]) + "</span>";
+      last = match.index + match[0].length;
+      if (match[0].length === 0) { regex.lastIndex++; }
+      match = regex.exec(text);
+    }
+    if (last < text.length) { out += escapeHtml(text.slice(last)); }
+    return out;
+  } catch (err) {
+    return escapeHtml(text);
+  }
+}
+
+/* ---------------- inline ---------------- */
+
+function renderInline(text) {
+  const spans = [];
+  let src = String(text);
+
+  // Protect inline code first so later rules cannot touch its content.
+  src = src.replace(/`([^`]+)`/g, function (match, code) {
+    spans.push("<code>" + code + "</code>");
+    return "\u0001S" + (spans.length - 1) + "\u0001";
+  });
+
+  src = src.replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, function (match, alt, url) {
+    return '<img src="' + url + '" alt="' + alt + '" loading="lazy">';
+  });
+  src = src.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, function (match, label, url) {
+    return '<a href="' + url + '" target="_blank" rel="noreferrer noopener">' + label + "</a>";
+  });
+  src = src.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, function (match, prefix, url) {
+    return prefix + '<a href="' + url + '" target="_blank" rel="noreferrer noopener">' + url + "</a>";
+  });
+  src = src.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  src = src.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  src = src.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
+  src = src.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+
+  src = src.replace(/\u0001S(\d+)\u0001/g, function (match, index) {
+    return spans[Number(index)];
+  });
+
+  return src;
+}
+
+/* ---------------- blocks ---------------- */
+
+const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+
+function listItemHtml(text) {
+  const task = text.match(/^\[( |x|X)\]\s+(.*)$/);
+  if (task) {
+    const checked = task[1].toLowerCase() === "x";
+    return '<label class="task"><input type="checkbox" disabled' + (checked ? " checked" : "") + "><span>" + renderInline(task[2]) + "</span></label>";
+  }
+  return renderInline(text);
+}
+
+function buildList(items, start, indent, ordered, out) {
+  out.push(ordered ? "<ol>" : "<ul>");
+  let index = start;
+  while (index < items.length) {
+    const item = items[index];
+    if (item.indent < indent) { break; }
+    if (item.indent > indent) {
+      index = buildList(items, index, item.indent, item.ordered, out);
+      continue;
+    }
+    out.push("<li>" + listItemHtml(item.text));
+    index++;
+    if (index < items.length && items[index].indent > indent) {
+      index = buildList(items, index, items[index].indent, items[index].ordered, out);
+    }
+    out.push("</li>");
+  }
+  out.push(ordered ? "</ol>" : "</ul>");
+  return index;
+}
+
+function codeBlockHtml(lang, code) {
+  const trimmed = code.replace(/\n$/, "");
+  const label = lang ? '<span class="code-lang">' + escapeHtml(lang) + "</span>" : "<span></span>";
+  return '<div class="code-block"><div class="code-head">' + label +
+    '<button class="copy-btn" type="button" data-code="' + encodeURIComponent(trimmed) + '">' +
+    escapeHtml(t("action.copy")) + "</button></div><pre><code>" +
+    highlightCode(trimmed, lang) + "</code></pre></div>";
+}
+
+export function renderMarkdown(text) {
+  const source = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+  const codes = [];
+
+  // 1. Pull fenced code blocks out before any escaping.
+  let working = source.replace(/^(?: {0,3})(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)\n?[ \t]*\1[ \t]*$/gm,
+    function (match, fence, lang, code) {
+      codes.push({ lang: String(lang || "").trim(), code: code });
+      return "\u0000CODE" + (codes.length - 1) + "\u0000";
+    });
+
+  // 2. Escape everything else so raw HTML cannot leak through.
+  working = escapeHtml(working);
+
+  const lines = working.split("\n");
+  const out = [];
+  let i = 0;
+  let paragraph = [];
+
+  function flushParagraph() {
+    if (!paragraph.length) { return; }
+    out.push("<p>" + paragraph.map(renderInline).join("<br>") + "</p>");
+    paragraph = [];
+  }
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const codeMarker = line.match(/^\u0000CODE(\d+)\u0000\s*$/);
+    if (codeMarker) {
+      flushParagraph();
+      const block = codes[Number(codeMarker[1])];
+      out.push(codeBlockHtml(block.lang, block.code));
+      i++;
+      continue;
+    }
+
+    if (/^\s*$/.test(line)) { flushParagraph(); i++; continue; }
+
+    const heading = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (heading) {
+      flushParagraph();
+      const level = heading[1].length;
+      out.push("<h" + level + ">" + renderInline(heading[2]) + "</h" + level + ">");
+      i++;
+      continue;
+    }
+
+    if (/^\s*(?:-\s*-\s*-+|\*\s*\*\s*\*+|_\s*_\s*_+)\s*$/.test(line)) {
+      flushParagraph();
+      out.push("<hr>");
+      i++;
+      continue;
+    }
+
+    // tables: a pipe row followed by a separator row
+    if (line.indexOf("|") >= 0 && i + 1 < lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i + 1])) {
+      const header = line.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(function (cell) { return cell.trim(); });
+      const aligns = lines[i + 1].replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(function (cell) {
+        const value = cell.trim();
+        if (/^:-+:$/.test(value)) { return "center"; }
+        if (/^:-+/.test(value)) { return "left"; }
+        if (/-+:$/.test(value)) { return "right"; }
+        return "";
+      });
+      const rows = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].indexOf("|") >= 0 && !/^\s*$/.test(lines[j])) {
+        rows.push(lines[j].replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(function (cell) { return cell.trim(); }));
+        j++;
+      }
+      flushParagraph();
+      let table = "<table><thead><tr>";
+      header.forEach(function (cell, index) {
+        const align = aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "";
+        table += "<th" + align + ">" + renderInline(cell) + "</th>";
+      });
+      table += "</tr></thead><tbody>";
+      rows.forEach(function (row) {
+        table += "<tr>";
+        header.forEach(function (cell, index) {
+          const align = aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "";
+          table += "<td" + align + ">" + renderInline(row[index] === undefined ? "" : row[index]) + "</td>";
+        });
+        table += "</tr>";
+      });
+      table += "</tbody></table>";
+      out.push(table);
+      i = j;
+      continue;
+    }
+
+    if (/^\s*&gt;\s?/.test(line)) {
+      flushParagraph();
+      const quoted = [];
+      while (i < lines.length && /^\s*&gt;\s?/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s*&gt;\s?/, ""));
+        i++;
+      }
+      out.push("<blockquote>" + quoted.map(renderInline).join("<br>") + "</blockquote>");
+      continue;
+    }
+
+    if (LIST_RE.test(line)) {
+      flushParagraph();
+      const items = [];
+      let j = i;
+      while (j < lines.length) {
+        const m = lines[j].match(LIST_RE);
+        if (m) {
+          items.push({ indent: m[1].replace(/\t/g, "    ").length, ordered: /^\d/.test(m[2]), text: m[3] });
+          j++;
+          continue;
+        }
+        if (/^\s*$/.test(lines[j]) && j + 1 < lines.length && LIST_RE.test(lines[j + 1])) { j++; continue; }
+        break;
+      }
+      const buffer = [];
+      buildList(items, 0, items[0].indent, items[0].ordered, buffer);
+      out.push(buffer.join(""));
+      i = j;
+      continue;
+    }
+
+    paragraph.push(line);
+    i++;
+  }
+
+  flushParagraph();
+  return out.join("\n");
+}

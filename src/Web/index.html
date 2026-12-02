@@ -2,119 +2,158 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
   <title>topt</title>
+  <link rel="icon" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="app">
-    <aside class="sidebar">
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="侧边栏">
       <div class="brand">
         <span class="logo">topt</span>
-        <span class="version" id="version">0.1.0</span>
+        <span class="version" id="version">—</span>
+        <button class="icon-btn sidebar-close" id="sidebar-close" type="button" data-i18n-title="action.close" aria-label="关闭">×</button>
       </div>
-      <button id="new-session" class="btn primary block">新建会话</button>
 
-      <div class="section-title">会话</div>
-      <div id="session-list" class="session-list"></div>
+      <button id="new-session" class="btn primary block" type="button">
+        <span class="btn-icon" data-icon="plus"></span><span data-i18n="session.new">新建会话</span>
+      </button>
+
+      <div class="side-search">
+        <span class="search-icon" data-icon="search"></span>
+        <input id="session-search" class="input" type="search" data-i18n-ph="session.search" autocomplete="off">
+      </div>
+
+      <div class="section-title"><span data-i18n="session.list">会话</span><span class="count" id="session-count"></span></div>
+      <div id="session-list" class="session-list" role="list"></div>
 
       <div class="sidebar-footer">
-        <div class="meta-line"><span>模型</span><b id="model-name">-</b></div>
-        <div class="meta-line"><span>Agent</span><b id="agent-name">-</b></div>
-        <div class="meta-line"><span>工作区</span><b id="project-name" title="">-</b></div>
-        <button id="settings-btn" class="btn ghost block">设置</button>
+        <div class="meta-line"><span data-i18n="meta.model">模型</span><b id="model-name" title="">—</b></div>
+        <div class="meta-line"><span data-i18n="meta.agent">Agent</span><b id="agent-name">—</b></div>
+        <div class="meta-line"><span data-i18n="meta.workspace">工作区</span><b id="project-name" title="">—</b></div>
+        <button id="settings-btn" class="btn ghost block" type="button">
+          <span class="btn-icon" data-icon="settings"></span><span data-i18n="action.settings">设置</span>
+        </button>
       </div>
     </aside>
 
+    <div class="sidebar-scrim" id="sidebar-scrim"></div>
+
     <main class="main">
       <header class="topbar">
-        <div class="status">
+        <button class="icon-btn menu-btn" id="menu-btn" type="button" data-i18n-title="action.menu" aria-label="菜单" data-icon="menu"></button>
+        <div class="status" title="">
           <span class="dot" id="conn-dot"></span>
-          <span id="conn-text">连接中…</span>
+          <span id="conn-text" data-i18n="conn.connecting">连接中…</span>
         </div>
-        <div class="session-title" id="session-title">新会话</div>
-        <div class="activity hidden" id="activity">
-          <span class="spinner"></span>
-          <span id="activity-text">正在思考…</span>
+        <div class="session-title" id="session-title" data-i18n="session.untitled">新会话</div>
+        <div class="topbar-right">
+          <div class="activity hidden" id="activity" aria-live="polite">
+            <span class="spinner"></span>
+            <span id="activity-text"></span>
+          </div>
+          <button id="usage-chip" class="chip-btn hidden" type="button" title=""></button>
+          <button id="cancel" class="btn danger small hidden" type="button">
+            <span class="btn-icon" data-icon="stop"></span><span data-i18n="action.stop">停止</span>
+          </button>
         </div>
-        <button id="cancel" class="btn danger small hidden">停止</button>
       </header>
 
-      <div id="messages" class="messages">
+      <div id="messages" class="messages" role="log" aria-live="polite">
         <div class="empty" id="empty">
           <div class="empty-logo">topt</div>
-          <p>输入消息开始对话</p>
-          <p class="empty-hint">支持 Markdown、代码块、工具调用实时展示</p>
+          <p data-i18n="empty.title">用自然语言描述任务，开始对话</p>
+          <ul class="empty-hints">
+            <li><code>/</code> <span data-i18n="empty.slash">斜杠命令</span></li>
+            <li><code>@</code> <span data-i18n="empty.file">引用文件</span></li>
+            <li><code>Shift+Enter</code> <span data-i18n="empty.newline">换行</span></li>
+          </ul>
         </div>
       </div>
 
-      <button class="scroll-bottom hidden" id="scroll-bottom" title="回到底部">↓</button>
+      <button class="scroll-bottom hidden" id="scroll-bottom" type="button" data-i18n-title="action.toBottom" data-icon="arrowDown" aria-label="回到底部"></button>
 
       <footer class="composer">
-        <textarea id="input" rows="1" placeholder="输入消息… Enter 发送，Shift+Enter 换行"></textarea>
-        <button id="send" class="btn primary">发送</button>
+        <div class="attachments" id="attachments"></div>
+        <div class="composer-box">
+          <textarea id="input" rows="1" data-i18n-ph="composer.placeholder" spellcheck="false"></textarea>
+          <div class="composer-actions">
+            <button class="icon-btn" id="attach-btn" type="button" data-i18n-title="composer.attach" data-icon="image" aria-label="添加图片"></button>
+            <input id="attach-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+            <button id="send" class="btn primary" type="button">
+              <span class="btn-icon" data-icon="send"></span>
+            </button>
+          </div>
+        </div>
+        <div class="composer-hint" id="composer-hint"></div>
       </footer>
     </main>
   </div>
 
-  <div class="drawer hidden" id="settings-drawer">
+  <div class="palette hidden" id="palette" role="listbox"></div>
+  <div class="drop-overlay hidden" id="drop-overlay"><div class="drop-inner" data-i18n="composer.drop">松开以添加图片</div></div>
+
+  <div class="drawer hidden" id="settings-drawer" role="dialog" aria-modal="true" aria-label="设置">
     <div class="drawer-backdrop" data-close="1"></div>
     <div class="drawer-panel">
       <div class="drawer-head">
-        <span class="drawer-title">设置</span>
-        <button class="btn ghost small" data-close="1">关闭</button>
+        <span class="drawer-title" data-i18n="action.settings">设置</span>
+        <button class="icon-btn" type="button" data-close="1" data-i18n-title="action.close" aria-label="关闭">×</button>
       </div>
 
-      <div class="tabs">
-        <button class="tab active" data-tab="general">通用</button>
-        <button class="tab" data-tab="memory">记忆</button>
-        <button class="tab" data-tab="skills">Skills</button>
-        <button class="tab" data-tab="mcp">MCP</button>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="general" role="tab"><span data-i18n="tab.general">通用</span></button>
+        <button class="tab" data-tab="memory" role="tab"><span data-i18n="tab.memory">记忆</span></button>
+        <button class="tab" data-tab="skills" role="tab"><span data-i18n="tab.skills">Skills</span></button>
+        <button class="tab" data-tab="mcp" role="tab"><span data-i18n="tab.mcp">MCP</span></button>
+        <button class="tab" data-tab="about" role="tab"><span data-i18n="tab.about">关于</span></button>
       </div>
 
       <div class="drawer-body">
         <div class="panel" data-panel="general">
           <label class="field">
-            <span class="field-label">模型</span>
+            <span class="field-label" data-i18n="meta.model">模型</span>
             <select id="setting-model" class="select"></select>
           </label>
           <label class="field">
-            <span class="field-label">Agent</span>
+            <span class="field-label" data-i18n="meta.agent">Agent</span>
             <select id="setting-agent" class="select"></select>
           </label>
           <label class="field">
-            <span class="field-label">界面语言</span>
+            <span class="field-label" data-i18n="setting.language">界面语言</span>
             <select id="setting-language" class="select">
               <option value="zh">中文</option>
               <option value="en">English</option>
             </select>
           </label>
           <label class="field">
-            <span class="field-label">主题</span>
+            <span class="field-label" data-i18n="setting.theme">主题</span>
             <select id="setting-theme" class="select">
-              <option value="dark">深色</option>
-              <option value="light">浅色</option>
+              <option value="dark" data-i18n="setting.dark">深色</option>
+              <option value="light" data-i18n="setting.light">浅色</option>
             </select>
           </label>
           <div class="field">
-            <span class="field-label">权限模式</span>
-            <b id="setting-mode">读写</b>
+            <span class="field-label" data-i18n="setting.permission">权限模式</span>
+            <b id="setting-mode">—</b>
           </div>
-          <button id="settings-save" class="btn primary block">应用</button>
+          <button id="settings-save" class="btn primary block" type="button" data-i18n="action.apply">应用</button>
         </div>
 
         <div class="panel hidden" data-panel="memory">
           <div class="inline-form">
-            <input id="memory-search" class="input" placeholder="搜索记忆…">
-            <button id="memory-search-btn" class="btn ghost small">搜索</button>
+            <input id="memory-search" class="input" data-i18n-ph="memory.search" autocomplete="off">
+            <button id="memory-search-btn" class="btn ghost small" type="button" data-i18n="action.search">搜索</button>
           </div>
           <div id="memory-list" class="item-list"></div>
           <div class="inline-form">
-            <input id="memory-title" class="input" placeholder="标题">
+            <input id="memory-title" class="input" data-i18n-ph="memory.title" autocomplete="off">
           </div>
           <div class="inline-form">
-            <input id="memory-content" class="input" placeholder="内容">
-            <button id="memory-add" class="btn primary small">记住</button>
+            <input id="memory-content" class="input" data-i18n-ph="memory.content" autocomplete="off">
+            <button id="memory-add" class="btn primary small" type="button" data-i18n="memory.remember">记住</button>
           </div>
         </div>
 
@@ -126,10 +165,23 @@
         <div class="panel hidden" data-panel="mcp">
           <div id="mcp-list" class="item-list"></div>
         </div>
+
+        <div class="panel hidden" data-panel="about">
+          <div class="about">
+            <div class="about-row"><span data-i18n="about.version">版本</span><b id="about-version">—</b></div>
+            <div class="about-row"><span data-i18n="about.workspace">工作区</span><b id="about-workspace">—</b></div>
+            <div class="about-row"><span data-i18n="about.tools">工具数</span><b id="about-tools">—</b></div>
+            <div class="about-row"><span data-i18n="about.session">会话</span><b id="about-session">—</b></div>
+            <button id="export-btn" class="btn ghost block" type="button" data-i18n="action.export">导出会话</button>
+            <button id="shortcuts-btn" class="btn ghost block" type="button" data-i18n="action.shortcuts">快捷键</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

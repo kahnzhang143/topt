@@ -1,0 +1,516 @@
+// Transcript rendering: turns, streamed text, reasoning, tool cards and usage.
+import { renderMarkdown, escapeHtml } from "./markdown.js";
+import { iconMarkup, toolIconMarkup } from "./icons.js";
+import { t } from "./i18n.js";
+import { copyText } from "./api.js";
+
+function formatTokens(value) {
+  const n = Number(value) || 0;
+  if (n < 1000) { return String(n); }
+  if (n < 1000000) { return (n / 1000).toFixed(n < 10000 ? 1 : 0) + "k"; }
+  return (n / 1000000).toFixed(1) + "M";
+}
+
+function formatMs(ms) {
+  const value = Number(ms) || 0;
+  if (value < 1000) { return Math.round(value) + " ms"; }
+  return (value / 1000).toFixed(1) + " s";
+}
+
+function parseArgs(raw) {
+  if (raw === null || raw === undefined || raw === "") { return null; }
+  if (typeof raw === "object") { return raw; }
+  try { return JSON.parse(raw); } catch (err) { return null; }
+}
+
+function diffLine(kind, text) {
+  return { kind: kind, text: text };
+}
+
+function buildDiffLines(name, args) {
+  const lines = [];
+  if (!args) { return lines; }
+  if (name === "write" && typeof args.content === "string") {
+    const body = args.content.replace(/\n$/, "").split("\n");
+    lines.push(diffLine("meta", "@@ " + (args.path || "file") + " @@"));
+    body.forEach(function (text) { lines.push(diffLine("add", "+" + text)); });
+    return lines;
+  }
+  if (name === "edit" && (args.oldString || args.newString)) {
+    lines.push(diffLine("meta", "@@ " + (args.path || "file") + " @@"));
+    String(args.oldString || "").replace(/\n$/, "").split("\n").forEach(function (text) { lines.push(diffLine("del", "-" + text)); });
+    String(args.newString || "").replace(/\n$/, "").split("\n").forEach(function (text) { lines.push(diffLine("add", "+" + text)); });
+    return lines;
+  }
+  if (name === "patch" && Array.isArray(args.edits)) {
+    args.edits.forEach(function (edit) {
+      if (!edit) { return; }
+      lines.push(diffLine("meta", "@@ " + (edit.path || "file") + " @@"));
+      String(edit.oldString || "").replace(/\n$/, "").split("\n").forEach(function (text) { lines.push(diffLine("del", "-" + text)); });
+      String(edit.newString || "").replace(/\n$/, "").split("\n").forEach(function (text) { lines.push(diffLine("add", "+" + text)); });
+    });
+    return lines;
+  }
+  return lines;
+}
+
+function toolSummary(name, args) {
+  if (!args) { return ""; }
+  switch (name) {
+    case "bash":
+    case "shell":
+    case "terminal":
+    case "git":
+      return args.command || args.cmd || "";
+    case "grep":
+      return [args.pattern, args.path].filter(Boolean).join("  ");
+    case "glob":
+      return [args.pattern, args.path].filter(Boolean).join("  ");
+    case "websearch":
+      return args.query || "";
+    case "webfetch":
+      return args.url || "";
+    case "todo":
+    case "todowrite":
+    case "todoread":
+      return args.action || args.id || "";
+    default:
+      return args.path || args.file || args.query || "";
+  }
+}
+
+function diffHtml(lines) {
+  const parts = ['<div class="diff">'];
+  lines.forEach(function (line) {
+    const cls = line.kind === "add" ? "d-add" : line.kind === "del" ? "d-del" : line.kind === "meta" ? "d-meta" : "d-ctx";
+    parts.push('<div class="d-line ' + cls + '"><span class="d-sign"></span><span class="d-text">' + escapeHtml(line.text) + "</span></div>");
+  });
+  parts.push("</div>");
+  return parts.join("");
+}
+
+export function createTranscript(options) {
+  const container = options.container;
+  const onRetry = options.onRetry || function () {};
+  const onEdit = options.onEdit || function () {};
+  let emptyEl = document.getElementById("empty");
+  let current = null;
+  let lastUsage = null;
+
+  function nearBottom() {
+    if (!container) { return true; }
+    return container.scrollHeight - container.scrollTop - container.clientHeight < 200;
+  }
+
+  function scrollToBottom() {
+    if (container) { container.scrollTop = container.scrollHeight; }
+  }
+
+  function autoScroll(force) {
+    if (force || nearBottom()) { scrollToBottom(); }
+  }
+
+  function clearEmpty() {
+    if (emptyEl && emptyEl.parentNode) { emptyEl.parentNode.removeChild(emptyEl); }
+    emptyEl = null;
+  }
+
+  function clear() {
+    container.innerHTML = "";
+    container.appendChild(emptyClone());
+    current = null;
+  }
+
+  function emptyClone() {
+    const node = document.createElement("div");
+    node.className = "empty";
+    node.id = "empty";
+    node.innerHTML = '<div class="empty-logo">topt</div><p>' + escapeHtml(t("empty.title")) + "</p>" +
+      '<ul class="empty-hints"><li><code>/</code> ' + escapeHtml(t("empty.slash")) + "</li>" +
+      "<li><code>@</code> " + escapeHtml(t("empty.file")) + "</li>" +
+      "<li><code>Shift+Enter</code> " + escapeHtml(t("empty.newline")) + "</li></ul>";
+    emptyEl = node;
+    return node;
+  }
+
+  function actionButton(iconName, label, handler) {
+    const button = document.createElement("button");
+    button.className = "mini-btn";
+    button.type = "button";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = iconMarkup(iconName, 14);
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      handler(button);
+    });
+    return button;
+  }
+
+  function copyButton(getText) {
+    return actionButton("copy", t("action.copy"), function (button) {
+      copyText(getText()).then(function (ok) {
+        if (!ok) { return; }
+        button.classList.add("done");
+        button.innerHTML = iconMarkup("check", 14);
+        setTimeout(function () {
+          button.classList.remove("done");
+          button.innerHTML = iconMarkup("copy", 14);
+        }, 1200);
+      });
+    });
+  }
+
+  function beginTurn(userText, imageCount) {
+    clearEmpty();
+    const turn = document.createElement("article");
+    turn.className = "turn";
+
+    const userRow = document.createElement("div");
+    userRow.className = "user-row";
+    const userAvatar = document.createElement("div");
+    userAvatar.className = "avatar user";
+    userAvatar.innerHTML = iconMarkup("user", 15);
+    const userBody = document.createElement("div");
+    userBody.className = "user-body";
+    const userMd = document.createElement("div");
+    userMd.className = "md";
+    userMd.innerHTML = renderMarkdown(userText);
+    const userActions = document.createElement("div");
+    userActions.className = "msg-actions";
+    userActions.appendChild(copyButton(function () { return userText; }));
+    userActions.appendChild(actionButton("edit", t("action.editResend"), function () { onEdit(userText, turn); }));
+    userBody.appendChild(userMd);
+    if (imageCount) {
+      const badge = document.createElement("div");
+      badge.className = "attach-badge";
+      badge.innerHTML = iconMarkup("image", 13) + "<span>" + imageCount + "</span>";
+      userBody.appendChild(badge);
+    }
+    userBody.appendChild(userActions);
+    userRow.appendChild(userAvatar);
+    userRow.appendChild(userBody);
+    turn.appendChild(userRow);
+
+    const assistantRow = document.createElement("div");
+    assistantRow.className = "assistant-row";
+    const botAvatar = document.createElement("div");
+    botAvatar.className = "avatar bot";
+    botAvatar.innerHTML = iconMarkup("bot", 15);
+    const assistantBody = document.createElement("div");
+    assistantBody.className = "assistant-body";
+    const foot = document.createElement("div");
+    foot.className = "turn-foot hidden";
+    assistantBody.appendChild(foot);
+    assistantRow.appendChild(botAvatar);
+    assistantRow.appendChild(assistantBody);
+    turn.appendChild(assistantRow);
+
+    container.appendChild(turn);
+    autoScroll(true);
+
+    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], usage: null };
+    return current;
+  }
+
+  function ensureTurn() {
+    if (!current) { beginTurn("", 0); }
+    return current;
+  }
+
+  function startTextBlock() {
+    const turn = ensureTurn();
+    turn.reason = null;
+    const block = document.createElement("div");
+    block.className = "block text";
+    const md = document.createElement("div");
+    md.className = "md";
+    block.appendChild(md);
+    turn.body.insertBefore(block, turn.foot);
+    turn.textBlock = { el: md, text: "", queued: false };
+    return turn.textBlock;
+  }
+
+  function scheduleTextRender(block) {
+    if (block.queued) { return; }
+    block.queued = true;
+    requestAnimationFrame(function () {
+      block.queued = false;
+      block.el.innerHTML = renderMarkdown(block.text);
+      autoScroll();
+    });
+  }
+
+  function appendText(chunk) {
+    const turn = ensureTurn();
+    if (!turn.textBlock) { startTextBlock(); }
+    turn.textBlock.text += chunk;
+    scheduleTextRender(turn.textBlock);
+  }
+
+  function appendReasoning(chunk) {
+    const turn = ensureTurn();
+    turn.textBlock = null;
+    if (!turn.reason) {
+      const details = document.createElement("details");
+      details.className = "reasoning";
+      details.open = true;
+      const summary = document.createElement("summary");
+      summary.innerHTML = iconMarkup("brain", 14) + "<span>" + escapeHtml(t("reasoning.title")) + "</span>";
+      const pre = document.createElement("pre");
+      details.appendChild(summary);
+      details.appendChild(pre);
+      turn.body.insertBefore(details, turn.foot);
+      turn.reason = { el: details, pre: pre, text: "" };
+    }
+    turn.reason.text += chunk;
+    turn.reason.pre.textContent = turn.reason.text;
+    autoScroll();
+  }
+
+  function buildToolCard(name, argsRaw) {
+    const args = parseArgs(argsRaw);
+    const details = document.createElement("details");
+    details.className = "tool running";
+    details.open = true;
+
+    const summary = document.createElement("summary");
+    const icon = document.createElement("span");
+    icon.className = "tool-icon";
+    icon.innerHTML = toolIconMarkup(name, 15);
+    const label = document.createElement("span");
+    label.className = "tool-name";
+    label.textContent = name || "tool";
+    const argsEl = document.createElement("span");
+    argsEl.className = "tool-args";
+    argsEl.textContent = toolSummary(name, args) || String(argsRaw || "").replace(/\s+/g, " ").slice(0, 120);
+    const status = document.createElement("span");
+    status.className = "tool-status";
+    status.innerHTML = '<span class="spinner tiny"></span>';
+
+    summary.appendChild(icon);
+    summary.appendChild(label);
+    summary.appendChild(argsEl);
+    summary.appendChild(status);
+    details.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "tool-body";
+    details.appendChild(body);
+
+    return { el: details, summary: summary, argsEl: argsEl, status: status, body: body, args: args, name: name, startedAt: Date.now() };
+  }
+
+  function addTool(name, argsRaw, id) {
+    const turn = ensureTurn();
+    turn.textBlock = null;
+    const card = buildToolCard(name, argsRaw);
+    if (id) { card.el.setAttribute("data-id", id); }
+    card.el.dataset.startedAt = String(card.startedAt);
+    turn.body.insertBefore(card.el, turn.foot);
+    turn.pending.push(card);
+    autoScroll();
+    return card;
+  }
+
+  function takePending(id, name) {
+    const turn = current;
+    if (!turn) { return null; }
+    if (id) {
+      for (let i = 0; i < turn.pending.length; i++) {
+        if (turn.pending[i].el.getAttribute("data-id") === id) { return turn.pending.splice(i, 1)[0]; }
+      }
+    }
+    for (let i = 0; i < turn.pending.length; i++) {
+      if (!name || turn.pending[i].name === name) { return turn.pending.splice(i, 1)[0]; }
+    }
+    return turn.pending.length ? turn.pending.shift() : null;
+  }
+
+  function finishTool(spec) {
+    const card = takePending(spec.id, spec.name);
+    if (!card) { return; }
+    const ok = spec.ok !== false;
+    const hasMs = spec.ms !== undefined && spec.ms !== null;
+    const elapsed = hasMs ? Number(spec.ms) : Date.now() - card.startedAt;
+    card.el.classList.remove("running");
+    card.el.classList.add(ok ? "done" : "failed");
+    card.status.innerHTML = '<span class="dot-mini"></span>' + (hasMs ? escapeHtml(formatMs(elapsed)) : "");
+
+    const output = spec.text === undefined || spec.text === null ? "" : String(spec.text);
+    const diffLines = buildDiffLines(card.name, card.args);
+    card.body.innerHTML = "";
+
+    if (diffLines.length) {
+      const sec = document.createElement("div");
+      sec.className = "tool-sec";
+      const head = document.createElement("div");
+      head.className = "tool-sec-head";
+      const title = document.createElement("span");
+      title.textContent = t("tool.diff");
+      head.appendChild(title);
+      head.appendChild(copyButton(function () { return diffLines.map(function (line) { return line.text; }).join("\n"); }));
+      sec.appendChild(head);
+      const diffWrap = document.createElement("div");
+      diffWrap.innerHTML = diffHtml(diffLines);
+      sec.appendChild(diffWrap.firstChild);
+      card.body.appendChild(sec);
+    }
+
+    const outSec = document.createElement("div");
+    outSec.className = "tool-sec";
+    const outHead = document.createElement("div");
+    outHead.className = "tool-sec-head";
+    const outTitle = document.createElement("span");
+    outTitle.textContent = t("tool.output");
+    outHead.appendChild(outTitle);
+    outHead.appendChild(copyButton(function () { return output; }));
+    outSec.appendChild(outHead);
+    const pre = document.createElement("pre");
+    pre.className = "tool-output";
+    pre.textContent = output || t("tool.noOutput");
+    outSec.appendChild(pre);
+    card.body.appendChild(outSec);
+
+    if (!ok) { card.el.open = true; }
+    autoScroll();
+  }
+
+  function showError(message) {
+    const turn = ensureTurn();
+    turn.textBlock = null;
+    const box = document.createElement("div");
+    box.className = "notice error";
+    box.innerHTML = iconMarkup("alert", 15) + "<div class=\"notice-body\"><b>" + escapeHtml(t("msg.error")) +
+      "</b><p>" + escapeHtml(String(message || "")) + "</p></div>";
+    turn.body.insertBefore(box, turn.foot);
+    autoScroll();
+  }
+
+  function showNotice(markdown, kind) {
+    clearEmpty();
+    const card = document.createElement("article");
+    card.className = "turn notice-turn";
+    const box = document.createElement("div");
+    box.className = "notice " + (kind || "info");
+    const body = document.createElement("div");
+    body.className = "notice-body md";
+    body.innerHTML = renderMarkdown(markdown);
+    box.appendChild(body);
+    card.appendChild(box);
+    container.appendChild(card);
+    autoScroll(true);
+    return card;
+  }
+
+  function renderTurnFoot(turn, usage) {
+    if (!usage) { turn.foot.classList.add("hidden"); return; }
+    const parts = [];
+    if (usage.model) { parts.push(escapeHtml(usage.model)); }
+    if (usage.contextLimit) {
+      const percent = Math.min(100, Math.round((Number(usage.contextUsed || 0) / usage.contextLimit) * 100));
+      parts.push(escapeHtml(t("usage.context") + " " + percent + "%"));
+    }
+    if (usage.input !== undefined || usage.output !== undefined) {
+      parts.push(escapeHtml("tok " + formatTokens(usage.input) + "/" + formatTokens(usage.output)));
+    }
+    if (usage.cacheRead) {
+      parts.push(escapeHtml(t("usage.cache") + " " + formatTokens(usage.cacheRead)));
+    }
+    if (usage.seconds) {
+      parts.push(escapeHtml(Number(usage.seconds).toFixed(1) + "s"));
+    }
+    if (!parts.length) { turn.foot.classList.add("hidden"); return; }
+    turn.foot.innerHTML = parts.join('<span class="sep">·</span>');
+    turn.foot.classList.remove("hidden");
+  }
+
+  function setUsage(usage) {
+    lastUsage = usage;
+    if (!current) { return; }
+    current.usage = usage;
+    renderTurnFoot(current, usage);
+  }
+
+  function getUsage() { return lastUsage; }
+
+  function endTurn(usage) {
+    if (current) {
+      const turn = current;
+      if (usage) { turn.usage = usage; }
+      if (turn.usage) { renderTurnFoot(turn, turn.usage); }
+      if (turn.textBlock && !turn.textBlock.text.trim()) {
+        turn.textBlock.el.innerHTML = '<span class="muted-note">' + escapeHtml(t("msg.emptyReply")) + "</span>";
+      }
+      const actions = document.createElement("div");
+      actions.className = "msg-actions assistant-actions";
+      actions.appendChild(copyButton(function () {
+        const parts = [];
+        turn.el.querySelectorAll(".block.text .md").forEach(function (node) { parts.push(node.innerText); });
+        return parts.join("\n\n");
+      }));
+      turn.body.appendChild(actions);
+      turn.pending = [];
+      current = null;
+    }
+    autoScroll();
+  }
+
+  function renderTurns(turns, usage) {
+    container.innerHTML = "";
+    emptyEl = null;
+    current = null;
+    if (!turns || !turns.length) {
+      container.appendChild(emptyClone());
+      lastUsage = usage || lastUsage;
+      return;
+    }
+    turns.forEach(function (turn) {
+      beginTurn(turn.user, turn.images);
+      const live = current;
+      (turn.blocks || []).forEach(function (block) {
+        if (block.type === "text") {
+          if (!live.textBlock) { startTextBlock(); }
+          live.textBlock.text = block.text;
+          live.textBlock.el.innerHTML = renderMarkdown(block.text);
+        } else if (block.type === "tool") {
+          live.textBlock = null;
+          const card = addTool(block.name, block.args, block.id);
+          if (block.result !== null && block.result !== undefined) {
+            finishTool({ id: block.id, name: block.name, text: block.result, ok: block.ok, ms: null });
+          }
+        } else if (block.type === "reasoning") {
+          appendReasoning(block.text);
+        }
+      });
+      if (turn.cancelled) {
+        const note = document.createElement("div");
+        note.className = "cancelled-note";
+        note.textContent = t("msg.stopped");
+        live.body.insertBefore(note, live.foot);
+      }
+      endTurn(usage);
+    });
+    lastUsage = usage || lastUsage;
+    scrollToBottom();
+  }
+
+  return {
+    container: container,
+    clear: clear,
+    beginTurn: beginTurn,
+    appendText: appendText,
+    appendReasoning: appendReasoning,
+    addTool: addTool,
+    finishTool: finishTool,
+    showError: showError,
+    showNotice: showNotice,
+    setUsage: setUsage,
+    getUsage: getUsage,
+    endTurn: endTurn,
+    renderTurns: renderTurns,
+    startTextBlock: startTextBlock,
+    scrollToBottom: scrollToBottom,
+    isNearBottom: nearBottom
+  };
+}

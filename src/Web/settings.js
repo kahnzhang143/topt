@@ -1,0 +1,311 @@
+// Settings drawer: general, memory, skills, MCP and about tabs.
+import { iconMarkup } from "./icons.js";
+import { t, getLang, applyI18n } from "./i18n.js";
+import { getJson, postJson } from "./api.js";
+
+export function createSettings(options) {
+  const el = options.el;
+  const services = options.services;
+  const modelSelect = options.modelSelect;
+  const agentSelect = options.agentSelect;
+  const languageSelect = options.languageSelect;
+  const themeSelect = options.themeSelect;
+  const modeLabel = options.modeLabel;
+  const saveBtn = options.saveBtn;
+  const memorySearch = options.memorySearch;
+  const memorySearchBtn = options.memorySearchBtn;
+  const memoryList = options.memoryList;
+  const memoryTitle = options.memoryTitle;
+  const memoryContent = options.memoryContent;
+  const memoryAdd = options.memoryAdd;
+  const skillList = options.skillList;
+  const skillDetail = options.skillDetail;
+  const mcpList = options.mcpList;
+  const aboutVersion = options.aboutVersion;
+  const aboutWorkspace = options.aboutWorkspace;
+  const aboutTools = options.aboutTools;
+  const aboutSession = options.aboutSession;
+  const exportBtn = options.exportBtn;
+  const shortcutsBtn = options.shortcutsBtn;
+
+  let lastFocus = null;
+
+  function activateTab(name) {
+    el.querySelectorAll(".tab").forEach(function (tab) {
+      tab.classList.toggle("active", tab.getAttribute("data-tab") === name);
+    });
+    el.querySelectorAll(".panel").forEach(function (panel) {
+      panel.classList.toggle("hidden", panel.getAttribute("data-panel") !== name);
+    });
+  }
+
+  function loadGeneral() {
+    getJson("/api/settings").then(function (info) {
+      modelSelect.innerHTML = "";
+      let hasCurrent = false;
+      (info.models || []).forEach(function (item) {
+        const optionEl = document.createElement("option");
+        optionEl.value = item.display;
+        optionEl.textContent = item.display + (item.context ? "  ctx=" + item.context : "");
+        if (item.display === info.model) { optionEl.selected = true; hasCurrent = true; }
+        modelSelect.appendChild(optionEl);
+      });
+      if (!hasCurrent && info.model) {
+        const extra = document.createElement("option");
+        extra.value = info.model;
+        extra.textContent = info.model;
+        extra.selected = true;
+        modelSelect.insertBefore(extra, modelSelect.firstChild);
+      }
+      agentSelect.innerHTML = "";
+      (info.agents || []).forEach(function (agent) {
+        const optionEl = document.createElement("option");
+        optionEl.value = agent;
+        optionEl.textContent = agent;
+        if (agent === info.agent) { optionEl.selected = true; }
+        agentSelect.appendChild(optionEl);
+      });
+      languageSelect.value = info.hasLanguage ? (info.language || "zh") : getLang();
+      themeSelect.value = document.documentElement.getAttribute("data-theme") || info.theme || "dark";
+      modeLabel.textContent = info.readOnly ? t("setting.readOnly") : t("setting.readWrite");
+      if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
+    }).catch(function () {});
+  }
+
+  function loadAbout(state) {
+    if (!state) { return; }
+    if (aboutVersion) { aboutVersion.textContent = state.version || "—"; }
+    if (aboutWorkspace) { aboutWorkspace.textContent = state.project || "—"; }
+    if (aboutTools) { aboutTools.textContent = String(state.tools || 0); }
+    if (aboutSession) { aboutSession.textContent = state.session ? (state.session.title || state.session.id) : "—"; }
+  }
+
+  async function saveGeneral() {
+    const tasks = [];
+    if (modelSelect.value) { tasks.push(postJson("/api/model", { model: modelSelect.value })); }
+    if (agentSelect.value) { tasks.push(postJson("/api/agent", { agent: agentSelect.value })); }
+    if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
+    services.applyTheme(themeSelect.value);
+    try { await postJson("/api/theme", { theme: themeSelect.value }); } catch (err) { /* best effort */ }
+    try {
+      await Promise.all(tasks);
+      services.setLanguage(languageSelect.value);
+      services.refreshState();
+      services.toast(t("setting.saved"), "success");
+    } catch (err) {
+      services.toast(err.message || t("toast.requestFailed"), "error");
+    }
+  }
+
+  function renderMemory(items) {
+    memoryList.innerHTML = "";
+    if (!items || !items.length) {
+      memoryList.innerHTML = '<div class="hint">' + t("memory.empty") + "</div>";
+      return;
+    }
+    items.forEach(function (item) {
+      const row = document.createElement("div");
+      row.className = "item";
+      const head = document.createElement("div");
+      head.className = "item-head";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.title || item.id;
+      const scope = document.createElement("span");
+      scope.className = "chip " + (item.scope === "global" ? "off" : "on");
+      scope.textContent = item.scope || "project";
+      const del = document.createElement("button");
+      del.className = "mini-btn";
+      del.type = "button";
+      del.title = t("session.delete");
+      del.innerHTML = iconMarkup("trash", 13);
+      del.addEventListener("click", function () {
+        postJson("/api/memory/forget", { id: item.id }).then(function () {
+          services.toast(t("memory.deleted"), "success");
+          loadMemory(memorySearch.value.trim());
+        }).catch(function () {});
+      });
+      head.appendChild(title);
+      head.appendChild(scope);
+      head.appendChild(del);
+      const body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = item.content || "";
+      row.appendChild(head);
+      row.appendChild(body);
+      memoryList.appendChild(row);
+    });
+  }
+
+  function loadMemory(query) {
+    const url = "/api/memory" + (query ? "?query=" + encodeURIComponent(query) : "");
+    getJson(url).then(function (info) { renderMemory(info.items || []); }).catch(function () {});
+  }
+
+  function addMemory() {
+    const title = memoryTitle.value.trim();
+    const content = memoryContent.value.trim();
+    if (!title && !content) { return; }
+    postJson("/api/memory", { title: title || content, content: content || title }).then(function () {
+      memoryTitle.value = "";
+      memoryContent.value = "";
+      services.toast(t("memory.added"), "success");
+      loadMemory();
+    }).catch(function () {});
+  }
+
+  function renderSkills(items) {
+    skillList.innerHTML = "";
+    skillDetail.classList.add("hidden");
+    if (!items || !items.length) {
+      skillList.innerHTML = '<div class="hint">' + t("skills.empty") + "</div>";
+      return;
+    }
+    items.forEach(function (item) {
+      const row = document.createElement("div");
+      row.className = "item";
+      const head = document.createElement("div");
+      head.className = "item-head";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.name;
+      const view = document.createElement("button");
+      view.className = "mini-btn";
+      view.type = "button";
+      view.title = t("skills.view");
+      view.innerHTML = iconMarkup("chevronRight", 13);
+      view.addEventListener("click", function () {
+        getJson("/api/skills?name=" + encodeURIComponent(item.name)).then(function (info) {
+          skillDetail.textContent = info.content || "(no content)";
+          skillDetail.classList.remove("hidden");
+        }).catch(function () {});
+      });
+      head.appendChild(title);
+      head.appendChild(view);
+      const body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = item.description || "";
+      row.appendChild(head);
+      row.appendChild(body);
+      skillList.appendChild(row);
+    });
+  }
+
+  function loadSkills() {
+    getJson("/api/skills").then(function (info) { renderSkills(info.items || []); }).catch(function () {});
+  }
+
+  function renderMcp(items) {
+    mcpList.innerHTML = "";
+    if (!items || !items.length) {
+      mcpList.innerHTML = '<div class="hint">' + t("mcp.empty") + "</div>";
+      return;
+    }
+    items.forEach(function (item) {
+      const row = document.createElement("div");
+      row.className = "item";
+      const head = document.createElement("div");
+      head.className = "item-head";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = item.name;
+      const chip = document.createElement("span");
+      chip.className = "chip " + (item.running ? "on" : "off");
+      chip.textContent = item.running ? t("mcp.running") : t("mcp.stopped");
+      const restart = document.createElement("button");
+      restart.className = "mini-btn";
+      restart.type = "button";
+      restart.title = t("mcp.restart");
+      restart.innerHTML = iconMarkup("refresh", 13);
+      restart.addEventListener("click", function () {
+        postJson("/api/mcp/restart", { name: item.name }).then(function () {
+          services.toast(t("setting.saved"), "success");
+          loadMcp();
+        }).catch(function () {
+          services.toast(t("mcp.restartUnsupported"), "info");
+        });
+      });
+      head.appendChild(title);
+      head.appendChild(chip);
+      head.appendChild(restart);
+      const body = document.createElement("div");
+      body.className = "item-body";
+      body.textContent = (item.transport || "stdio") + " · " + t("mcp.tools", item.tools || 0);
+      row.appendChild(head);
+      row.appendChild(body);
+      mcpList.appendChild(row);
+    });
+  }
+
+  function loadMcp() {
+    getJson("/api/mcp").then(function (info) { renderMcp(info.items || []); }).catch(function () {});
+  }
+
+  function focusables() {
+    return Array.prototype.slice.call(el.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter(function (node) { return !node.disabled && node.offsetParent !== null; });
+  }
+
+  function onKeydown(event) {
+    if (event.key === "Escape") { event.preventDefault(); close(); return; }
+    if (event.key !== "Tab") { return; }
+    const nodes = focusables();
+    if (!nodes.length) { return; }
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+
+  function open(tab) {
+    lastFocus = document.activeElement;
+    el.classList.remove("hidden");
+    activateTab(tab || "general");
+    applyI18n(el);
+    loadGeneral();
+    loadMemory();
+    loadSkills();
+    loadMcp();
+    if (services.getState) { loadAbout(services.getState()); }
+    const nodes = focusables();
+    if (nodes.length) { nodes[0].focus(); }
+  }
+
+  function close() {
+    el.classList.add("hidden");
+    if (lastFocus && lastFocus.focus) { lastFocus.focus(); }
+  }
+
+  el.addEventListener("click", function (event) {
+    if (event.target.closest("[data-close]")) { close(); }
+  });
+  document.addEventListener("keydown", function (event) {
+    if (!el.classList.contains("hidden")) { onKeydown(event); }
+  });
+
+  el.querySelectorAll(".tab").forEach(function (tab) {
+    tab.addEventListener("click", function () { activateTab(tab.getAttribute("data-tab")); });
+  });
+  saveBtn.addEventListener("click", saveGeneral);
+  memorySearchBtn.addEventListener("click", function () { loadMemory(memorySearch.value.trim()); });
+  memorySearch.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { loadMemory(memorySearch.value.trim()); }
+  });
+  memoryAdd.addEventListener("click", addMemory);
+  if (exportBtn) {
+    exportBtn.addEventListener("click", function () {
+      postJson("/api/command", { name: "export", args: "" }).then(function (result) {
+        services.showNotice(result.markdown || "", "info");
+        services.toast(t("toast.exported"), "success");
+      }).catch(function (err) { services.toast(err.message || t("toast.requestFailed"), "error"); });
+    });
+  }
+  if (shortcutsBtn) { shortcutsBtn.addEventListener("click", function () { services.showShortcuts(); }); }
+
+  return {
+    open: open,
+    close: close,
+    refreshAbout: loadAbout,
+    activateTab: activateTab
+  };
+}

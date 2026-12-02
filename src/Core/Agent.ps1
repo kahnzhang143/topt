@@ -274,7 +274,8 @@ function Invoke-OcAgentTurn {
     param(
         [string]$Text,
         [bool]$Quiet = $false,
-        [bool]$Json = $false
+        [bool]$Json = $false,
+        $Attachments = $null
     )
 
     $config = Get-OcConfig
@@ -287,12 +288,14 @@ function Invoke-OcAgentTurn {
     $expanded = Expand-OcFileMentions -Text $processedText
     $displayText = $expanded.Original
     $wireText = $expanded.Text
+    $turnAttachments = @($expanded.Attachments)
+    if ($Attachments) { $turnAttachments += @($Attachments) }
 
     $userMessage = @{
         role        = 'user'
         content     = $wireText
         display     = $displayText
-        attachments = @($expanded.Attachments)
+        attachments = $turnAttachments
         at          = Get-OcNowIso
     }
     Add-OcSessionMessage -Message $userMessage | Out-Null
@@ -300,7 +303,7 @@ function Invoke-OcAgentTurn {
     Save-OcSession
 
     if ($Json) {
-        Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = @($expanded.Attachments).Count }
+        Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = $turnAttachments.Count }
     }
 
     $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText
@@ -444,6 +447,21 @@ function Invoke-OcAgentTurn {
                 -CacheReadTokens ([int]$response.usage.cacheRead) -CacheWriteTokens ([int]$response.usage.cacheWrite)
             Save-OcSession
 
+            if ($Json) {
+                Write-OcJsonEvent -Type 'usage' -Data @{
+                    model         = $model.display
+                    input         = [int]$response.usage.input
+                    output        = [int]$response.usage.output
+                    cacheRead     = [int]$response.usage.cacheRead
+                    cacheWrite    = [int]$response.usage.cacheWrite
+                    contextUsed   = (Get-OcMessagesTokens -Messages $messages)
+                    contextLimit  = [int]$model.context
+                    seconds       = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+                    sessionInput  = [int]$session.usage.input
+                    sessionOutput = [int]$session.usage.output
+                }
+            }
+
             if (-not $response.toolCalls -or @($response.toolCalls).Count -eq 0) {
                 if ($renderer) { Complete-OcStreamRenderer -Renderer $renderer }
                 if ($Quiet -and -not $Json) {
@@ -473,9 +491,10 @@ function Invoke-OcAgentTurn {
                 if ($tool -and $tool.source) { $source = $tool.source }
 
                 if ($Json) {
-                    Write-OcJsonEvent -Type 'tool' -Data @{ name = $toolName; arguments = $call.function.arguments }
+                    Write-OcJsonEvent -Type 'tool' -Data @{ name = $toolName; arguments = $call.function.arguments; id = [string]$call.id; step = $step }
                 }
 
+                $toolStarted = Get-Date
                 $toolArguments = @{}
                 $argumentError = $null
                 try {
@@ -512,11 +531,16 @@ function Invoke-OcAgentTurn {
                     }
                 }
 
+                $toolOk = $true
+                if ($argumentError) { $toolOk = $false }
+                elseif ([string]$toolResult -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Blocked by permission|Denied|Missing required)") { $toolOk = $false }
+                $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
+
                 if (-not $Quiet) {
                     Write-OcToolResult -Text $toolResult -ToolName $toolName
                 }
                 elseif ($Json) {
-                    Write-OcJsonEvent -Type 'tool_result' -Data @{ name = $toolName; text = $toolResult }
+                    Write-OcJsonEvent -Type 'tool_result' -Data @{ name = $toolName; text = $toolResult; id = [string]$call.id; step = $step; ok = $toolOk; ms = $toolMs }
                 }
                 else {
                     [Console]::Error.WriteLine("[tool] ${toolName}: " + ([string]$toolResult).Split("`n")[0])

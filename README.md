@@ -10,7 +10,7 @@
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
 | 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\topt` 并生成 `topt` 启动器 |
-| Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片、会话切换 |
+| Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片（含 diff）、斜杠命令、@文件、图片粘贴、会话管理、中英切换 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -64,22 +64,36 @@ topt -Web -WebPort 8080   # 换端口
 
 | 能力 | 说明 |
 |---|---|
-| 流式输出 | SSE 实时推送模型文本与思考过程 |
-| Markdown | 标题、列表、引用、行内代码、代码块（带复制按钮） |
-| 工具调用 | 每个工具一张可折叠卡片，显示参数与结果，运行中有高亮 |
-| 会话 | 侧栏列出最近会话，可新建、切换（会加载历史消息） |
-| 主题 | 深色 / 浅色切换，浏览器记住选择 |
-| 状态 | 模型、工作区、工具数、只读模式、连接状态 |
+| 流式输出 | SSE 实时推送模型文本与思考过程，支持按步骤堆叠多条回答 |
+| Markdown | 标题、有序/无序/嵌套列表、任务列表、表格、引用、行内代码、代码块（带自研语法高亮与复制按钮） |
+| 工具调用 | 每个工具一张可折叠卡片，用调用 id 精确配对；`edit` / `write` / `patch` 显示彩色 diff，其余显示输出，均可复制 |
+| 用量 | 每个回合显示模型、上下文占用、tokens、缓存命中与耗时，顶栏显示上下文占用 |
+| 会话 | 侧栏搜索、重命名、删除；切换会话会重放历史（含工具调用） |
+| 命令 | 输入 `/` 弹出命令面板：`/diff` `/undo` `/compact` `/todo` `/status` `/export` `/init` `/theme` `/language` 等 |
+| 文件 | 输入 `@` 弹出文件补全，支持拖拽或粘贴图片（PNG/JPEG/GIF/WebP，≤5MB） |
+| 消息操作 | 复制、编辑并重发、重新生成（基于服务端 rewind，不重复上下文） |
+| 界面 | 深色 / 浅色主题、中英文切换（与 CLI 设置同步）、响应式侧栏、键盘快捷键、无障碍焦点管理 |
+| 状态 | 模型、工作区、工具数、权限模式、连接状态 |
 
 本地接口（只在本机监听，无鉴权，请勿暴露到公网）：
 
 ```text
-GET  /api/state         配置、会话、模型、工具数
-POST /api/chat          发送消息 {"text": "..."}
-GET  /api/stream        SSE 事件流
-POST /api/cancel        取消当前回合
-POST /api/session/new   新建会话
-POST /api/session/open  打开会话 {"id": "..."}
+GET  /api/state              配置、会话、模型、用量、工具数
+GET  /api/stream             SSE 事件流（连接即推送 ready 快照与状态变更）
+POST /api/chat               发送消息 {"text": "...", "images": [{"mediaType","data","name"}]}
+POST /api/cancel             取消当前回合
+GET  /api/commands           斜杠命令与工具名列表
+POST /api/command            执行命令 {"name": "/diff", "args": ""}
+GET  /api/files?query=       项目文件补全
+GET  /api/sessions?query=    会话搜索
+GET  /api/session/current    当前会话的完整回合（含工具调用）
+POST /api/session/new        新建会话
+POST /api/session/open       打开会话 {"id": "..."}
+POST /api/session/rename     重命名 {"id", "title"}
+POST /api/session/delete     删除 {"id"}
+POST /api/session/rewind     回退到第 N 个用户回合 {"keepUserTurns": N}
+POST /api/model|/agent|/language|/theme   切换模型 / Agent / 语言 / 主题
+GET  /api/memory|/skills|/mcp   记忆 / Skill / MCP
 ```
 
 Web 端的权限行为与 `-Yes` 相同（自动批准），需要严格限制时用 `topt -Web -ReadOnly` 启动。

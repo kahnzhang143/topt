@@ -74,10 +74,15 @@ function Send-OcWebStatic {
     $contentType = switch ($extension) {
         '.html' { 'text/html; charset=utf-8' }
         '.js' { 'application/javascript; charset=utf-8' }
+        '.mjs' { 'application/javascript; charset=utf-8' }
         '.css' { 'text/css; charset=utf-8' }
+        '.json' { 'application/json; charset=utf-8' }
         '.svg' { 'image/svg+xml' }
         '.png' { 'image/png' }
+        '.jpg' { 'image/jpeg' }
         '.ico' { 'image/x-icon' }
+        '.txt' { 'text/plain; charset=utf-8' }
+        '.woff2' { 'font/woff2' }
         default { 'application/octet-stream' }
     }
 
@@ -96,8 +101,368 @@ function Send-OcWebStatic {
     }
 }
 
+function Get-OcWebLanguageExplicit {
+    # ui.language has a default ('en'), so only the user config file tells us
+    # whether the user actually chose a language.
+    try {
+        $path = Get-OcUserConfigPath
+        if (-not (Test-Path -LiteralPath $path)) { return $false }
+        $data = Read-OcJsonFile -Path $path
+        if ($null -eq $data -or $null -eq $data.ui) { return $false }
+        return [bool]$data.ui.language
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-OcWebState {
+    param($State)
+
+    $modelDisplay = $null
+    $contextLimit = 0
+    try {
+        $resolved = Get-OcCurrentModel -AgentName $State.AgentName
+        $modelDisplay = $resolved.display
+        $contextLimit = [int]$resolved.context
+    }
+    catch { }
+
+    $sessionList = @()
+    foreach ($item in @(Get-OcSessionList -ProjectRoot (Get-OcProjectRoot) | Select-Object -First 50)) {
+        $sessionList += @{
+            id        = [string]$item.id
+            title     = [string]$item.title
+            updatedAt = [string]$item.updated
+            messages  = [int]$item.messages
+            model     = [string]$item.model
+            agent     = [string]$item.agent
+        }
+    }
+
+    $session = $script:Session
+    $sessionInfo = $null
+    $usage = $null
+    if ($session) {
+        $usage = @{
+            input      = [int]$session.usage.input
+            output     = [int]$session.usage.output
+            cacheRead  = [int]$session.usage.cacheRead
+            cacheWrite = [int]$session.usage.cacheWrite
+        }
+        $sessionInfo = @{
+            id        = [string]$session.id
+            title     = [string]$session.title
+            messages  = @($session.messages).Count
+            model     = [string]$session.model
+            agent     = [string]$session.agent
+            createdAt = [string]$session.createdAt
+            updatedAt = [string]$session.updatedAt
+        }
+    }
+
+    return @{
+        project      = (Get-OcProjectRoot)
+        model        = $modelDisplay
+        contextLimit = $contextLimit
+        agent        = $State.AgentName
+        language     = (Get-OcLanguage)
+        hasLanguage  = (Get-OcWebLanguageExplicit)
+        theme        = (Get-OcConfig).ui.theme
+        version      = (Get-OcVersion)
+        readOnly     = [bool]$State.ReadOnly
+        busy         = [bool]$State.Busy
+        tools        = @(Get-OcToolNames).Count
+        session      = $sessionInfo
+        usage        = $usage
+        sessions     = $sessionList
+    }
+}
+
+function Get-OcWebTurns {
+    param($Session)
+
+    $turns = @()
+    if (-not $Session) { return $turns }
+    $current = $null
+
+    foreach ($message in @($Session.messages)) {
+        if ($null -eq $message) { continue }
+        $role = [string]$message.role
+        if ($role -eq 'system') { continue }
+
+        if ($role -eq 'user') {
+            $text = [string]$message.display
+            if (-not $text) { $text = [string]$message.content }
+            $current = @{
+                at          = [string]$message.at
+                user        = $text
+                images      = @($message.attachments).Count
+                cancelled   = [bool]$message.cancelled
+                blocks      = @()
+            }
+            $turns += $current
+            continue
+        }
+
+        if ($null -eq $current) {
+            $current = @{ at = $null; user = ''; images = 0; cancelled = $false; blocks = @() }
+            $turns += $current
+        }
+
+        if ($role -eq 'assistant') {
+            $content = [string]$message.content
+            if ($content) { $current.blocks += @{ type = 'text'; text = $content } }
+            foreach ($call in @($message.tool_calls)) {
+                if ($null -eq $call) { continue }
+                $name = ''
+                $args = ''
+                if ($call.function) {
+                    $name = [string]$call.function.name
+                    $args = [string]$call.function.arguments
+                }
+                $current.blocks += @{
+                    type   = 'tool'
+                    id     = [string]$call.id
+                    name   = $name
+                    args   = $args
+                    result = $null
+                    ok     = $true
+                    ms     = $null
+                }
+            }
+            $current.cancelled = [bool]$message.cancelled
+            continue
+        }
+
+        if ($role -eq 'tool') {
+            $callId = [string]$message.tool_call_id
+            $name = [string]$message.name
+            $matched = $false
+            for ($index = $current.blocks.Count - 1; $index -ge 0; $index--) {
+                $block = $current.blocks[$index]
+                if ($block.type -ne 'tool') { continue }
+                if ($callId -and $block.id -eq $callId) { $block.result = [string]$message.content; $matched = $true; break }
+                if (-not $callId -and $null -eq $block.result -and $block.name -eq $name) { $block.result = [string]$message.content; $matched = $true; break }
+            }
+            if (-not $matched) {
+                $current.blocks += @{ type = 'tool'; id = $callId; name = $name; args = ''; result = [string]$message.content; ok = $true; ms = $null }
+            }
+            continue
+        }
+    }
+
+    foreach ($turn in $turns) {
+        foreach ($block in @($turn.blocks)) {
+            if ($block.type -ne 'tool') { continue }
+            if ($null -eq $block.result) { $block.result = ''; continue }
+            if ($block.result -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Blocked by permission|Denied|Missing required)") { $block.ok = $false }
+        }
+    }
+
+    return $turns
+}
+
+function Get-OcWebCommands {
+    $items = @()
+    foreach ($command in @(Get-OcSlashCommandList)) {
+        $items += @{ name = [string]$command.name; description = [string]$command.description }
+    }
+    return $items
+}
+
+function Get-OcWebStatus {
+    param($State)
+
+    $config = Get-OcConfig
+    $session = $script:Session
+    $model = $null
+    $contextLimit = 0
+    try {
+        $resolved = Get-OcCurrentModel -AgentName $State.AgentName
+        $model = $resolved.display
+        $contextLimit = [int]$resolved.context
+    }
+    catch { }
+
+    $pairs = @()
+    $pairs += 'Project: ' + (Get-OcProjectRoot)
+    $pairs += 'Model: ' + $(if ($model) { $model } else { '(none)' })
+    $pairs += 'Agent: ' + $State.AgentName
+    $pairs += 'Language: ' + (Get-OcLanguage)
+    $pairs += 'Theme: ' + $config.ui.theme
+    $pairs += 'Permission: ' + $(if ($State.ReadOnly) { 'read-only' } else { 'read-write' })
+    $pairs += 'Tools: ' + @(Get-OcToolNames).Count
+    if ($session) {
+        $pairs += 'Session: ' + [string]$session.id
+        $pairs += 'Messages: ' + @($session.messages).Count
+        $pairs += 'Tokens in/out: ' + ([int]$session.usage.input) + ' / ' + ([int]$session.usage.output)
+        $pairs += 'Cache read/write: ' + ([int]$session.usage.cacheRead) + ' / ' + ([int]$session.usage.cacheWrite)
+    }
+
+    $md = (($pairs | ForEach-Object { '- ' + $_ }) -join "`n")
+    return @{ ok = $true; kind = 'status'; markdown = ("### Status`n`n" + $md); data = @{ project = (Get-OcProjectRoot); model = $model; agent = $State.AgentName; contextLimit = $contextLimit } }
+}
+
+function Get-OcWebExport {
+    $session = $script:Session
+    if (-not $session) { return @{ ok = $false; error = 'No session is active.' } }
+
+    $lines = @()
+    $lines += '# ' + [string]$session.title
+    $lines += ''
+    $lines += 'Model: ' + [string]$session.model
+    $lines += 'Session: ' + [string]$session.id
+    $lines += ''
+    foreach ($message in @($session.messages)) {
+        if ([string]$message.role -eq 'system') { continue }
+        $lines += '## ' + [string]$message.role
+        $lines += ''
+        if ($message.content) { $lines += [string]$message.content }
+        if ($message.tool_calls) {
+            $lines += ''
+            $lines += '```json'
+            $lines += (ConvertTo-OcJson -InputObject $message.tool_calls -Pretty)
+            $lines += '```'
+        }
+        $lines += ''
+    }
+    return @{ ok = $true; kind = 'markdown'; title = [string]$session.title; markdown = ($lines -join "`n") }
+}
+
+function Invoke-OcWebCommand {
+    param($State, [string]$Name, [string]$Arguments)
+
+    $command = ([string]$Name).Trim().TrimStart('/').ToLowerInvariant()
+
+    switch ($command) {
+        'diff' {
+            $relative = @()
+            foreach ($file in @(Get-OcSessionChangedFiles)) { $relative += (ConvertTo-OcRelativePath -Path $file) }
+
+            $statusText = ''
+            $statText = ''
+            $diffText = ''
+            $hasGit = Test-OcCommand -Name 'git'
+            if ($hasGit) {
+                try { $statusText = (Invoke-OcGitCommand -Arguments @('status', '--short')).text } catch { }
+                try { $statText = (Invoke-OcGitCommand -Arguments @('diff', '--stat')).text } catch { }
+                try { $diffText = (Invoke-OcGitCommand -Arguments @('diff', '--no-color')).text } catch { }
+            }
+
+            $md = @()
+            $md += '### Session edits'
+            if ($relative.Count -eq 0) { $md += '_(no file changed in this session)_' }
+            else { foreach ($item in $relative) { $md += ('- `' + $item + '`') } }
+
+            if (-not $hasGit) {
+                $md += ''
+                $md += 'git is not installed; showing session edits only.'
+            }
+            else {
+                $md += ''
+                $md += '### git status'
+                $md += '```'
+                $md += $(if ($statusText) { $statusText } else { '(clean)' })
+                $md += '```'
+                if ($statText) {
+                    $md += '### git diff --stat'
+                    $md += '```'
+                    $md += $statText
+                    $md += '```'
+                }
+                if ($diffText) {
+                    $lines = @($diffText -split "`n")
+                    $limit = 400
+                    if ($lines.Count -gt $limit) {
+                        $md += '### git diff'
+                        $md += '```diff'
+                        $md += ($lines[0..($limit - 1)] -join "`n")
+                        $md += '```'
+                        $md += ("_($($lines.Count - $limit) more lines truncated)_")
+                    }
+                    else {
+                        $md += '### git diff'
+                        $md += '```diff'
+                        $md += $diffText
+                        $md += '```'
+                    }
+                }
+            }
+            return @{ ok = $true; kind = 'diff'; markdown = ($md -join "`n"); data = @{ files = $relative; status = $statusText; stat = $statText } }
+        }
+        'undo' {
+            if ($Arguments -match '^(all|everything|\*)$') {
+                $restored = Undo-OcAllSnapshots
+                $message = if ($restored -eq 0) { 'There is no file change to undo in this session.' } else { "Restored $restored file change(s)." }
+                return @{ ok = $true; kind = 'notice'; markdown = $message; data = @{ restored = $restored } }
+            }
+            $entry = Undo-OcSnapshot
+            return @{ ok = $true; kind = 'notice'; markdown = ('Restored `' + (ConvertTo-OcRelativePath -Path $entry.path) + '`'); data = @{ path = [string]$entry.path } }
+        }
+        'compact' {
+            $before = @($script:Session.messages).Count
+            $messages = Invoke-OcCompaction -Messages $script:Session.messages -Force
+            $script:Session.messages = $messages
+            Save-OcSession
+            $after = @($script:Session.messages).Count
+            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            return @{ ok = $true; kind = 'notice'; markdown = ("Compacted the conversation ($before -> $after messages)."); data = @{ before = $before; after = $after } }
+        }
+        'todo' {
+            $todos = @($script:Session.todos)
+            $md = @('### Todos')
+            if ($todos.Count -eq 0) { $md += '_(no todos)_' }
+            else {
+                foreach ($todo in $todos) {
+                    $mark = '[ ]'
+                    switch ([string]$todo.status) {
+                        'in_progress' { $mark = '[~]' }
+                        'completed' { $mark = '[x]' }
+                        'cancelled' { $mark = '[-]' }
+                    }
+                    $md += ('- ' + $mark + ' ' + [string]$todo.title)
+                }
+            }
+            return @{ ok = $true; kind = 'todo'; markdown = ($md -join "`n"); data = @{ todos = $todos } }
+        }
+        'status' { return (Get-OcWebStatus -State $State) }
+        'export' { return (Get-OcWebExport) }
+        'init' {
+            $path = Join-Path (Get-OcProjectRoot) 'AGENTS.md'
+            if (Test-Path -LiteralPath $path) {
+                return @{ ok = $true; kind = 'notice'; markdown = ("AGENTS.md already exists: `'$path`'"); data = @{ path = $path; existed = $true } }
+            }
+            $template = @'
+# AGENTS.md
+
+## Project
+
+Describe what this project does and where the important code lives.
+
+## Commands
+
+- Build:
+- Test:
+- Lint:
+
+## Conventions
+
+- Code style:
+- Files and directories to avoid:
+- Review and verification expectations:
+'@
+            Write-OcTextFile -Path $path -Text ($template + [Environment]::NewLine)
+            return @{ ok = $true; kind = 'notice'; markdown = ('Created `AGENTS.md` at the project root.'); data = @{ path = $path } }
+        }
+        default {
+            return @{ ok = $false; error = ("Unknown command: " + $command) }
+        }
+    }
+}
+
 function Start-OcWebTurn {
-    param($State, [string]$Text)
+    param($State, [string]$Text, $Attachments = $null)
 
     $moduleRoot = $script:ModuleRoot
     if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
@@ -112,7 +477,7 @@ function Start-OcWebTurn {
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $Queue, $ReadOnly, $State, $AgentName)
+            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $Queue, $ReadOnly, $State, $AgentName, $Attachments)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
@@ -122,7 +487,7 @@ function Start-OcWebTurn {
             Set-OcEventSink -Sink ({ param($event) $Queue.Enqueue($event) }.GetNewClosure())
 
             try {
-                [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true)
+                [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
             }
             catch {
                 $Queue.Enqueue(@{ type = 'error'; message = [string]$_.Exception.Message; at = (Get-OcNowIso) })
@@ -131,7 +496,7 @@ function Start-OcWebTurn {
                 $Queue.Enqueue(@{ type = 'done'; at = (Get-OcNowIso) })
                 $State.Busy = $false
             }
-        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State).AddArgument($agentName)
+        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments)
 
     $State.TurnPowerShell = $powerShell
     $State.TurnHandle = $powerShell.BeginInvoke()
@@ -151,6 +516,9 @@ function Start-OcWebSse {
 
     try {
         $writer.WriteLine('retry: 1000')
+        $writer.WriteLine('')
+        # Tell the client the stream is live so it can render immediately.
+        $writer.WriteLine('data: ' + (ConvertTo-OcJson -InputObject @{ type = 'ready'; at = (Get-OcNowIso) }))
         $writer.WriteLine('')
         $pingAt = (Get-Date).AddSeconds(15)
         $deadline = (Get-Date).AddHours(4)
@@ -195,25 +563,66 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'GET' -and $path -eq '/api/state') {
-        $modelDisplay = $null
-        try { $modelDisplay = (Get-OcCurrentModel -AgentName $script:CurrentAgent).display } catch { }
+        Send-OcWebJson -Context $Context -Object (Get-OcWebState -State $State)
+        return
+    }
 
-        $sessionList = @()
-        foreach ($item in @(Get-OcSessionList -ProjectRoot (Get-OcProjectRoot) | Select-Object -First 30)) {
-            $sessionList += @{ id = $item.id; title = $item.title; updatedAt = $item.updatedAt }
-        }
-
+    if ($method -eq 'GET' -and $path -eq '/api/session/current') {
         $session = $script:Session
-        Send-OcWebJson -Context $Context -Object @{
-            project  = (Get-OcProjectRoot)
-            model    = $modelDisplay
-            agent    = $State.AgentName
-            readOnly = [bool]$State.ReadOnly
-            busy     = [bool]$State.Busy
-            tools    = @(Get-OcToolNames).Count
-            session  = $(if ($session) { @{ id = $session.id; title = $session.title; messages = @($session.messages).Count; model = $session.model } } else { $null })
-            sessions = $sessionList
+        $payload = @{
+            ok    = $true
+            turns = @(Get-OcWebTurns -Session $session)
+            usage = $(if ($session) { @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite } } else { $null })
         }
+        Send-OcWebJson -Context $Context -Object $payload
+        return
+    }
+
+    if ($method -eq 'GET' -and $path -eq '/api/commands') {
+        Send-OcWebJson -Context $Context -Object @{ commands = @(Get-OcWebCommands); tools = @(Get-OcToolNames) }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/command') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $name = [string]$body.name
+        $arguments = [string]$body.args
+        if (-not $name) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'name is required' } -StatusCode 400
+            return
+        }
+        try {
+            $result = Invoke-OcWebCommand -State $State -Name $name -Arguments $arguments
+            if (-not $result.ok) {
+                Send-OcWebJson -Context $Context -Object $result -StatusCode 400
+            }
+            else {
+                Send-OcWebJson -Context $Context -Object $result
+            }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
+    if ($method -eq 'GET' -and $path -eq '/api/files') {
+        $query = [string]$Context.Request.QueryString['query']
+        $limit = 40
+        $needle = ''
+        if ($query) { $needle = $query.ToLowerInvariant() }
+        $items = @()
+        try {
+            $projectRoot = Get-OcProjectRoot
+            foreach ($file in @(Get-OcProjectFiles -Root $projectRoot)) {
+                $relative = (ConvertTo-OcRelativePath -Path $file.FullName) -replace '\\', '/'
+                if ($needle -and -not ($relative.ToLowerInvariant().Contains($needle))) { continue }
+                $items += @{ path = $relative; size = [long]$file.Length }
+                if ($items.Count -ge $limit) { break }
+            }
+        }
+        catch { }
+        Send-OcWebJson -Context $Context -Object @{ items = $items }
         return
     }
 
@@ -225,12 +634,33 @@ function Invoke-OcWebRequest {
 
         $body = Read-OcWebJsonBody -Context $Context
         $text = [string]$body.text
-        if ([string]::IsNullOrWhiteSpace($text)) {
+
+        $attachments = @()
+        foreach ($image in @($body.images)) {
+            if ($null -eq $image) { continue }
+            $data = [string]$image.data
+            if (-not $data) { continue }
+            $mediaType = [string]$image.mediaType
+            if ($data -match '^data:(?<mime>[^;]+);base64,(?<payload>[\s\S]*)$') {
+                $data = $Matches['payload']
+                if (-not $mediaType) { $mediaType = $Matches['mime'] }
+            }
+            if (-not $mediaType) { $mediaType = 'image/png' }
+            $attachments += @{
+                type      = 'image'
+                mediaType = $mediaType
+                data      = $data
+                name      = [string]$image.name
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($text) -and $attachments.Count -eq 0) {
             Send-OcWebJson -Context $Context -Object @{ error = 'text is required' } -StatusCode 400
             return
         }
 
-        Start-OcWebTurn -State $State -Text $text
+        Start-OcWebTurn -State $State -Text $text -Attachments $attachments
+        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return
     }
@@ -252,6 +682,7 @@ function Invoke-OcWebRequest {
         Set-OcSession -Session $session -Path $sessionPath
         Save-OcSession
         $State.SessionId = $session.id
+        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
         Send-OcWebJson -Context $Context -Object @{ ok = $true; id = $session.id }
         return
     }
@@ -266,18 +697,119 @@ function Invoke-OcWebRequest {
         $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
         $session = Open-OcSessionFile -Path $file
         $State.SessionId = $session.id
+        $State.AgentName = $session.agent
 
-        $history = @()
-        foreach ($message in @($session.messages)) {
-            if ($null -eq $message) { continue }
-            $role = [string]$message.role
-            if ($role -notin @('user', 'assistant')) { continue }
-            $content = [string]$message.content
-            if ([string]::IsNullOrWhiteSpace($content)) { continue }
-            $history += @{ role = $role; content = $content }
+        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Send-OcWebJson -Context $Context -Object @{
+            ok    = $true
+            id    = $session.id
+            title = $session.title
+            model = $session.model
+            agent = $session.agent
+            turns = @(Get-OcWebTurns -Session $session)
+            usage = @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite }
         }
+        return
+    }
 
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; id = $session.id; messages = $history }
+    if ($method -eq 'GET' -and $path -eq '/api/sessions') {
+        $query = [string]$Context.Request.QueryString['query']
+        $needle = ''
+        if ($query) { $needle = $query.ToLowerInvariant() }
+        $list = @()
+        foreach ($item in @(Get-OcSessionList -ProjectRoot (Get-OcProjectRoot))) {
+            $title = [string]$item.title
+            if ($needle -and -not (($title + ' ' + [string]$item.id).ToLowerInvariant().Contains($needle))) { continue }
+            $list += @{
+                id        = [string]$item.id
+                title     = $title
+                updatedAt = [string]$item.updated
+                messages  = [int]$item.messages
+                model     = [string]$item.model
+                agent     = [string]$item.agent
+            }
+            if ($list.Count -ge 100) { break }
+        }
+        Send-OcWebJson -Context $Context -Object @{ items = $list }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/session/rename') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $id = [string]$body.id
+        $title = [string]$body.title
+        if (-not $id) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
+            return
+        }
+        try {
+            $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
+            $data = Read-OcJsonFile -Path $file
+            $data.title = $title
+            $data.updatedAt = Get-OcNowIso
+            Write-OcTextFile -Path $file -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+            if ($script:Session -and ([string]$script:Session.id).StartsWith($id)) { $script:Session.title = $title }
+            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; id = [string]$data.id; title = $title }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/session/delete') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $id = [string]$body.id
+        if (-not $id) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
+            return
+        }
+        try {
+            $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
+            $wasCurrent = ($script:Session -and ([string]$script:Session.id).StartsWith($id))
+            Remove-Item -LiteralPath $file -Force
+            if ($wasCurrent) {
+                $session = New-OcSession -ProjectRoot (Get-OcProjectRoot) -Model $script:Config.model -Agent $script:CurrentAgent
+                $sessionPath = Get-OcSessionPath -ProjectRoot (Get-OcProjectRoot) -Id $session.id
+                Set-OcSession -Session $session -Path $sessionPath
+                Save-OcSession
+                $State.SessionId = $session.id
+            }
+            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            Send-OcWebJson -Context $Context -Object @{ ok = $true }
+        }
+        catch {
+            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/session/rewind') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $keep = [int]$body.keepUserTurns
+        if ($keep -lt 0) { $keep = 0 }
+        $session = $script:Session
+        if (-not $session) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'no session' } -StatusCode 400
+            return
+        }
+        $messages = @($session.messages)
+        $userIndexes = @()
+        for ($index = 0; $index -lt $messages.Count; $index++) {
+            if ([string]$messages[$index].role -eq 'user') { $userIndexes += $index }
+        }
+        $removedText = ''
+        if ($keep -lt $userIndexes.Count) {
+            $cut = $userIndexes[$keep]
+            $removed = $messages[$cut]
+            $removedText = [string]$removed.display
+            if (-not $removedText) { $removedText = [string]$removed.content }
+            if ($cut -le 0) { $session.messages = @() }
+            else { $session.messages = @($messages[0..($cut - 1)]) }
+            Save-OcSession
+        }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; removed = $removedText; remaining = @($session.messages).Count }
         return
     }
 
@@ -299,13 +831,15 @@ function Invoke-OcWebRequest {
         try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
 
         Send-OcWebJson -Context $Context -Object @{
-            model    = $currentModel
-            language = (Get-OcLanguage)
-            theme    = $config.ui.theme
-            agent    = $State.AgentName
-            agents   = $agents
-            models   = $models
-            readOnly = [bool]$State.ReadOnly
+            model       = $currentModel
+            language    = (Get-OcLanguage)
+            hasLanguage = (Get-OcWebLanguageExplicit)
+            theme       = $config.ui.theme
+            version     = (Get-OcVersion)
+            agent       = $State.AgentName
+            agents      = $agents
+            models      = $models
+            readOnly    = [bool]$State.ReadOnly
         }
         return
     }
@@ -357,6 +891,21 @@ function Invoke-OcWebRequest {
         catch {
             Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
         }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/theme') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $theme = [string]$body.theme
+        if ($theme -ne 'dark' -and $theme -ne 'light') {
+            Send-OcWebJson -Context $Context -Object @{ error = 'theme must be dark or light' } -StatusCode 400
+            return
+        }
+        $config = Get-OcConfig
+        $config.ui.theme = $theme
+        [void](Save-OcUserConfig -Patch @{ ui = @{ theme = $theme } })
+        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; theme = $theme }
         return
     }
 
@@ -495,7 +1044,6 @@ function Start-OcWebServer {
 
     $moduleRoot = $script:ModuleRoot
     if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
-    $staticPaths = @('/', '/index.html', '/app.js', '/style.css', '/favicon.svg')
 
     try {
         while ($listener.IsListening) {
@@ -508,7 +1056,8 @@ function Start-OcWebServer {
             }
 
             $path = $context.Request.Url.AbsolutePath
-            if ($context.Request.HttpMethod -eq 'GET' -and $staticPaths -contains $path) {
+            # Anything that is not an API call is a static asset from the Web root.
+            if ($context.Request.HttpMethod -eq 'GET' -and $path -notlike '/api/*') {
                 try { Send-OcWebStatic -Context $context -RelativePath $path } catch { }
                 continue
             }
