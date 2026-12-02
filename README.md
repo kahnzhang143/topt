@@ -307,6 +307,7 @@ databricks auth token --profile DEFAULT --output json
 | `/plugins` | 查看已加载插件 |
 | `/mcp [restart <name>]` | MCP 状态与重启 |
 | `/status` | 配置、模型、会话、token、工具数量 |
+| `/output [chars] [lines]` | 查看/设置工具输出截断上限，`0` = 不限制 |
 | `/init` | 生成 `AGENTS.md` 模板 |
 | `/export` | 导出会话 Markdown |
 | `/paste` | 多行输入，单独一行 `.` 结束 |
@@ -348,7 +349,13 @@ databricks auth token --profile DEFAULT --output json
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问 |
 
-工具输出超过 50KB / 2000 行会截断，并把完整内容保存到 `outputs/`；`bash` 默认超时 120 秒，最大 10 分钟。
+工具输出超过上限会截断，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。三种改法：
+
+- 配置：`options.maxToolOutput`（字符）、`options.maxToolOutputLines`（行）
+- 命令行：`-MaxToolOutput 0 -MaxToolOutputLines 0`（不传则用配置值）
+- 交互命令：`/output 0 0`（改完写回用户配置，长期生效）；Web 端「设置 → 通用」也有对应输入框
+
+`bash` 默认超时 120 秒，最大 10 分钟。
 
 图片输入使用 `@image.png`，会以 base64 图片块发送给模型；OpenAI-compatible 需要模型支持 `image_url`，Anthropic 使用原生 image block。
 

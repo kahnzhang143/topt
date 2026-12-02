@@ -26,6 +26,8 @@ param(
     [switch]$Json,
     [switch]$Web,
     [int]$WebPort = 7788,
+    [int]$MaxToolOutput = -1,
+    [int]$MaxToolOutputLines = -1,
     [switch]$DebugLog,
     [switch]$NoColor,
     [switch]$Version,
@@ -62,12 +64,17 @@ Options:
   -Json                 Emit JSONL events in -Run mode
   -Web                  Start the local web UI instead of the REPL
   -WebPort <port>       Web UI port (default 7788)
+  -MaxToolOutput <n>    Tool output truncation in characters, 0 = unlimited
+                        (default 50000, or options.maxToolOutput in config)
+  -MaxToolOutputLines <n>  Tool output truncation in lines, 0 = unlimited
+                        (default 2000, or options.maxToolOutputLines in config)
   -DebugLog             Write debug logs
   -NoColor              Disable ANSI colors
 
 Interactive commands:
   /help /model /models /connect /agent /new /sessions /compact
   /undo /todo /memory /skills /skill /plugins /mcp /status /init
+  /output <chars> [lines]   Tool output limits, 0 = unlimited
   /remember <text> /clear /theme /exit
   !command        Run a PowerShell command directly
   @path           Attach a file to your message
@@ -114,6 +121,8 @@ $options = @{
     Json      = [bool]$Json
     Web       = [bool]$Web
     WebPort   = [int]$WebPort
+    MaxToolOutput = [int]$MaxToolOutput
+    MaxToolOutputLines = [int]$MaxToolOutputLines
     Debug     = [bool]$DebugLog
     NoColor   = [bool]$NoColor
     ScriptDir = $PSScriptRoot

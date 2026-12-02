@@ -931,6 +931,69 @@ Run-Test 'output: large output saved to file' {
     Assert-Equal $text (Read-OcTextFile -Path $path).Text
 }
 
+Run-Test 'output: truncation limits are configurable per dimension' {
+    $project = New-OcTestProject 'output-limit-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Initialize-OcTools
+    Register-OcTool -Name 'echobig' -Description 'test echo' -Permission 'read' `
+        -Parameters @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @() } `
+        -Handler { param($a) [string]$a.text }
+
+    $config = Get-OcConfig
+    $text = ('y' * 300)
+
+    # Character limit: truncates and points at the saved full output.
+    $config.options.maxToolOutput = 100
+    $config.options.maxToolOutputLines = 0
+    $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $text } -SkipPermission)
+    Assert-True ($out.Length -lt 300) 'expected the output to be truncated'
+    Assert-Match '\[output truncated\]' $out
+    Assert-Match '\[full output saved: ' $out
+
+    # 0 disables the character limit instead of meaning "truncate everything".
+    $config.options.maxToolOutput = 0
+    $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $text } -SkipPermission)
+    Assert-Equal 300 $out.Length
+    Assert-False ($out -match 'truncated') 'unlimited output must not be marked as truncated'
+
+    # The line limit is independent of the character limit.
+    $lines = (1..10 | ForEach-Object { "line$_" }) -join "`n"
+    $config.options.maxToolOutput = 0
+    $config.options.maxToolOutputLines = 3
+    $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $lines } -SkipPermission)
+    Assert-Match 'line1' $out
+    Assert-False ($out -match 'line4') 'lines past the limit must be dropped'
+    Assert-Match '\[output truncated\]' $out
+
+    # Both dimensions unlimited returns the payload untouched.
+    $config.options.maxToolOutput = 0
+    $config.options.maxToolOutputLines = 0
+    $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $lines } -SkipPermission)
+    Assert-Equal $lines $out
+}
+
+Run-Test 'output: /output command reads and writes the limits' {
+    $project = New-OcTestProject 'output-command-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    # The new option ships with a default so existing configs pick it up.
+    $config = Get-OcConfig
+    Assert-Equal 2000 ([int]$config.options.maxToolOutputLines)
+
+    [void](Invoke-OcSlashCommand -Line '/output 0 7')
+    Assert-Equal 0 ([int]$config.options.maxToolOutput)
+    Assert-Equal 7 ([int]$config.options.maxToolOutputLines)
+
+    # A single argument keeps the current line limit.
+    [void](Invoke-OcSlashCommand -Line '/output 12345')
+    Assert-Equal 12345 ([int]$config.options.maxToolOutput)
+    Assert-Equal 7 ([int]$config.options.maxToolOutputLines)
+
+    # Invalid input is rejected and leaves the values alone.
+    [void](Invoke-OcSlashCommand -Line '/output nope')
+    Assert-Equal 12345 ([int]$config.options.maxToolOutput)
+}
+
 Run-Test 'commands: custom markdown slash command' {
     $project = New-OcTestProject 'custom-command-project'
     $commandDir = Join-Path $project '.opencode\commands'

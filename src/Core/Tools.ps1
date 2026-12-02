@@ -161,13 +161,19 @@ function Invoke-OcTool {
 
     if ([string]::IsNullOrEmpty($text)) { $text = '(no output)' }
 
+    # Truncation is configurable via options.maxToolOutput / options.maxToolOutputLines.
+    # A value of 0 disables that dimension, so the output is left untouched.
     $maxLength = 50000
-    if ($script:Config -and $script:Config.options -and $script:Config.options.maxToolOutput) {
-        $maxLength = [int]$script:Config.options.maxToolOutput
+    $maxLines = 2000
+    if ($script:Config -and $script:Config.options) {
+        if ($null -ne $script:Config.options.maxToolOutput) { $maxLength = [int]$script:Config.options.maxToolOutput }
+        if ($null -ne $script:Config.options.maxToolOutputLines) { $maxLines = [int]$script:Config.options.maxToolOutputLines }
     }
 
     $lineCount = @($text -split "`r?`n").Count
-    if ($text.Length -gt $maxLength -or $lineCount -gt 2000) {
+    $overLength = ($maxLength -gt 0 -and $text.Length -gt $maxLength)
+    $overLines = ($maxLines -gt 0 -and $lineCount -gt $maxLines)
+    if ($overLength -or $overLines) {
         $savedPath = $null
         try {
             $savedPath = Save-OcToolOutput -ToolName $Name -Text $text
@@ -176,7 +182,7 @@ function Invoke-OcTool {
             Write-OcLog -Level 'WARN' -Message "Could not save full tool output: $($_.Exception.Message)"
         }
 
-        $limited = Limit-OcText -Text $text -MaxLength $maxLength -MaxLines 2000
+        $limited = Limit-OcText -Text $text -MaxLength $maxLength -MaxLines $maxLines
         if ($savedPath) {
             $limited += "`n[full output saved: $savedPath]"
         }

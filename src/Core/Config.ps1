@@ -108,6 +108,7 @@ function Get-OcDefaultConfig {
             requestTimeout      = 300
             chunkTimeout        = 180
             maxToolOutput       = 50000
+            maxToolOutputLines  = 2000
             undo                = $true
             maxSubagentSteps    = 15
             compactionThreshold = 0.85
@@ -741,6 +742,14 @@ function Initialize-OcConfig {
     if ($Options.Model) { $config.model = $Options.Model }
     if ($env:OPENCODE_PS_AGENT -and -not $Options.Agent) { $Options.Agent = $env:OPENCODE_PS_AGENT }
 
+    # Command line overrides for the tool output limits (-1 means "leave the config alone").
+    if ($null -ne $Options.MaxToolOutput -and [int]$Options.MaxToolOutput -ge 0) {
+        $config.options.maxToolOutput = [int]$Options.MaxToolOutput
+    }
+    if ($null -ne $Options.MaxToolOutputLines -and [int]$Options.MaxToolOutputLines -ge 0) {
+        $config.options.maxToolOutputLines = [int]$Options.MaxToolOutputLines
+    }
+
     $builtinProviders = Get-OcBuiltinProviders
     $normalizedProviders = @{}
     $providerIds = @($builtinProviders.Keys) + @($config.providers.Keys) | Sort-Object -Unique
@@ -776,7 +785,9 @@ function Initialize-OcConfig {
     $config.options.maxSteps = [int]$config.options.maxSteps
     $config.options.requestTimeout = [int]$config.options.requestTimeout
     $config.options.chunkTimeout = [int]$config.options.chunkTimeout
-    $config.options.maxToolOutput = [int]$config.options.maxToolOutput
+    $config.options.maxToolOutput = [Math]::Max(0, [int]$config.options.maxToolOutput)
+    if ($null -eq $config.options.maxToolOutputLines) { $config.options.maxToolOutputLines = 2000 }
+    $config.options.maxToolOutputLines = [Math]::Max(0, [int]$config.options.maxToolOutputLines)
 
     $script:Config = $config
     $script:ProjectRoot = $projectRoot

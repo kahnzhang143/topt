@@ -539,7 +539,7 @@ function Limit-OcText {
 
     if ($null -eq $Text) { return '' }
     $truncated = $false
-    if ($Text.Length -gt $MaxLength) {
+    if ($MaxLength -gt 0 -and $Text.Length -gt $MaxLength) {
         $Text = $Text.Substring(0, $MaxLength)
         $truncated = $true
     }

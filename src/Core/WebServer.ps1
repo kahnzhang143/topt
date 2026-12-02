@@ -840,6 +840,10 @@ function Invoke-OcWebRequest {
             agents      = $agents
             models      = $models
             readOnly    = [bool]$State.ReadOnly
+            output      = @{
+                chars = [int]$config.options.maxToolOutput
+                lines = [int]$config.options.maxToolOutputLines
+            }
         }
         return
     }
@@ -906,6 +910,32 @@ function Invoke-OcWebRequest {
         [void](Save-OcUserConfig -Patch @{ ui = @{ theme = $theme } })
         $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
         Send-OcWebJson -Context $Context -Object @{ ok = $true; theme = $theme }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/options') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $config = Get-OcConfig
+
+        $chars = [int]$config.options.maxToolOutput
+        $lines = [int]$config.options.maxToolOutputLines
+        $bad = $false
+        if ($null -ne $body.maxToolOutput) {
+            try { $chars = [int]$body.maxToolOutput } catch { $bad = $true }
+        }
+        if ($null -ne $body.maxToolOutputLines) {
+            try { $lines = [int]$body.maxToolOutputLines } catch { $bad = $true }
+        }
+        if ($bad -or $chars -lt 0 -or $lines -lt 0) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'limits must be a number >= 0 (0 means unlimited)' } -StatusCode 400
+            return
+        }
+
+        $config.options.maxToolOutput = $chars
+        $config.options.maxToolOutputLines = $lines
+        [void](Save-OcUserConfig -Patch @{ options = @{ maxToolOutput = $chars; maxToolOutputLines = $lines } })
+        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; maxToolOutput = $chars; maxToolOutputLines = $lines }
         return
     }
 

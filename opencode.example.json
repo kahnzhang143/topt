@@ -169,6 +169,7 @@
     "requestTimeout": 300,
     "chunkTimeout": 180,
     "maxToolOutput": 50000,
+    "maxToolOutputLines": 2000,
     "undo": true,
     "maxSubagentSteps": 15,
     "compactionThreshold": 0.85,

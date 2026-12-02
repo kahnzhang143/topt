@@ -23,6 +23,7 @@ function Get-OcSlashCommandList {
         @{ name = '/plugins'; description = 'List loaded plugins' },
         @{ name = '/mcp'; description = 'Show MCP servers; restart <name>' },
         @{ name = '/status'; description = 'Show configuration and session status' },
+        @{ name = '/output'; description = 'Show or set the tool output truncation limits' },
         @{ name = '/init'; description = 'Create an AGENTS.md template' },
         @{ name = '/export'; description = 'Export the session to Markdown' },
         @{ name = '/paste'; description = 'Enter multi-line input' },
@@ -694,6 +695,34 @@ Describe what this project does and where the important code lives.
             }
             catch {
                 Write-OcError $_.Exception.Message
+            }
+            $result.Handled = $true
+        }
+        '/output' {
+            $config = Get-OcConfig
+            $currentChars = [int]$config.options.maxToolOutput
+            $currentLines = [int]$config.options.maxToolOutputLines
+            if (-not $arguments) {
+                Write-OcInfo (Get-OcText 'Tool output limits: {0} chars, {1} lines (0 = unlimited).' @($currentChars, $currentLines))
+                Write-OcInfo (Get-OcText 'Usage: /output <chars> [lines]')
+            }
+            else {
+                $parts = @($arguments -split '\s+' | Where-Object { $_ })
+                $chars = 0
+                $lines = 0
+                $valid = $parts.Count -ge 1
+                if ($valid) { $valid = [int]::TryParse([string]$parts[0], [ref]$chars) }
+                if ($valid -and $parts.Count -ge 2) { $valid = [int]::TryParse([string]$parts[1], [ref]$lines) }
+                if (-not $valid -or $chars -lt 0 -or $lines -lt 0) {
+                    Write-OcWarning (Get-OcText 'Usage: /output <chars> [lines]')
+                }
+                else {
+                    if ($parts.Count -lt 2) { $lines = $currentLines }
+                    $config.options.maxToolOutput = $chars
+                    $config.options.maxToolOutputLines = $lines
+                    [void](Save-OcUserConfig -Patch @{ options = @{ maxToolOutput = $chars; maxToolOutputLines = $lines } })
+                    Write-OcSuccess (Get-OcText 'Tool output limits set to {0} chars / {1} lines (0 = unlimited).' @($chars, $lines))
+                }
             }
             $result.Handled = $true
         }

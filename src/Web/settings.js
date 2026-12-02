@@ -11,6 +11,8 @@ export function createSettings(options) {
   const languageSelect = options.languageSelect;
   const themeSelect = options.themeSelect;
   const modeLabel = options.modeLabel;
+  const outputChars = options.outputChars;
+  const outputLines = options.outputLines;
   const saveBtn = options.saveBtn;
   const memorySearch = options.memorySearch;
   const memorySearchBtn = options.memorySearchBtn;
@@ -68,6 +70,10 @@ export function createSettings(options) {
       languageSelect.value = info.hasLanguage ? (info.language || "zh") : getLang();
       themeSelect.value = document.documentElement.getAttribute("data-theme") || info.theme || "dark";
       modeLabel.textContent = info.readOnly ? t("setting.readOnly") : t("setting.readWrite");
+      if (info.output) {
+        outputChars.value = String(info.output.chars);
+        outputLines.value = String(info.output.lines);
+      }
       if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
     }).catch(function () {});
   }
@@ -85,6 +91,14 @@ export function createSettings(options) {
     if (modelSelect.value) { tasks.push(postJson("/api/model", { model: modelSelect.value })); }
     if (agentSelect.value) { tasks.push(postJson("/api/agent", { agent: agentSelect.value })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
+    const chars = Number(outputChars.value);
+    const lines = Number(outputLines.value);
+    if ((outputChars.value !== "" && chars >= 0) || (outputLines.value !== "" && lines >= 0)) {
+      const payload = {};
+      if (outputChars.value !== "" && chars >= 0) { payload.maxToolOutput = chars; }
+      if (outputLines.value !== "" && lines >= 0) { payload.maxToolOutputLines = lines; }
+      tasks.push(postJson("/api/options", payload));
+    }
     services.applyTheme(themeSelect.value);
     try { await postJson("/api/theme", { theme: themeSelect.value }); } catch (err) { /* best effort */ }
     try {
