@@ -23,7 +23,7 @@ function Get-OcSlashCommandList {
         @{ name = '/plugins'; description = 'List loaded plugins' },
         @{ name = '/mcp'; description = 'Show MCP servers; restart <name>' },
         @{ name = '/status'; description = 'Show configuration and session status' },
-        @{ name = '/output'; description = 'Show or set the tool output truncation limits' },
+        @{ name = '/output'; description = 'Show or set the tool output and read limits' },
         @{ name = '/init'; description = 'Create an AGENTS.md template' },
         @{ name = '/export'; description = 'Export the session to Markdown' },
         @{ name = '/paste'; description = 'Enter multi-line input' },
@@ -702,26 +702,33 @@ Describe what this project does and where the important code lives.
             $config = Get-OcConfig
             $currentChars = [int]$config.options.maxToolOutput
             $currentLines = [int]$config.options.maxToolOutputLines
+            $currentRead = [int]$config.options.maxReadLines
             if (-not $arguments) {
-                Write-OcInfo (Get-OcText 'Tool output limits: {0} chars, {1} lines (0 = unlimited).' @($currentChars, $currentLines))
-                Write-OcInfo (Get-OcText 'Usage: /output <chars> [lines]')
+                Write-OcInfo (Get-OcText 'Tool output limits: {0} chars, {1} lines, {2} read lines (0 = unlimited).' @($currentChars, $currentLines, $currentRead))
+                Write-OcInfo (Get-OcText 'Usage: /output <chars> [lines] [readLines]')
             }
             else {
                 $parts = @($arguments -split '\s+' | Where-Object { $_ })
-                $chars = 0
-                $lines = 0
-                $valid = $parts.Count -ge 1
-                if ($valid) { $valid = [int]::TryParse([string]$parts[0], [ref]$chars) }
-                if ($valid -and $parts.Count -ge 2) { $valid = [int]::TryParse([string]$parts[1], [ref]$lines) }
-                if (-not $valid -or $chars -lt 0 -or $lines -lt 0) {
-                    Write-OcWarning (Get-OcText 'Usage: /output <chars> [lines]')
+                $values = @($currentChars, $currentLines, $currentRead)
+                $valid = $parts.Count -ge 1 -and $parts.Count -le 3
+                for ($index = 0; $index -lt $parts.Count -and $valid; $index++) {
+                    $number = 0
+                    if ([int]::TryParse([string]$parts[$index], [ref]$number) -and $number -ge 0) {
+                        $values[$index] = $number
+                    }
+                    else {
+                        $valid = $false
+                    }
+                }
+                if (-not $valid) {
+                    Write-OcWarning (Get-OcText 'Usage: /output <chars> [lines] [readLines]')
                 }
                 else {
-                    if ($parts.Count -lt 2) { $lines = $currentLines }
-                    $config.options.maxToolOutput = $chars
-                    $config.options.maxToolOutputLines = $lines
-                    [void](Save-OcUserConfig -Patch @{ options = @{ maxToolOutput = $chars; maxToolOutputLines = $lines } })
-                    Write-OcSuccess (Get-OcText 'Tool output limits set to {0} chars / {1} lines (0 = unlimited).' @($chars, $lines))
+                    $config.options.maxToolOutput = $values[0]
+                    $config.options.maxToolOutputLines = $values[1]
+                    $config.options.maxReadLines = $values[2]
+                    [void](Save-OcUserConfig -Patch @{ options = @{ maxToolOutput = $values[0]; maxToolOutputLines = $values[1]; maxReadLines = $values[2] } })
+                    Write-OcSuccess (Get-OcText 'Tool output limits set to {0} chars / {1} lines / {2} read lines (0 = unlimited).' @($values[0], $values[1], $values[2]))
                 }
             }
             $result.Handled = $true

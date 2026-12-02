@@ -307,7 +307,7 @@ databricks auth token --profile DEFAULT --output json
 | `/plugins` | 查看已加载插件 |
 | `/mcp [restart <name>]` | MCP 状态与重启 |
 | `/status` | 配置、模型、会话、token、工具数量 |
-| `/output [chars] [lines]` | 查看/设置工具输出截断上限，`0` = 不限制 |
+| `/output [chars] [lines] [readLines]` | 查看/设置工具输出与 read 上限，`0` = 不限制 |
 | `/init` | 生成 `AGENTS.md` 模板 |
 | `/export` | 导出会话 Markdown |
 | `/paste` | 多行输入，单独一行 `.` 结束 |
@@ -349,13 +349,38 @@ databricks auth token --profile DEFAULT --output json
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问 |
 
-工具输出超过上限会截断，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。三种改法：
+工具输出超过上限会截断，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。`read` 工具未显式传 `limit` 时默认读 **2000 行**（`options.maxReadLines`，`0` = 整个文件）。四种改法：
 
-- 配置：`options.maxToolOutput`（字符）、`options.maxToolOutputLines`（行）
+- 配置：`options.maxToolOutput`（字符）、`options.maxToolOutputLines`（行）、`options.maxReadLines`（read 行数）
 - 命令行：`-MaxToolOutput 0 -MaxToolOutputLines 0`（不传则用配置值）
-- 交互命令：`/output 0 0`（改完写回用户配置，长期生效）；Web 端「设置 → 通用」也有对应输入框
+- 交互命令：`/output 0 0 0`（改完写回用户配置，长期生效）；Web 端「设置 → 高级」可改**全部**可调项
+- 子会话：`read` 工具可传 `offset` / `limit` 分页
 
 `bash` 默认超时 120 秒，最大 10 分钟。
+
+### 高级选项（设置 → 高级）
+
+Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%USERPROFILE%\.topt\config.json` 并立即生效（CLI 下同名字段在 `options` / `ui` / `memory` 里）：
+
+| 分组 | 键 | 默认 | 说明 |
+|---|---|---|---|
+| 运行 | `options.maxSteps` | 40 | 单轮 agent 最大步数 |
+| 运行 | `options.maxSubagentSteps` | 15 | 子代理单次最大步数 |
+| 运行 | `options.requestTimeout` | 300 | 单次模型请求超时（秒） |
+| 运行 | `options.chunkTimeout` | 180 | 流式分片超时（秒） |
+| 运行 | `options.compactionThreshold` | 0.85 | 上下文占用超过该比例触发压缩 |
+| 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限 |
+| 输出 | `options.maxToolOutputLines` | 2000 | 工具输出行数上限，0 = 不限 |
+| 输出 | `options.maxReadLines` | 2000 | `read` 默认行数，0 = 整个文件 |
+| 输出 | `options.undo` | true | 记录文件快照以支持 `/undo` |
+| 输出 | `options.autoLint` | true | 编辑后自动 lint / 语法检查 |
+| 界面 | `ui.showUsage` | true | 每轮显示模型 / 上下文 / token / 耗时 |
+| 界面 | `ui.showThinking` | true | 实时打印思考过程 |
+| 界面 | `ui.banner` | true | 启动横幅 |
+| 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
+| 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
+
+> 另有 `options.temperature`、`ui.animations`、`memory.autoExtract` 三个字段存在于默认配置中，但**当前代码没有任何地方读取**，因此未在界面暴露。
 
 图片输入使用 `@image.png`，会以 base64 图片块发送给模型；OpenAI-compatible 需要模型支持 `image_url`，Anthropic 使用原生 image block。
 

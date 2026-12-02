@@ -109,6 +109,7 @@ function Get-OcDefaultConfig {
             chunkTimeout        = 180
             maxToolOutput       = 50000
             maxToolOutputLines  = 2000
+            maxReadLines        = 2000
             undo                = $true
             maxSubagentSteps    = 15
             compactionThreshold = 0.85
@@ -788,6 +789,8 @@ function Initialize-OcConfig {
     $config.options.maxToolOutput = [Math]::Max(0, [int]$config.options.maxToolOutput)
     if ($null -eq $config.options.maxToolOutputLines) { $config.options.maxToolOutputLines = 2000 }
     $config.options.maxToolOutputLines = [Math]::Max(0, [int]$config.options.maxToolOutputLines)
+    if ($null -eq $config.options.maxReadLines) { $config.options.maxReadLines = 2000 }
+    $config.options.maxReadLines = [Math]::Max(0, [int]$config.options.maxReadLines)
 
     $script:Config = $config
     $script:ProjectRoot = $projectRoot
@@ -881,4 +884,104 @@ function Save-OcUserConfig {
     $json = ConvertTo-OcJson -InputObject $merged -Pretty
     Write-OcTextFile -Path $path -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
     return $path
+}
+
+# Single source of truth for the tuning knobs a user can change. The CLI, the web
+# UI and the config docs all derive from this list.
+function Get-OcTunableOptionSchema {
+    return @(
+        @{ key = 'maxSteps'; path = @('options', 'maxSteps'); group = 'runtime'; type = 'int'; min = 1; max = 1000; step = 1; default = 40 },
+        @{ key = 'maxSubagentSteps'; path = @('options', 'maxSubagentSteps'); group = 'runtime'; type = 'int'; min = 1; max = 200; step = 1; default = 15 },
+        @{ key = 'requestTimeout'; path = @('options', 'requestTimeout'); group = 'runtime'; type = 'int'; min = 1; max = 3600; step = 10; default = 300 },
+        @{ key = 'chunkTimeout'; path = @('options', 'chunkTimeout'); group = 'runtime'; type = 'int'; min = 1; max = 3600; step = 10; default = 180 },
+        @{ key = 'compactionThreshold'; path = @('options', 'compactionThreshold'); group = 'runtime'; type = 'float'; min = 0.1; max = 0.99; step = 0.05; default = 0.85 },
+
+        @{ key = 'maxToolOutput'; path = @('options', 'maxToolOutput'); group = 'output'; type = 'int'; min = 0; max = 100000000; step = 1000; default = 50000 },
+        @{ key = 'maxToolOutputLines'; path = @('options', 'maxToolOutputLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
+        @{ key = 'maxReadLines'; path = @('options', 'maxReadLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
+        @{ key = 'undo'; path = @('options', 'undo'); group = 'output'; type = 'bool'; default = $true },
+        @{ key = 'autoLint'; path = @('options', 'autoLint'); group = 'output'; type = 'bool'; default = $true },
+
+        @{ key = 'showUsage'; path = @('ui', 'showUsage'); group = 'interface'; type = 'bool'; default = $true },
+        @{ key = 'showThinking'; path = @('ui', 'showThinking'); group = 'interface'; type = 'bool'; default = $true },
+        @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
+
+        @{ key = 'memoryEnabled'; path = @('memory', 'enabled'); group = 'memory'; type = 'bool'; default = $true },
+        @{ key = 'memoryAutoInject'; path = @('memory', 'autoInject'); group = 'memory'; type = 'int'; min = 0; max = 50; step = 1; default = 5 }
+    )
+}
+
+function Get-OcTunableOptionValues {
+    $config = Get-OcConfig
+    $values = @{}
+    foreach ($entry in @(Get-OcTunableOptionSchema)) {
+        $node = $config
+        $missing = $false
+        foreach ($segment in $entry.path) {
+            if ($null -eq $node -or -not ($node -is [System.Collections.IDictionary]) -or -not $node.Contains($segment)) {
+                $missing = $true
+                break
+            }
+            $node = $node[$segment]
+        }
+        if ($missing -or $null -eq $node) { $values[$entry.key] = $entry.default }
+        else { $values[$entry.key] = $node }
+    }
+    return $values
+}
+
+function Set-OcTunableOption {
+    param([string]$Key, $Value)
+
+    $entry = $null
+    foreach ($item in @(Get-OcTunableOptionSchema)) {
+        if ($item.key -eq $Key) { $entry = $item; break }
+    }
+    if ($null -eq $entry) {
+        return @{ ok = $false; error = "Unknown option: $Key" }
+    }
+
+    $coerced = $null
+    if ($entry.type -eq 'bool') {
+        $coerced = ConvertTo-OcBool -Value $Value -Default ([bool]$entry.default)
+    }
+    elseif ($entry.type -eq 'int') {
+        $number = 0
+        if (-not [int]::TryParse([string]$Value, [ref]$number)) {
+            return @{ ok = $false; error = "$Key must be an integer" }
+        }
+        $coerced = $number
+    }
+    elseif ($entry.type -eq 'float') {
+        $number = 0.0
+        if (-not [double]::TryParse([string]$Value, [ref]$number)) {
+            return @{ ok = $false; error = "$Key must be a number" }
+        }
+        $coerced = $number
+    }
+    else {
+        return @{ ok = $false; error = "Unsupported option type for $Key" }
+    }
+
+    if ($entry.type -ne 'bool') {
+        if ($null -ne $entry.min -and $coerced -lt [double]$entry.min) {
+            return @{ ok = $false; error = "$Key must be at least $($entry.min)" }
+        }
+        if ($null -ne $entry.max -and $coerced -gt [double]$entry.max) {
+            return @{ ok = $false; error = "$Key must be at most $($entry.max)" }
+        }
+    }
+
+    $config = Get-OcConfig
+    $node = $config
+    for ($index = 0; $index -lt $entry.path.Count - 1; $index++) {
+        $node = $node[$entry.path[$index]]
+    }
+    $node[$entry.path[$entry.path.Count - 1]] = $coerced
+
+    $inner = @{}
+    $inner[$entry.path[$entry.path.Count - 1]] = $coerced
+    [void](Save-OcUserConfig -Patch @{ $entry.path[0] = $inner })
+
+    return @{ ok = $true; key = $Key; value = $coerced }
 }

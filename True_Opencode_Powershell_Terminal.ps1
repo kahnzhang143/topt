@@ -74,7 +74,7 @@ Options:
 Interactive commands:
   /help /model /models /connect /agent /new /sessions /compact
   /undo /todo /memory /skills /skill /plugins /mcp /status /init
-  /output <chars> [lines]   Tool output limits, 0 = unlimited
+  /output <chars> [lines] [readLines]   Tool output limits, 0 = unlimited
   /remember <text> /clear /theme /exit
   !command        Run a PowerShell command directly
   @path           Attach a file to your message

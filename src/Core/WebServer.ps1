@@ -913,29 +913,41 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'GET' -and $path -eq '/api/options') {
+        Send-OcWebJson -Context $Context -Object @{
+            schema = @(Get-OcTunableOptionSchema)
+            values = (Get-OcTunableOptionValues)
+        }
+        return
+    }
+
     if ($method -eq 'POST' -and $path -eq '/api/options') {
         $body = Read-OcWebJsonBody -Context $Context
-        $config = Get-OcConfig
 
-        $chars = [int]$config.options.maxToolOutput
-        $lines = [int]$config.options.maxToolOutputLines
-        $bad = $false
-        if ($null -ne $body.maxToolOutput) {
-            try { $chars = [int]$body.maxToolOutput } catch { $bad = $true }
+        # Accept either {"values": {...}} or a flat {"maxSteps": 10, ...} body.
+        $incoming = @{}
+        if ($body.values -is [System.Collections.IDictionary]) {
+            foreach ($key in $body.values.Keys) { $incoming[[string]$key] = $body.values[$key] }
         }
-        if ($null -ne $body.maxToolOutputLines) {
-            try { $lines = [int]$body.maxToolOutputLines } catch { $bad = $true }
+        else {
+            foreach ($key in $body.Keys) { $incoming[[string]$key] = $body[$key] }
         }
-        if ($bad -or $chars -lt 0 -or $lines -lt 0) {
-            Send-OcWebJson -Context $Context -Object @{ error = 'limits must be a number >= 0 (0 means unlimited)' } -StatusCode 400
+
+        $applied = @{}
+        $errors = @()
+        foreach ($key in $incoming.Keys) {
+            $result = Set-OcTunableOption -Key ([string]$key) -Value $incoming[$key]
+            if ($result.ok) { $applied[[string]$key] = $result.value }
+            else { $errors += [string]$result.error }
+        }
+
+        if ($errors.Count -gt 0) {
+            Send-OcWebJson -Context $Context -Object @{ error = ($errors -join '; '); applied = $applied } -StatusCode 400
             return
         }
 
-        $config.options.maxToolOutput = $chars
-        $config.options.maxToolOutputLines = $lines
-        [void](Save-OcUserConfig -Patch @{ options = @{ maxToolOutput = $chars; maxToolOutputLines = $lines } })
         $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; maxToolOutput = $chars; maxToolOutputLines = $lines }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; applied = $applied; values = (Get-OcTunableOptionValues) }
         return
     }
 

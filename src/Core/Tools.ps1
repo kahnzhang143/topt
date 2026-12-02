@@ -199,12 +199,18 @@ function Initialize-OcTools {
 }
 
 function Register-OcBuiltinTools {
+    $readDefault = 2000
+    if ($script:Config -and $script:Config.options -and $null -ne $script:Config.options.maxReadLines) {
+        $readDefault = [int]$script:Config.options.maxReadLines
+    }
+    $readLimitHint = if ($readDefault -gt 0) { "Maximum lines to return (default $readDefault)." } else { 'Maximum lines to return (default: all lines).' }
+
     Register-OcTool -Name 'read' -Description 'Read a text file with line numbers, or list a directory. Use offset and limit to page through large files.' -Permission 'read' -Parameters @{
         type = 'object'
         properties = @{
             path   = @{ type = 'string'; description = 'File or directory path, relative to the project root.' }
             offset = @{ type = 'integer'; description = 'Zero-based line offset.' }
-            limit  = @{ type = 'integer'; description = 'Maximum lines to return (default 2000).' }
+            limit  = @{ type = 'integer'; description = $readLimitHint }
         }
         required = @('path')
     } -Handler { param($a) Invoke-OcReadTool -Arguments $a }
@@ -489,17 +495,24 @@ function Invoke-OcReadTool {
 
     $offset = 0
     if ($null -ne $Arguments.offset) { $offset = [int]$Arguments.offset }
-    $limit = 2000
-    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
-    if ($limit -le 0) { $limit = 2000 }
     if ($offset -lt 0) { $offset = 0 }
+
+    # The default page size is configurable (options.maxReadLines); 0 means read
+    # every remaining line. An explicit tool limit always wins.
+    $defaultLimit = 2000
+    if ($script:Config -and $script:Config.options -and $null -ne $script:Config.options.maxReadLines) {
+        $defaultLimit = [int]$script:Config.options.maxReadLines
+    }
+    $limit = $defaultLimit
+    if ($null -ne $Arguments.limit) { $limit = [int]$Arguments.limit }
 
     if ($lines.Count -eq 0) { return '(empty file)' }
     if ($offset -ge $lines.Count) {
         throw "offset $offset is past the end of the file ($($lines.Count) lines)."
     }
 
-    $end = [Math]::Min($lines.Count, $offset + $limit)
+    $end = $lines.Count
+    if ($limit -gt 0) { $end = [Math]::Min($lines.Count, $offset + $limit) }
     $output = New-Object System.Collections.Generic.List[string]
     for ($index = $offset; $index -lt $end; $index++) {
         $line = [string]$lines[$index]

@@ -992,6 +992,76 @@ Run-Test 'output: /output command reads and writes the limits' {
     # Invalid input is rejected and leaves the values alone.
     [void](Invoke-OcSlashCommand -Line '/output nope')
     Assert-Equal 12345 ([int]$config.options.maxToolOutput)
+
+    # This command persists to the shared user config, so put sane values back.
+    [void](Invoke-OcSlashCommand -Line '/output 50000 2000 2000')
+}
+
+Run-Test 'read: default page size follows options.maxReadLines' {
+    $project = New-OcTestProject 'read-lines-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Initialize-OcTools
+    Write-OcTextFile -Path (Join-Path $project 'many.txt') -Text ((1..20 | ForEach-Object { "line $_" }) -join "`n")
+
+    $config = Get-OcConfig
+    # Isolate the read page size from the tool output truncation limits.
+    $config.options.maxToolOutput = 0
+    $config.options.maxToolOutputLines = 0
+    $config.options.maxReadLines = 5
+    $out = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'many.txt' } -SkipPermission)
+    Assert-Match '\| line 5' $out
+    Assert-False ($out -match '\| line 6') 'only one page should be returned'
+
+    # 0 reads the whole file.
+    $config.options.maxReadLines = 0
+    $out = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'many.txt' } -SkipPermission)
+    Assert-Match '\| line 20' $out
+
+    # An explicit tool limit always wins over the configured default.
+    $out = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'many.txt'; limit = 3 } -SkipPermission)
+    Assert-Match '\| line 3' $out
+    Assert-False ($out -match '\| line 4') 'explicit limit must be honoured'
+}
+
+Run-Test 'options: tunable schema validates and persists' {
+    $project = New-OcTestProject 'tunable-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $schema = @(Get-OcTunableOptionSchema)
+    Assert-True ($schema.Count -ge 10) 'expected the tunable schema to be populated'
+    foreach ($key in @('maxSteps', 'maxToolOutput', 'maxToolOutputLines', 'maxReadLines', 'showThinking', 'memoryAutoInject')) {
+        Assert-Equal 1 @($schema | Where-Object { $_.key -eq $key }).Count
+    }
+
+    $values = Get-OcTunableOptionValues
+    Assert-Equal 40 ([int]($values['maxSteps']))
+    Assert-Equal 2000 ([int]($values['maxReadLines']))
+
+    Assert-True (Set-OcTunableOption -Key 'maxSteps' -Value 12).ok
+    Assert-Equal 12 ([int]((Get-OcConfig).options.maxSteps))
+    Assert-Equal 12 ([int]((Get-OcTunableOptionValues)['maxSteps']))
+
+    # Values arriving as strings are coerced, including booleans.
+    Assert-True (Set-OcTunableOption -Key 'maxToolOutputLines' -Value '300').ok
+    Assert-Equal 300 ([int]((Get-OcConfig).options.maxToolOutputLines))
+    Assert-True (Set-OcTunableOption -Key 'showThinking' -Value 'false').ok
+    Assert-Equal $false ([bool]((Get-OcConfig).ui.showThinking))
+
+    # Out of range, unknown and non-numeric input is rejected without side effects.
+    Assert-False (Set-OcTunableOption -Key 'maxSteps' -Value 0).ok
+    Assert-Equal 12 ([int]((Get-OcConfig).options.maxSteps))
+    Assert-False (Set-OcTunableOption -Key 'nope' -Value 1).ok
+    Assert-False (Set-OcTunableOption -Key 'maxSteps' -Value 'abc').ok
+
+    # Changes are written to the (isolated) user config.
+    $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
+    Assert-Equal 12 ([int]$saved.options.maxSteps)
+
+    # Restore, because this config is shared by the rest of the suite.
+    [void](Set-OcTunableOption -Key 'maxSteps' -Value 40)
+    [void](Set-OcTunableOption -Key 'maxToolOutputLines' -Value 2000)
+    [void](Set-OcTunableOption -Key 'showThinking' -Value $true)
+    Assert-Equal 40 ([int]((Get-OcConfig).options.maxSteps))
 }
 
 Run-Test 'commands: custom markdown slash command' {

@@ -11,8 +11,8 @@ export function createSettings(options) {
   const languageSelect = options.languageSelect;
   const themeSelect = options.themeSelect;
   const modeLabel = options.modeLabel;
-  const outputChars = options.outputChars;
-  const outputLines = options.outputLines;
+  const advancedForm = options.advancedForm;
+  const advancedSave = options.advancedSave;
   const saveBtn = options.saveBtn;
   const memorySearch = options.memorySearch;
   const memorySearchBtn = options.memorySearchBtn;
@@ -70,10 +70,6 @@ export function createSettings(options) {
       languageSelect.value = info.hasLanguage ? (info.language || "zh") : getLang();
       themeSelect.value = document.documentElement.getAttribute("data-theme") || info.theme || "dark";
       modeLabel.textContent = info.readOnly ? t("setting.readOnly") : t("setting.readWrite");
-      if (info.output) {
-        outputChars.value = String(info.output.chars);
-        outputLines.value = String(info.output.lines);
-      }
       if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
     }).catch(function () {});
   }
@@ -91,14 +87,6 @@ export function createSettings(options) {
     if (modelSelect.value) { tasks.push(postJson("/api/model", { model: modelSelect.value })); }
     if (agentSelect.value) { tasks.push(postJson("/api/agent", { agent: agentSelect.value })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
-    const chars = Number(outputChars.value);
-    const lines = Number(outputLines.value);
-    if ((outputChars.value !== "" && chars >= 0) || (outputLines.value !== "" && lines >= 0)) {
-      const payload = {};
-      if (outputChars.value !== "" && chars >= 0) { payload.maxToolOutput = chars; }
-      if (outputLines.value !== "" && lines >= 0) { payload.maxToolOutputLines = lines; }
-      tasks.push(postJson("/api/options", payload));
-    }
     services.applyTheme(themeSelect.value);
     try { await postJson("/api/theme", { theme: themeSelect.value }); } catch (err) { /* best effort */ }
     try {
@@ -255,6 +243,109 @@ export function createSettings(options) {
     getJson("/api/mcp").then(function (info) { renderMcp(info.items || []); }).catch(function () {});
   }
 
+  const GROUP_ORDER = ["runtime", "output", "interface", "memory"];
+  let advancedSchema = [];
+  let advancedValues = {};
+
+  function advancedText(item, kind) {
+    const key = "adv." + item.key + "." + kind;
+    const value = t(key);
+    return value === key ? "" : value;
+  }
+
+  function renderAdvancedRow(item) {
+    const row = document.createElement("div");
+    row.className = "adv-row";
+
+    const main = document.createElement("div");
+    main.className = "adv-main";
+    const label = document.createElement("div");
+    label.className = "adv-label";
+    label.textContent = advancedText(item, "label") || item.key;
+    main.appendChild(label);
+    const desc = advancedText(item, "desc");
+    if (desc) {
+      const descEl = document.createElement("div");
+      descEl.className = "adv-desc";
+      descEl.textContent = desc;
+      main.appendChild(descEl);
+    }
+    row.appendChild(main);
+
+    const current = advancedValues[item.key];
+    const input = document.createElement("input");
+    input.setAttribute("data-adv-key", item.key);
+    if (item.type === "bool") {
+      input.type = "checkbox";
+      input.className = "adv-check";
+      input.checked = current !== false;
+      input.setAttribute("data-adv-type", "bool");
+    }
+    else {
+      input.type = "number";
+      input.className = "input adv-input";
+      input.value = current === undefined || current === null ? "" : String(current);
+      if (item.min !== undefined && item.min !== null) { input.min = String(item.min); }
+      if (item.max !== undefined && item.max !== null) { input.max = String(item.max); }
+      if (item.step !== undefined && item.step !== null) { input.step = String(item.step); }
+      input.setAttribute("data-adv-type", "number");
+    }
+    row.appendChild(input);
+    return row;
+  }
+
+  function renderAdvanced(schema, values) {
+    advancedSchema = schema || [];
+    advancedValues = values || {};
+    advancedForm.innerHTML = "";
+
+    const groups = {};
+    advancedSchema.forEach(function (item) {
+      const group = item.group || "runtime";
+      if (!groups[group]) { groups[group] = []; }
+      groups[group].push(item);
+    });
+
+    const order = GROUP_ORDER.filter(function (group) { return groups[group]; })
+      .concat(Object.keys(groups).filter(function (group) { return GROUP_ORDER.indexOf(group) < 0; }));
+
+    order.forEach(function (group) {
+      const section = document.createElement("div");
+      section.className = "adv-section";
+      const title = document.createElement("div");
+      title.className = "adv-title";
+      title.textContent = t("adv.group." + group);
+      section.appendChild(title);
+      groups[group].forEach(function (item) { section.appendChild(renderAdvancedRow(item)); });
+      advancedForm.appendChild(section);
+    });
+  }
+
+  function loadAdvanced() {
+    getJson("/api/options").then(function (info) {
+      renderAdvanced(info.schema || [], info.values || {});
+    }).catch(function () {});
+  }
+
+  async function saveAdvanced() {
+    const values = {};
+    advancedForm.querySelectorAll("[data-adv-key]").forEach(function (input) {
+      const key = input.getAttribute("data-adv-key");
+      if (input.getAttribute("data-adv-type") === "bool") { values[key] = input.checked; return; }
+      if (input.value === "") { return; }
+      values[key] = Number(input.value);
+    });
+    try {
+      const result = await postJson("/api/options", { values: values });
+      renderAdvanced(advancedSchema, result.values || values);
+      services.refreshState();
+      services.toast(t("setting.saved"), "success");
+    }
+    catch (err) {
+      services.toast(err.message || t("toast.requestFailed"), "error");
+    }
+  }
+
   function focusables() {
     return Array.prototype.slice.call(el.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
       .filter(function (node) { return !node.disabled && node.offsetParent !== null; });
@@ -277,6 +368,7 @@ export function createSettings(options) {
     activateTab(tab || "general");
     applyI18n(el);
     loadGeneral();
+    loadAdvanced();
     loadMemory();
     loadSkills();
     loadMcp();
@@ -301,6 +393,7 @@ export function createSettings(options) {
     tab.addEventListener("click", function () { activateTab(tab.getAttribute("data-tab")); });
   });
   saveBtn.addEventListener("click", saveGeneral);
+  advancedSave.addEventListener("click", saveAdvanced);
   memorySearchBtn.addEventListener("click", function () { loadMemory(memorySearch.value.trim()); });
   memorySearch.addEventListener("keydown", function (event) {
     if (event.key === "Enter") { loadMemory(memorySearch.value.trim()); }

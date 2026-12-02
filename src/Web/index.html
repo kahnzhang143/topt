@@ -105,6 +105,7 @@
 
       <div class="tabs" role="tablist">
         <button class="tab active" data-tab="general" role="tab"><span data-i18n="tab.general">通用</span></button>
+        <button class="tab" data-tab="advanced" role="tab"><span data-i18n="tab.advanced">高级</span></button>
         <button class="tab" data-tab="memory" role="tab"><span data-i18n="tab.memory">记忆</span></button>
         <button class="tab" data-tab="skills" role="tab"><span data-i18n="tab.skills">Skills</span></button>
         <button class="tab" data-tab="mcp" role="tab"><span data-i18n="tab.mcp">MCP</span></button>
@@ -139,18 +140,13 @@
             <span class="field-label" data-i18n="setting.permission">权限模式</span>
             <b id="setting-mode">—</b>
           </div>
-          <div class="field-row">
-            <label class="field">
-              <span class="field-label" data-i18n="setting.maxToolOutput">工具输出上限（字符）</span>
-              <input id="setting-output-chars" class="input" type="number" min="0" step="1000">
-            </label>
-            <label class="field">
-              <span class="field-label" data-i18n="setting.maxToolOutputLines">工具输出上限（行）</span>
-              <input id="setting-output-lines" class="input" type="number" min="0" step="100">
-            </label>
-          </div>
-          <div class="field-hint" data-i18n="setting.unlimitedHint">0 = 不限制</div>
           <button id="settings-save" class="btn primary block" type="button" data-i18n="action.apply">应用</button>
+        </div>
+
+        <div class="panel hidden" data-panel="advanced">
+          <div id="advanced-form" class="advanced-form"></div>
+          <div class="field-hint" data-i18n="adv.hint">改动会写入用户配置并立即生效</div>
+          <button id="advanced-save" class="btn primary block" type="button" data-i18n="action.apply">应用</button>
         </div>
 
         <div class="panel hidden" data-panel="memory">
