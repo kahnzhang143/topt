@@ -625,6 +625,22 @@ Run-Test 'web: a cancelled question releases the turn' {
     }
 }
 
+Run-Test 'prompt: tells the model to ask with the question tool' {
+    $project = New-OcTestProject 'prompt-question'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+
+    $prompt = Build-OcSystemPrompt -AgentName 'build'
+    Assert-Match 'question tool' $prompt
+    Assert-Match 'options' $prompt
+    # The old wording discouraged the tool, which is why questions arrived as prose.
+    Assert-False ($prompt -match 'only when genuinely blocked') 'the discouraging wording should be gone'
+
+    $tool = Get-OcTool -Name 'question'
+    Assert-True ($null -ne $tool) 'the question tool should be registered'
+    Assert-Match 'nothing to click' ([string]$tool.description)
+}
+
 Run-Test 'spinner: stays silent outside an interactive output mode' {
     Set-OcOutputMode -Mode 'run'
     Assert-True ($null -eq (Start-OcSpinner -Label 'probe')) 'run mode must not draw a spinner'
