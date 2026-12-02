@@ -2,6 +2,14 @@
 
 $script:Tools = @{}
 $script:ToolsInitialized = $false
+# Set by a host that can reach the user (the web server), so the question tool does
+# not have to guess whether a human is listening.
+$script:QuestionHandler = $null
+
+function Set-OcQuestionHandler {
+    param([scriptblock]$Handler = $null)
+    $script:QuestionHandler = $Handler
+}
 
 function Register-OcTool {
     param(
@@ -416,7 +424,7 @@ function Register-OcBuiltinTools {
         required = @('action')
     } -Resource { param($a) [string]$a.action } -Handler { param($a) Invoke-OcMemoryTool -Arguments $a }
 
-    Register-OcTool -Name 'question' -Description 'Ask the user one or more questions with optional choices.' -Permission 'question' -Parameters @{
+    Register-OcTool -Name 'question' -Description 'Ask the user one or more questions and wait for the answer. Use it when a decision is genuinely the user''s to make. Options are selectable choices, and the user can always reply with their own text instead.' -Permission 'question' -Parameters @{
         type = 'object'
         properties = @{
             questions = @{
@@ -424,10 +432,21 @@ function Register-OcBuiltinTools {
                 items = @{
                     type = 'object'
                     properties = @{
-                        header   = @{ type = 'string' }
-                        question = @{ type = 'string' }
-                        options  = @{ type = 'array'; items = @{ type = 'string' } }
-                        multiple = @{ type = 'boolean' }
+                        header      = @{ type = 'string'; description = 'Short label shown above the question, such as Scope.' }
+                        question    = @{ type = 'string' }
+                        options     = @{
+                            type = 'array'
+                            items = @{
+                                type = 'object'
+                                properties = @{
+                                    label       = @{ type = 'string' }
+                                    description = @{ type = 'string'; description = 'One line explaining the trade-off of this option.' }
+                                }
+                                required = @('label')
+                            }
+                        }
+                        multiple    = @{ type = 'boolean'; description = 'Allow selecting more than one option.' }
+                        allowCustom = @{ type = 'boolean'; description = 'Allow a free-form answer. Defaults to true.' }
                     }
                     required = @('question')
                 }
@@ -1268,42 +1287,210 @@ function Invoke-OcTodoReadTool {
     return Format-OcTodoList -Todos $session.todos
 }
 
-function Invoke-OcQuestionTool {
-    param($Arguments)
+function Get-OcQuestionField {
+    param($Object, [string[]]$Names, $Default = $null)
 
-    if ($script:PermissionOptions.NonInteractive -or [Console]::IsInputRedirected) {
-        return 'The question tool requires an interactive terminal.'
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        foreach ($name in $Names) {
+            if ($Object.Contains($name) -and $null -ne $Object[$name]) { return $Object[$name] }
+        }
+        return $Default
+    }
+    foreach ($name in $Names) {
+        $property = $Object.PSObject.Properties[$name]
+        if ($property -and $null -ne $property.Value) { return $property.Value }
+    }
+    return $Default
+}
+
+function ConvertTo-OcQuestionOption {
+    param($Option)
+
+    if ($null -eq $Option) { return $null }
+    if ($Option -is [string]) {
+        $text = $Option.Trim()
+        if (-not $text) { return $null }
+        return @{ label = $text; description = '' }
     }
 
-    $questions = @($Arguments.questions)
-    if ($questions.Count -eq 0) { return 'No questions provided.' }
+    $label = [string](Get-OcQuestionField -Object $Option -Names @('label', 'title', 'text', 'value', 'name') -Default '')
+    if (-not $label) { return $null }
+    $description = [string](Get-OcQuestionField -Object $Option -Names @('description', 'detail', 'hint') -Default '')
+    return @{ label = $label; description = $description }
+}
+
+function ConvertTo-OcQuestionList {
+    param($Questions)
+
+    $list = @()
+    foreach ($raw in @($Questions)) {
+        if ($null -eq $raw) { continue }
+
+        if ($raw -is [string]) {
+            $text = $raw.Trim()
+            if (-not $text) { continue }
+            $list += @{
+                header      = ''
+                question    = $text
+                options     = @()
+                multiple    = $false
+                allowCustom = $true
+            }
+            continue
+        }
+
+        $text = [string](Get-OcQuestionField -Object $raw -Names @('question', 'prompt', 'text') -Default '')
+        $text = $text.Trim()
+        if (-not $text) { continue }
+
+        $options = @()
+        foreach ($option in @(Get-OcQuestionField -Object $raw -Names @('options', 'choices') -Default @())) {
+            $converted = ConvertTo-OcQuestionOption -Option $option
+            if ($converted) { $options += $converted }
+        }
+
+        $allowCustom = $true
+        $customField = Get-OcQuestionField -Object $raw -Names @('allowCustom', 'freeform') -Default $null
+        if ($null -ne $customField) { $allowCustom = [bool]$customField }
+
+        $list += @{
+            header      = [string](Get-OcQuestionField -Object $raw -Names @('header', 'label') -Default '')
+            question    = $text
+            options     = $options
+            multiple    = [bool](Get-OcQuestionField -Object $raw -Names @('multiple', 'multi') -Default $false)
+            allowCustom = $allowCustom
+        }
+    }
+    return $list
+}
+
+function Format-OcQuestionAnswers {
+    param($Questions, $Answers)
+
+    $list = @($Questions)
+    $answerList = @($Answers)
+    $lines = @()
+
+    for ($index = 0; $index -lt $list.Count; $index++) {
+        $question = $list[$index]
+        $answer = $null
+        if ($index -lt $answerList.Count) { $answer = $answerList[$index] }
+
+        $label = 'Question'
+        if ($question.header) { $label = 'Question [' + [string]$question.header + ']' }
+        $lines += ($label + ': ' + [string]$question.question)
+
+        $chosen = @()
+        $custom = ''
+        if ($null -ne $answer) {
+            foreach ($entry in @(Get-OcQuestionField -Object $answer -Names @('selected', 'choices', 'values') -Default @())) {
+                if ($null -eq $entry) { continue }
+                $position = 0
+                if ($entry -is [string] -and [int]::TryParse($entry, [ref]$position)) {
+                    if ($position -ge 0 -and $position -lt $question.options.Count) { $chosen += [string]$question.options[$position].label }
+                }
+                elseif ($entry -is [int] -or $entry -is [long]) {
+                    $position = [int]$entry
+                    if ($position -ge 0 -and $position -lt $question.options.Count) { $chosen += [string]$question.options[$position].label }
+                }
+                elseif ([string]$entry) { $chosen += [string]$entry }
+            }
+            $custom = [string](Get-OcQuestionField -Object $answer -Names @('text', 'answer') -Default '')
+            $custom = $custom.Trim()
+        }
+
+        if (-not $question.multiple -and $chosen.Count -gt 1) { $chosen = @($chosen[0]) }
+
+        $value = ''
+        if ($chosen.Count -gt 0) { $value = ($chosen -join ', ') }
+        if ($custom) {
+            if ($value) { $value = $value + ' - ' + $custom }
+            else { $value = $custom }
+        }
+        if (-not $value) { $value = '(skipped)' }
+        $lines += ('Answer: ' + $value)
+    }
+
+    return ($lines -join "`n")
+}
+
+function Read-OcConsoleQuestion {
+    param($Request)
 
     $answers = @()
-    foreach ($question in $questions) {
-        if ($null -eq $question) { continue }
-        $header = [string]$question.header
-        $promptText = [string]$question.question
-        if ($header) {
-            Write-OcColorLine -Text ("  " + $header) -Color 'accent' -Bold
+    foreach ($question in @($Request.questions)) {
+        if ($question.header) {
+            Write-OcColorLine -Text ('  ' + [string]$question.header) -Color 'accent' -Bold
         }
-        Write-OcColorLine -Text ("  " + $promptText) -Color 'assistant'
+        Write-OcColorLine -Text ('  ' + [string]$question.question) -Color 'assistant'
 
         $options = @($question.options)
         for ($index = 0; $index -lt $options.Count; $index++) {
-            Write-OcColorLine -Text ("    [$($index + 1)] " + [string]$options[$index]) -Color 'muted'
+            $line = '    [' + ($index + 1) + '] ' + [string]$options[$index].label
+            if ($options[$index].description) { $line = $line + ' - ' + [string]$options[$index].description }
+            Write-OcColorLine -Text $line -Color 'muted'
         }
 
-        $answer = Read-Host '  Answer'
-        if ($null -eq $answer) { $answer = '' }
-        if ($options.Count -gt 0 -and $answer -match '^\d+$') {
-            $selected = [int]$answer - 1
-            if ($selected -ge 0 -and $selected -lt $options.Count) {
-                $answer = [string]$options[$selected]
-            }
+        $hint = '  Answer'
+        if ($options.Count -gt 0) {
+            if ($question.multiple) { $hint = '  Answer (numbers separated by commas, or your own text)' }
+            else { $hint = '  Answer (a number, or your own text)' }
         }
-        $answers += ("$header`: $answer")
+
+        $raw = [string](Read-Host $hint)
+        $raw = $raw.Trim()
+
+        $selected = @()
+        $custom = ''
+        if ($raw) {
+            if ($options.Count -gt 0 -and $raw -match '^[\d,\s]+$') {
+                foreach ($part in ($raw -split ',')) {
+                    $part = $part.Trim()
+                    if (-not $part) { continue }
+                    $position = 0
+                    if ([int]::TryParse($part, [ref]$position)) {
+                        $position = $position - 1
+                        if ($position -ge 0 -and $position -lt $options.Count) { $selected += $position }
+                    }
+                }
+                if ($selected.Count -eq 0) { $custom = $raw }
+            }
+            else { $custom = $raw }
+        }
+        if (-not $question.multiple -and $selected.Count -gt 1) { $selected = @($selected[0]) }
+
+        $answers += @{ selected = @($selected); text = $custom }
     }
-    return ($answers -join "`n")
+    return $answers
+}
+
+function Invoke-OcQuestionTool {
+    param($Arguments)
+
+    $questions = @(ConvertTo-OcQuestionList -Questions (Get-OcQuestionField -Object $Arguments -Names @('questions') -Default @()))
+    if ($questions.Count -eq 0) { return 'No questions provided.' }
+
+    $request = @{
+        id        = ('q-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
+        questions = $questions
+    }
+
+    if ($script:QuestionHandler) {
+        $answers = $null
+        try { $answers = & $script:QuestionHandler $request }
+        catch { return ('The question could not be delivered to the user: ' + $_.Exception.Message) }
+        if ($null -eq $answers) {
+            return 'The user did not answer (the question was dismissed or timed out). Continue with the safest reasonable choice and state the assumption you made.'
+        }
+        return (Format-OcQuestionAnswers -Questions $questions -Answers @($answers))
+    }
+
+    if ($script:PermissionOptions.NonInteractive -or [Console]::IsInputRedirected) {
+        return 'Question unavailable: this session cannot reach the user interactively. Do not retry the question tool; pick the most reasonable option yourself, continue the task, and state which assumption you made.'
+    }
+
+    return (Format-OcQuestionAnswers -Questions $questions -Answers @(Read-OcConsoleQuestion -Request $request))
 }
 
 function Invoke-OcSkillTool {

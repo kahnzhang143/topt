@@ -419,6 +419,212 @@ Run-Test 'tools: read, write, edit, glob, grep, list, bash, todo' {
     Assert-Match 'task one' ([string]$todo)
 }
 
+Run-Test 'question: normalizes string and object options' {
+    $list = @(ConvertTo-OcQuestionList -Questions @(
+            @{
+                header   = 'Scope'
+                question = 'How far should this go?'
+                multiple = $true
+                options  = @(
+                    'fast',
+                    @{ label = 'thorough'; description = 'slower but safer' }
+                )
+            },
+            'plain question'
+        ))
+
+    Assert-Equal 2 $list.Count
+    Assert-Equal 'Scope' $list[0].header
+    Assert-Equal 'How far should this go?' $list[0].question
+    Assert-True $list[0].multiple
+    Assert-Equal 2 @($list[0].options).Count
+    Assert-Equal 'fast' $list[0].options[0].label
+    Assert-Equal 'thorough' $list[0].options[1].label
+    Assert-Equal 'slower but safer' $list[0].options[1].description
+    Assert-Equal 'plain question' $list[1].question
+    Assert-Equal 0 @($list[1].options).Count
+    Assert-True $list[1].allowCustom
+}
+
+Run-Test 'question: answers are rendered as labels' {
+    $questions = @(ConvertTo-OcQuestionList -Questions @(
+            @{ header = 'Scope'; question = 'Pick'; multiple = $true; options = @(@{ label = 'a' }, @{ label = 'b' }, @{ label = 'c' }) },
+            @{ question = 'Single'; options = @(@{ label = 'x' }, @{ label = 'y' }) }
+        ))
+
+    $text = Format-OcQuestionAnswers -Questions $questions -Answers @(
+        @{ selected = @(0, 2); text = '' },
+        @{ selected = @(0, 1); text = 'because' }
+    )
+
+    Assert-Match 'Question \[Scope\]: Pick' $text
+    Assert-Match 'Answer: a, c' $text
+    # A single-choice question keeps only the first pick, then appends typed text.
+    Assert-Match 'Answer: x - because' $text
+}
+
+Run-Test 'question: a handler round trip reaches the user' {
+    $box = @{}
+    Set-OcQuestionHandler -Handler {
+        param($Request)
+        $box.request = $Request
+        return @(@{ selected = @(1); text = '' })
+    }
+
+    try {
+        $answer = [string](Invoke-OcTool -Name 'question' -Arguments @{
+                questions = @(@{ header = 'Approach'; question = 'Which one?'; options = @(@{ label = 'quick' }, @{ label = 'careful' }) })
+            } -SkipPermission)
+
+        Assert-True ($null -ne $box.request) 'the handler should receive the request'
+        Assert-Match '^q-[0-9a-f]{10}$' ([string]$box.request.id)
+        Assert-Equal 'Which one?' $box.request.questions[0].question
+        Assert-Match 'Question \[Approach\]' $answer
+        Assert-Match 'Answer: careful' $answer
+    }
+    finally {
+        Set-OcQuestionHandler -Handler $null
+    }
+}
+
+Run-Test 'question: a dismissed question tells the model to assume' {
+    Set-OcQuestionHandler -Handler { param($Request) return $null }
+    try {
+        $text = [string](Invoke-OcTool -Name 'question' -Arguments @{ questions = @(@{ question = 'Pick one' }) } -SkipPermission)
+        Assert-Match 'did not answer' $text
+        Assert-Match 'assumption' $text
+    }
+    finally {
+        Set-OcQuestionHandler -Handler $null
+    }
+}
+
+Run-Test 'question: non-interactive session gets an actionable message' {
+    Set-OcQuestionHandler -Handler $null
+    Set-OcPermissionOptions -Options @{ NonInteractive = $true }
+    try {
+        $text = [string](Invoke-OcTool -Name 'question' -Arguments @{ questions = @(@{ question = 'Pick one'; options = @('a', 'b') }) } -SkipPermission)
+        Assert-Match 'Question unavailable' $text
+        Assert-Match 'assumption' $text
+        Assert-False ($text -match 'interactive terminal') 'the old dead-end message should be gone'
+    }
+    finally {
+        Set-OcPermissionOptions -Options @{ NonInteractive = $false }
+    }
+}
+
+Run-Test 'web: question round trip over the event queue' {
+    $project = New-OcTestProject 'question-web'
+    $state = @{
+        Project   = $project
+        Questions = [hashtable]::Synchronized(@{})
+        Question  = $null
+    }
+    $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+
+    # Mirrors the turn runspace: the handler is created where it will be invoked.
+    $powerShell = [powershell]::Create()
+    [void]$powerShell.AddScript({
+            param($ModuleRoot, $State, $Queue, $Request)
+
+            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+            [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
+            & (New-OcWebQuestionHandler -State $State -Queue $Queue) $Request
+        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument($queue).AddArgument(@{
+            id        = 'q-test'
+            questions = @(@{
+                    header      = 'Scope'
+                    question    = 'Pick one'
+                    options     = @(@{ label = 'a'; description = '' }, @{ label = 'b'; description = '' })
+                    multiple    = $false
+                    allowCustom = $true
+                })
+        })
+
+    $handle = $powerShell.BeginInvoke()
+    try {
+        $event = $null
+        $deadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $deadline) {
+            $candidate = $null
+            if ($queue.TryDequeue([ref]$candidate) -and $candidate.type -eq 'question') {
+                $event = $candidate
+                break
+            }
+            Start-Sleep -Milliseconds 20
+        }
+
+        Assert-True ($null -ne $event) 'expected a question event on the SSE queue'
+        Assert-Equal 'q-test' $event.id
+        Assert-Equal 'Pick one' $event.questions[0].question
+        Assert-True ($null -ne $state.Question) 'the pending question should be visible to /api/state'
+
+        # Same order as POST /api/question: answers first, then the status flip.
+        $state.Questions['q-test'].answers = @(@{ selected = @(1); text = '' })
+        $state.Questions['q-test'].status = 'answered'
+
+        $result = @($powerShell.EndInvoke($handle))
+        Assert-Equal 1 $result.Count
+        Assert-Equal 1 @($result[0].selected)[0]
+        Assert-True ($null -eq $state.Question) 'the pending question should be cleared'
+        Assert-False $state.Questions.ContainsKey('q-test')
+    }
+    finally {
+        $powerShell.Dispose()
+    }
+}
+
+Run-Test 'web: a cancelled question releases the turn' {
+    $project = New-OcTestProject 'question-cancel'
+    $state = @{
+        Project   = $project
+        Questions = [hashtable]::Synchronized(@{})
+        Question  = $null
+    }
+    $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+
+    $powerShell = [powershell]::Create()
+    [void]$powerShell.AddScript({
+            param($ModuleRoot, $State, $Queue, $Request)
+
+            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+            [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
+            & (New-OcWebQuestionHandler -State $State -Queue $Queue) $Request
+        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument($queue).AddArgument(@{
+            id        = 'q-cancel'
+            questions = @(@{ header = ''; question = 'Pick'; options = @(); multiple = $false; allowCustom = $true })
+        })
+
+    $handle = $powerShell.BeginInvoke()
+    try {
+        $deadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $deadline) {
+            if ($state.Questions.ContainsKey('q-cancel')) { break }
+            Start-Sleep -Milliseconds 20
+        }
+        Assert-True $state.Questions.ContainsKey('q-cancel') 'the handler should register the round'
+
+        $state.Questions['q-cancel'].answers = $null
+        $state.Questions['q-cancel'].status = 'cancelled'
+
+        $collected = @($powerShell.EndInvoke($handle))
+        $answer = $null
+        if ($collected.Count -gt 0) { $answer = $collected[0] }
+        Assert-True ($null -eq $answer) 'a cancelled round should return no answers'
+        Assert-True ($null -eq $state.Question) 'the pending question should be cleared'
+
+        $sawDone = $false
+        $event = $null
+        while ($queue.TryDequeue([ref]$event)) {
+            if ($event.type -eq 'question_done' -and $event.cancelled) { $sawDone = $true }
+        }
+        Assert-True $sawDone 'a cancelled round should emit question_done'
+    }
+    finally {
+        $powerShell.Dispose()
+    }
+}
+
 Run-Test 'websearch: duckduckgo html parsing' {
     $html = @'
 <div class="result results_links web-result">

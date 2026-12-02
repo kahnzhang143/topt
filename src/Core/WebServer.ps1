@@ -172,6 +172,7 @@ function Get-OcWebState {
         version      = (Get-OcVersion)
         readOnly     = [bool]$State.ReadOnly
         busy         = [bool]$State.Busy
+        question     = $State.Question
         tools        = @(Get-OcToolNames).Count
         session      = $sessionInfo
         usage        = $usage
@@ -461,6 +462,49 @@ Describe what this project does and where the important code lives.
     }
 }
 
+function New-OcWebQuestionHandler {
+    param($State, $Queue)
+
+    # This runspace has no console, so a question is announced on the event queue and
+    # the handler blocks until POST /api/question fills in the answer.
+    return {
+        param($Request)
+
+        $id = [string]$Request.id
+        $State.Questions[$id] = @{ status = 'pending'; questions = $Request.questions; answers = $null }
+        $State.Question = @{ id = $id; questions = $Request.questions }
+        $Queue.Enqueue(@{ type = 'question'; id = $id; questions = $Request.questions; at = (Get-OcNowIso) })
+
+        $timeout = 600
+        try { $timeout = [int](Get-OcConfig).options.questionTimeout } catch { $timeout = 600 }
+        $deadline = (Get-Date).AddSeconds($timeout)
+
+        while ($true) {
+            $entry = $State.Questions[$id]
+            if ($null -eq $entry) { return $null }
+            if ($entry.status -eq 'answered') {
+                $State.Questions.Remove($id)
+                $State.Question = $null
+                $Queue.Enqueue(@{ type = 'question_done'; id = $id; at = (Get-OcNowIso) })
+                return $entry.answers
+            }
+            if ($entry.status -eq 'cancelled') {
+                $State.Questions.Remove($id)
+                $State.Question = $null
+                $Queue.Enqueue(@{ type = 'question_done'; id = $id; cancelled = $true; at = (Get-OcNowIso) })
+                return $null
+            }
+            if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
+                $State.Questions.Remove($id)
+                $State.Question = $null
+                $Queue.Enqueue(@{ type = 'question_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) })
+                return $null
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }.GetNewClosure()
+}
+
 function Start-OcWebTurn {
     param($State, [string]$Text, $Attachments = $null)
 
@@ -485,6 +529,7 @@ function Start-OcWebTurn {
             [void](Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName })
             $script:CurrentAgent = $AgentName
             Set-OcEventSink -Sink ({ param($event) $Queue.Enqueue($event) }.GetNewClosure())
+            Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State -Queue $Queue)
 
             try {
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
@@ -665,10 +710,60 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'POST' -and $path -eq '/api/question') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $id = [string]$body.id
+        if (-not $id) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
+            return
+        }
+        if (-not $State.Questions.ContainsKey($id)) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'unknown or expired question' } -StatusCode 404
+            return
+        }
+
+        $entry = $State.Questions[$id]
+        if ($body.cancelled) {
+            $entry.answers = $null
+            $entry.status = 'cancelled'
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; cancelled = $true }
+            return
+        }
+
+        $answers = @()
+        foreach ($item in @($body.answers)) {
+            $selected = @()
+            foreach ($value in @(Get-OcQuestionField -Object $item -Names @('selected') -Default @())) {
+                if ($null -eq $value) { continue }
+                $position = 0
+                if ([int]::TryParse([string]$value, [ref]$position)) { $selected += $position }
+                elseif ([string]$value) { $selected += [string]$value }
+            }
+            $answers += @{
+                selected = @($selected)
+                text     = ([string](Get-OcQuestionField -Object $item -Names @('text', 'answer') -Default '')).Trim()
+            }
+        }
+
+        # Answers first, then the status flip, so the waiting turn never reads a half answer.
+        $entry.answers = $answers
+        $entry.status = 'answered'
+        Send-OcWebJson -Context $Context -Object @{ ok = $true }
+        return
+    }
+
     if ($method -eq 'POST' -and $path -eq '/api/cancel') {
         if ($State.TurnPowerShell) {
             try { $State.TurnPowerShell.Stop() } catch { }
         }
+        foreach ($key in @($State.Questions.Keys)) {
+            $entry = $State.Questions[$key]
+            if ($entry) {
+                $entry.answers = $null
+                $entry.status = 'cancelled'
+            }
+        }
+        $State.Question = $null
         $State.Events.Enqueue(@{ type = 'cancelled'; at = (Get-OcNowIso) })
         $State.Events.Enqueue(@{ type = 'done'; at = (Get-OcNowIso) })
         $State.Busy = $false
@@ -1064,6 +1159,9 @@ function Start-OcWebServer {
         TurnPowerShell = $null
         TurnHandle     = $null
         Mcp            = @()
+        # Pending question rounds: the turn waits here until the browser answers.
+        Questions      = [hashtable]::Synchronized(@{})
+        Question       = $null
     }
 
     # MCP servers live in this runspace; API workers get this snapshot.

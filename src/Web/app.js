@@ -261,6 +261,10 @@ async function refreshState() {
     applyI18n(document);
     if (info.theme) { applyTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
+    // A reload during a pending question must bring the card back.
+    if (info.question && info.question.id && !transcript.hasQuestion(info.question.id)) {
+      transcript.addQuestion(info.question);
+    }
     if (info.usage) {
       renderUsageChip(info.usage.input, info.contextLimit, {
         sessionInput: info.usage.input,
@@ -279,6 +283,9 @@ async function loadCurrentSession() {
   try {
     const payload = await getJson("/api/session/current");
     transcript.renderTurns(payload.turns || [], payload.usage);
+    // renderTurns wipes the container, so a pending question has to be re-added here.
+    const pending = state.snapshot && state.snapshot.question;
+    if (pending && pending.id) { transcript.addQuestion(pending); }
   } catch (err) { /* ignore */ }
 }
 
@@ -382,6 +389,14 @@ function handleEvent(event) {
       transcript.finishTool({ id: event.id, name: event.name, text: event.text, ok: event.ok, ms: event.ms });
       setActivity(t("activity.thinking"));
       break;
+    case "question":
+      transcript.addQuestion(event);
+      setActivity(t("question.waiting"));
+      break;
+    case "question_done":
+      transcript.resolveQuestion(event.id, event);
+      setActivity(t("activity.thinking"));
+      break;
     case "usage":
       state.lastUsage = event;
       transcript.setUsage(event);
@@ -393,6 +408,7 @@ function handleEvent(event) {
     case "cancelled":
       break;
     case "done":
+      transcript.clearQuestions({ cancelled: true });
       transcript.endTurn(state.lastUsage);
       setBusy(false);
       state.lastUsage = null;

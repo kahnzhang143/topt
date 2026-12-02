@@ -3,6 +3,7 @@ import { renderMarkdown, escapeHtml } from "./markdown.js";
 import { iconMarkup, toolIconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
 import { copyText } from "./api.js";
+import { createQuestionCard } from "./question.js";
 
 function formatTokens(value) {
   const n = Number(value) || 0;
@@ -209,7 +210,7 @@ export function createTranscript(options) {
     container.appendChild(turn);
     autoScroll(true);
 
-    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], usage: null };
+    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], questions: [], usage: null };
     return current;
   }
 
@@ -311,6 +312,39 @@ export function createTranscript(options) {
     turn.pending.push(card);
     autoScroll();
     return card;
+  }
+
+  function addQuestion(spec) {
+    const turn = ensureTurn();
+    turn.textBlock = null;
+    // A repeated id means the same round came back (reconnect or retry); keep the newest card.
+    resolveQuestion(spec.id, { cancelled: true });
+    const card = createQuestionCard(spec, {
+      onError: function (err) { showError(err && err.message ? err.message : String(err)); }
+    });
+    turn.questions.push(card);
+    turn.body.insertBefore(card.el, turn.foot);
+    autoScroll(true);
+    return card;
+  }
+
+  function resolveQuestion(id, info) {
+    if (!current || !current.questions) { return; }
+    current.questions.slice().forEach(function (card) {
+      if (id && card.id !== String(id)) { return; }
+      card.resolve(info);
+    });
+  }
+
+  function clearQuestions(info) {
+    if (!current || !current.questions) { return; }
+    current.questions.forEach(function (card) { card.resolve(info); });
+  }
+
+  function hasQuestion(id) {
+    if (!current || !current.questions) { return false; }
+    const target = String(id);
+    return current.questions.some(function (card) { return card.id === target; });
   }
 
   function takePending(id, name) {
@@ -503,6 +537,10 @@ export function createTranscript(options) {
     appendReasoning: appendReasoning,
     addTool: addTool,
     finishTool: finishTool,
+    addQuestion: addQuestion,
+    resolveQuestion: resolveQuestion,
+    clearQuestions: clearQuestions,
+    hasQuestion: hasQuestion,
     showError: showError,
     showNotice: showNotice,
     setUsage: setUsage,

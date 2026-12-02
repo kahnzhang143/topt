@@ -107,6 +107,7 @@ function Get-OcDefaultConfig {
             temperature         = 0.2
             requestTimeout      = 300
             chunkTimeout        = 180
+            questionTimeout     = 600
             maxToolOutput       = 50000
             maxToolOutputLines  = 2000
             maxReadLines        = 2000
@@ -894,6 +895,7 @@ function Get-OcTunableOptionSchema {
         @{ key = 'maxSubagentSteps'; path = @('options', 'maxSubagentSteps'); group = 'runtime'; type = 'int'; min = 1; max = 200; step = 1; default = 15 },
         @{ key = 'requestTimeout'; path = @('options', 'requestTimeout'); group = 'runtime'; type = 'int'; min = 1; max = 3600; step = 10; default = 300 },
         @{ key = 'chunkTimeout'; path = @('options', 'chunkTimeout'); group = 'runtime'; type = 'int'; min = 1; max = 3600; step = 10; default = 180 },
+        @{ key = 'questionTimeout'; path = @('options', 'questionTimeout'); group = 'runtime'; type = 'int'; min = 0; max = 3600; step = 30; default = 600 },
         @{ key = 'compactionThreshold'; path = @('options', 'compactionThreshold'); group = 'runtime'; type = 'float'; min = 0.1; max = 0.99; step = 0.05; default = 0.85 },
 
         @{ key = 'maxToolOutput'; path = @('options', 'maxToolOutput'); group = 'output'; type = 'int'; min = 0; max = 100000000; step = 1000; default = 50000 },

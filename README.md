@@ -67,6 +67,7 @@ topt -Web -WebPort 8080   # 换端口
 | 流式输出 | SSE 实时推送模型文本与思考过程，支持按步骤堆叠多条回答 |
 | Markdown | 标题、有序/无序/嵌套列表、任务列表、表格、引用、行内代码、代码块（带自研语法高亮与复制按钮） |
 | 工具调用 | 每个工具一张可折叠卡片，用调用 id 精确配对；`edit` / `write` / `patch` 显示彩色 diff，其余显示输出，均可复制 |
+| 提问 | 模型调用 `question` 时弹出选择卡片，点选项或自行输入后回车提交；页面刷新会自动恢复未答的卡片 |
 | 用量 | 每个回合显示模型、上下文占用、tokens、缓存命中与耗时，顶栏显示上下文占用 |
 | 会话 | 侧栏搜索、重命名、删除；切换会话会重放历史（含工具调用） |
 | 命令 | 输入 `/` 弹出命令面板：`/diff` `/undo` `/compact` `/todo` `/status` `/export` `/init` `/theme` `/language` 等 |
@@ -82,6 +83,7 @@ GET  /api/state              配置、会话、模型、用量、工具数
 GET  /api/stream             SSE 事件流（连接即推送 ready 快照与状态变更）
 POST /api/chat               发送消息 {"text": "...", "images": [{"mediaType","data","name"}]}
 POST /api/cancel             取消当前回合
+POST /api/question           回答待决提问 {"id", "answers": [{"selected": [0], "text": ""}]}，或 {"id", "cancelled": true}
 GET  /api/commands           斜杠命令与工具名列表
 POST /api/command            执行命令 {"name": "/diff", "args": ""}
 GET  /api/files?query=       项目文件补全
@@ -347,7 +349,7 @@ databricks auth token --profile DEFAULT --output json
 | `tasks` | 并行运行最多 4 个只读子代理并汇总结果 |
 | `skill` | 按需加载 SKILL.md 正文 |
 | `memory` | 保存/搜索/读取/遗忘记忆 |
-| `question` | 向用户提问 |
+| `question` | 向用户提问：选项带说明、可多选、允许自由作答；CLI 与 Web 端行为一致 |
 
 工具输出超过上限会截断，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。`read` 工具未显式传 `limit` 时默认读 **2000 行**（`options.maxReadLines`，`0` = 整个文件）。四种改法：
 
@@ -357,6 +359,33 @@ databricks auth token --profile DEFAULT --output json
 - 子会话：`read` 工具可传 `offset` / `limit` 分页
 
 `bash` 默认超时 120 秒，最大 10 分钟。
+
+### 提问（`question`）
+
+模型需要你做选择时调用该工具，参数结构：
+
+```json
+{
+  "questions": [
+    {
+      "header": "范围",
+      "question": "这次要做到什么程度？",
+      "multiple": false,
+      "options": [
+        { "label": "最小改动", "description": "只动必要的文件" },
+        { "label": "顺带重构", "description": "顺手清理重复代码" }
+      ]
+    }
+  ]
+}
+```
+
+- `options` 可省略（纯问答）；选项写成纯字符串也兼容，等价于没有说明
+- `multiple` 为 `true` 时多选；`allowCustom` 默认 `true`，用户始终可以自己输入答案
+- CLI：数字选择，多选用逗号分隔（如 `1,3`），输入非数字即视为自由作答
+- Web：卡片里点选，回车提交；答案通过 `POST /api/question` 回传，页面刷新后卡片会恢复
+- 等待超过 `options.questionTimeout` 秒（默认 600，`0` = 不超时）或点「停止」后，工具会返回"用户未作答"，模型据此自行假设继续
+- 非交互场景（`-run`、stdin 被重定向）不会挂起：直接返回明确提示，要求模型自行决策并说明假设
 
 ### 高级选项（设置 → 高级）
 
@@ -368,6 +397,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 运行 | `options.maxSubagentSteps` | 15 | 子代理单次最大步数 |
 | 运行 | `options.requestTimeout` | 300 | 单次模型请求超时（秒） |
 | 运行 | `options.chunkTimeout` | 180 | 流式分片超时（秒） |
+| 运行 | `options.questionTimeout` | 600 | 等待用户作答的超时（秒），0 = 不超时 |
 | 运行 | `options.compactionThreshold` | 0.85 | 上下文占用超过该比例触发压缩 |
 | 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限 |
 | 输出 | `options.maxToolOutputLines` | 2000 | 工具输出行数上限，0 = 不限 |
@@ -388,7 +418,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 
 默认：
 
-- `read` / `grep` / `glob` / `list` / `lint` / `task` / `skill` / `memory` / `todo`：允许
+- `read` / `grep` / `glob` / `list` / `lint` / `task` / `skill` / `memory` / `todo` / `question`：允许
 - `edit` / `write` / `bash` / `webfetch` / `websearch`：询问
 - 项目外路径：询问
 
