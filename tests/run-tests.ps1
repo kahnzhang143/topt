@@ -625,6 +625,51 @@ Run-Test 'web: a cancelled question releases the turn' {
     }
 }
 
+Run-Test 'spinner: stays silent outside an interactive output mode' {
+    Set-OcOutputMode -Mode 'run'
+    Assert-True ($null -eq (Start-OcSpinner -Label 'probe')) 'run mode must not draw a spinner'
+    Set-OcOutputMode -Mode 'json'
+    Assert-True ($null -eq (Start-OcSpinner -Label 'probe')) 'json mode must not draw a spinner'
+    Set-OcOutputMode -Mode 'run'
+
+    Stop-OcSpinner -Spinner $null
+    Assert-True $true 'stopping a null spinner is a no-op'
+}
+
+Run-Test 'spinner: draws one line and clears it on stop' {
+    $writer = New-Object System.IO.StringWriter
+    $original = [Console]::Out
+    Set-OcOutputMode -Mode 'interactive'
+    try {
+        [Console]::SetOut($writer)
+        $spinner = Start-OcSpinner -Label 'probe' -DelayMs 0
+        Assert-True ($null -ne $spinner) 'interactive mode should produce a spinner'
+        Start-Sleep -Milliseconds 700
+        Stop-OcSpinner -Spinner $spinner
+    }
+    finally {
+        [Console]::SetOut($original)
+        Set-OcOutputMode -Mode 'run'
+    }
+
+    $text = $writer.ToString()
+    Assert-Match 'probe 0s' $text
+    # Redrawn in place with a carriage return, then wiped so it cannot bleed into the answer.
+    Assert-Match '[\r]' $text
+    Assert-Match '[\r]\s+[\r]$' $text
+}
+
+Run-Test 'spinner: the tool call path still returns results' {
+    $project = New-OcTestProject 'spinner-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    Initialize-OcTools
+
+    Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text "alpha`nbeta`n"
+    $read = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'note.txt' } -SkipPermission -Spinner)
+    Assert-Match 'alpha' $read
+}
+
 Run-Test 'websearch: duckduckgo html parsing' {
     $html = @'
 <div class="result results_links web-result">

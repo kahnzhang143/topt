@@ -79,7 +79,10 @@ function Invoke-OcTool {
     param(
         [string]$Name,
         $Arguments,
-        [switch]$SkipPermission
+        [switch]$SkipPermission,
+        # Draw a "still running" line while the handler blocks. Only the interactive
+        # agent loop sets it, and never for tools that read the console themselves.
+        [switch]$Spinner
     )
 
     $tool = Get-OcTool -Name $Name
@@ -145,12 +148,18 @@ function Invoke-OcTool {
 
     Write-OcLog -Level 'INFO' -Message "tool $Name args=$((Format-OcToolArgs -Name $Name -Arguments $argsHash))"
 
+    $spinnerState = $null
+    if ($Spinner) { $spinnerState = Start-OcSpinner -Label $Name }
+
     try {
         $result = & $tool.handler $argsHash
     }
     catch {
         Write-OcLog -Level 'ERROR' -Message "tool $Name failed: $($_.Exception.Message)"
         return "Tool '$Name' failed: $($_.Exception.Message)"
+    }
+    finally {
+        Stop-OcSpinner -Spinner $spinnerState
     }
 
     $text = ''

@@ -324,6 +324,8 @@ function Invoke-OcAgentTurn {
         Write-OcBlankLine
         $renderer = New-OcStreamRenderer -ShowThinking ([bool]$config.ui.showThinking)
     }
+    # Interactive only: a moving line proves a blocking wait is still alive.
+    $spinnerEnabled = (-not $Quiet -and -not $Json -and (Test-OcSpinnerTerminal))
 
     $partialText = New-Object System.Text.StringBuilder
     $cancelSource = New-Object System.Threading.CancellationTokenSource
@@ -341,6 +343,8 @@ function Invoke-OcAgentTurn {
             $onDelta = {
                 param($chunk)
                 if ([string]::IsNullOrEmpty($chunk)) { return }
+                # Clear the waiting line before the first byte of answer.
+                Stop-OcSpinner -Spinner $waitSpinner
                 [void]$partialText.Append($chunk)
                 if ($Json) {
                     Write-OcJsonEvent -Type 'text' -Data @{ text = $chunk }
@@ -355,6 +359,7 @@ function Invoke-OcAgentTurn {
 
             $onReasoning = {
                 param($chunk)
+                Stop-OcSpinner -Spinner $waitSpinner
                 if ($Json) {
                     Write-OcJsonEvent -Type 'reasoning' -Data @{ text = $chunk }
                 }
@@ -365,6 +370,7 @@ function Invoke-OcAgentTurn {
 
             $response = $null
             $requestWatcher = $null
+            $waitSpinner = $null
             $originalTreatControlC = $null
             if (-not $Quiet) {
                 try {
@@ -390,6 +396,7 @@ function Invoke-OcAgentTurn {
 
             try {
                 try {
+                    if ($spinnerEnabled) { $waitSpinner = Start-OcSpinner -Label 'waiting for model' }
                     $response = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools $tools `
                         -OnDelta $onDelta -OnReasoning $onReasoning `
                         -Options @{
@@ -427,6 +434,7 @@ function Invoke-OcAgentTurn {
                 }
             }
             finally {
+                Stop-OcSpinner -Spinner $waitSpinner
                 if ($requestWatcher) {
                     Stop-OcCancelWatcher -Watcher $requestWatcher
                 }
@@ -525,7 +533,9 @@ function Invoke-OcAgentTurn {
                             $toolResult = 'Blocked by a plugin.'
                         }
                         else {
-                            $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments
+                            # The question tool owns the terminal, so it never gets a spinner.
+                            $toolSpinner = ($spinnerEnabled -and $toolName -ne 'question')
+                            $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments -Spinner:$toolSpinner
                         }
                         Invoke-OcPluginToolAfter -ToolName $toolName -Arguments $toolArguments -Result $toolResult
                     }

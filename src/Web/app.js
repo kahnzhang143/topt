@@ -203,10 +203,32 @@ const composer = createComposer({
 
 /* ---------------- activity + connection ---------------- */
 
+// The label carries elapsed seconds so a long wait proves it is still working
+// instead of looking frozen. The counter restarts when the phase changes.
+let activityLabel = "";
+let activitySince = 0;
+let activityTimer = null;
+
+function renderActivity() {
+  if (!activityLabel) { return; }
+  const seconds = Math.floor((Date.now() - activitySince) / 1000);
+  els.activityText.textContent = seconds > 0 ? (activityLabel + "  " + seconds + "s") : activityLabel;
+}
+
 function setActivity(text) {
-  if (!text) { els.activity.classList.add("hidden"); return; }
-  els.activityText.textContent = text;
+  if (!text) {
+    if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
+    activityLabel = "";
+    els.activity.classList.add("hidden");
+    return;
+  }
+  if (text !== activityLabel) {
+    activityLabel = text;
+    activitySince = Date.now();
+  }
+  renderActivity();
   els.activity.classList.remove("hidden");
+  if (!activityTimer) { activityTimer = setInterval(renderActivity, 1000); }
 }
 
 function setConnected(connected) {

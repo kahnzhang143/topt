@@ -309,3 +309,82 @@ function Write-OcBanner {
     Write-OcColorLine -Text '  Type / for the command menu, /exit to quit, Ctrl+Enter for a new line' -Color 'border'
     Write-OcBlankLine
 }
+
+# A single console line that keeps moving while a blocking call runs, so a long
+# model request or tool call cannot be mistaken for a hang. It only draws after
+# DelayMs, and only in an interactive terminal: the caller stops it before
+# printing anything else, which keeps the line from being torn.
+# The spinner only makes sense on a real terminal: with redirected stdout the
+# carriage-return redraw would land in a log file as garbage.
+function Test-OcSpinnerTerminal {
+    try {
+        return (-not [Console]::IsOutputRedirected)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Start-OcSpinner {
+    param([string]$Label = 'working', [int]$DelayMs = 400)
+
+    if ($script:OcOutputMode -ne 'interactive') { return $null }
+    if (-not $Label) { $Label = 'working' }
+
+    $shared = [hashtable]::Synchronized(@{
+            Stop   = $false
+            Label  = [string]$Label
+            Frames = @('|', '/', '-', '\')
+            Drew   = $false
+            Width  = 0
+        })
+
+    $powerShell = [powershell]::Create()
+    [void]$powerShell.AddScript({
+            param($Shared, $DelayMs)
+
+            Start-Sleep -Milliseconds $DelayMs
+            $started = Get-Date
+            $index = 0
+            while (-not $Shared.Stop) {
+                $seconds = [int]((Get-Date) - $started).TotalSeconds
+                $frame = $Shared.Frames[$index % $Shared.Frames.Count]
+                $index++
+                $text = '  ' + $frame + ' ' + $Shared.Label + ' ' + $seconds + 's'
+                $Shared.Width = $text.Length + 2
+                $Shared.Drew = $true
+                [Console]::Out.Write("`r" + $text + '  ')
+                Start-Sleep -Milliseconds 120
+            }
+        }).AddArgument($shared).AddArgument($DelayMs)
+
+    return @{
+        Shared     = $shared
+        PowerShell = $powerShell
+        Handle     = $powerShell.BeginInvoke()
+        Done       = $false
+    }
+}
+
+function Stop-OcSpinner {
+    param($Spinner)
+
+    if ($null -eq $Spinner) { return }
+    if ($Spinner.Done) { return }
+    $Spinner.Done = $true
+
+    try { $Spinner.Shared.Stop = $true } catch { }
+    try { $null = $Spinner.PowerShell.EndInvoke($Spinner.Handle) } catch { }
+    try { $Spinner.PowerShell.Dispose() } catch { }
+
+    if (-not $Spinner.Shared.Drew) { return }
+    try {
+        if ($script:OcAnsiEnabled) {
+            [Console]::Out.Write("`r$([char]27)[2K")
+        }
+        else {
+            [Console]::Out.Write("`r" + (' ' * [Math]::Max(1, [int]$Spinner.Shared.Width)) + "`r")
+        }
+    }
+    catch { }
+}

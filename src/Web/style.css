@@ -265,7 +265,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 .dot.offline { background: var(--danger); }
 .session-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.activity { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
+.activity { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 
 .spinner {
   width: 13px;
@@ -388,7 +388,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 .tool.failed .tool-icon { color: var(--danger); }
 .tool-name { font-family: var(--mono); font-weight: 600; flex: none; }
 .tool-args { color: var(--muted); font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tool-status { margin-left: auto; display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 11px; flex: none; }
+.tool-status { margin-left: auto; display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 11px; flex: none; font-variant-numeric: tabular-nums; }
 .dot-mini { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
 .tool.running .tool-status { color: var(--accent); }
 .tool.done .tool-status { color: var(--success); }

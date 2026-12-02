@@ -94,6 +94,7 @@ export function createTranscript(options) {
   const container = options.container;
   const onRetry = options.onRetry || function () {};
   const onEdit = options.onEdit || function () {};
+  let cardTicker = null;
   let emptyEl = document.getElementById("empty");
   let current = null;
   let lastUsage = null;
@@ -255,7 +256,8 @@ export function createTranscript(options) {
     if (!turn.reason) {
       const details = document.createElement("details");
       details.className = "reasoning";
-      details.open = true;
+      // Collapsed by default: reasoning streams in, and a click opens it.
+      details.open = false;
       const summary = document.createElement("summary");
       summary.innerHTML = iconMarkup("brain", 14) + "<span>" + escapeHtml(t("reasoning.title")) + "</span>";
       const pre = document.createElement("pre");
@@ -273,7 +275,8 @@ export function createTranscript(options) {
     const args = parseArgs(argsRaw);
     const details = document.createElement("details");
     details.className = "tool running";
-    details.open = true;
+    // Collapsed until opened; a failing tool expands itself so the error is visible.
+    details.open = false;
 
     const summary = document.createElement("summary");
     const icon = document.createElement("span");
@@ -310,8 +313,29 @@ export function createTranscript(options) {
     card.el.dataset.startedAt = String(card.startedAt);
     turn.body.insertBefore(card.el, turn.foot);
     turn.pending.push(card);
+    ensureCardTicker();
     autoScroll();
     return card;
+  }
+
+  // A running tool card keeps counting, so a slow command never looks frozen.
+  function tickRunningCards() {
+    const running = container.querySelectorAll(".tool.running[data-started-at]");
+    if (!running.length) {
+      if (cardTicker) { clearInterval(cardTicker); cardTicker = null; }
+      return;
+    }
+    running.forEach(function (el) {
+      const started = Number(el.getAttribute("data-started-at")) || 0;
+      const status = el.querySelector(".tool-status");
+      if (!started || !status) { return; }
+      status.innerHTML = '<span class="spinner tiny"></span>' + escapeHtml(formatMs(Date.now() - started));
+    });
+  }
+
+  function ensureCardTicker() {
+    if (cardTicker) { return; }
+    cardTicker = setInterval(tickRunningCards, 1000);
   }
 
   function addQuestion(spec) {
