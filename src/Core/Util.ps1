@@ -40,7 +40,9 @@ function ConvertTo-OcHashtable {
             foreach ($item in $InputObject) {
                 [void]$items.Add((ConvertTo-OcHashtable -InputObject $item))
             }
-            return $items.ToArray()
+            # Comma operator keeps the array intact; a bare return unrolls
+            # single-element arrays into the element itself.
+            return ,$items.ToArray()
         }
 
         if ($InputObject -is [pscustomobject]) {

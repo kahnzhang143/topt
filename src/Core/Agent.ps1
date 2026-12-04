@@ -678,7 +678,7 @@ function Invoke-OcCompaction {
     $afterShrinkTokens = Get-OcMessagesTokens -Messages $working
     if (-not $Force -and $afterShrinkTokens -lt ($limit * $threshold)) {
         if ($script:Session) {
-            $script:Session.compactions += @{ time = Get-OcNowIso; method = 'tool-output'; before = $beforeTokens; after = $afterShrinkTokens }
+            $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'tool-output'; before = $beforeTokens; after = $afterShrinkTokens }
             Save-OcSession
         }
         return $working
@@ -752,7 +752,7 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
         $result = $compacted.ToArray()
         $afterTokens = Get-OcMessagesTokens -Messages $result
         if ($script:Session) {
-            $script:Session.compactions += @{ time = Get-OcNowIso; method = 'summary'; before = $beforeTokens; after = $afterTokens }
+            $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'summary'; before = $beforeTokens; after = $afterTokens }
             Save-OcSession
         }
         if (-not $script:PermissionOptions.NonInteractive) {
@@ -770,7 +770,7 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
     $result = $fallback.ToArray()
     $afterTokens = Get-OcMessagesTokens -Messages $result
     if ($script:Session) {
-        $script:Session.compactions += @{ time = Get-OcNowIso; method = 'truncate'; before = $beforeTokens; after = $afterTokens }
+        $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'truncate'; before = $beforeTokens; after = $afterTokens }
         Save-OcSession
     }
     return $result

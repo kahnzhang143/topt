@@ -126,10 +126,14 @@ function Open-OcSessionFile {
     $data = Read-OcJsonFile -Path $Path
     if ($null -eq $data) { throw "Session file is empty or invalid: $Path" }
 
-    if (-not $data.messages) { $data.messages = @() }
-    if (-not $data.todos) { $data.todos = @() }
-    if (-not $data.snapshots) { $data.snapshots = @() }
-    if (-not $data.compactions) { $data.compactions = @() }
+    # Always normalize list fields to arrays. Files written before the JSON fix
+    # can hold a bare object here (a single-element array was flattened on
+    # load), and appending with '+=' then merges into a hashtable and throws
+    # "An item with the same key has already been added".
+    $data.messages = @($data.messages)
+    $data.todos = @($data.todos)
+    $data.snapshots = @($data.snapshots)
+    $data.compactions = @($data.compactions)
     if (-not $data.usage) { $data.usage = @{ input = 0; output = 0 } }
     if (-not $data.permissionAlways) { $data.permissionAlways = @{} }
 

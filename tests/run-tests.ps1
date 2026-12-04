@@ -122,6 +122,15 @@ Run-Test 'hashtable: nested conversion' {
     Assert-Equal 3 $hash.a.b[2].c
 }
 
+Run-Test 'jsonc: single element arrays stay arrays' {
+    $obj = ConvertFrom-OcJsonc -Text '{"list":[{"a":1}],"empty":[]}'
+    Assert-True ($obj.list -is [array]) 'single element array must stay an array'
+    Assert-Equal 1 @($obj.list).Count
+    Assert-Equal 1 $obj.list[0].a
+    Assert-True ($obj.empty -is [array]) 'empty array must stay an array'
+    Assert-Equal 0 @($obj.empty).Count
+}
+
 Run-Test 'config merge: deep merge and array replace' {
     $base = @{ a = @{ x = 1; y = 2 }; list = @(1, 2); keep = $true }
     $overlay = @{ a = @{ y = 3 }; list = @(9); new = 'v' }
@@ -358,6 +367,47 @@ Run-Test 'session: save, list, resume and undo' {
     Write-OcTextFile -Path $file -Text 'v2'
     [void](Undo-OcSnapshot)
     Assert-Equal 'v1' (Read-OcTextFile -Path $file).Text
+}
+
+Run-Test 'session: compaction records reload and keep appending' {
+    $project = New-OcTestProject 'session-compaction'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    $path = Get-OcSessionPath -ProjectRoot $project -Id $session.id
+    Set-OcSession -Session $session -Path $path
+    $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'summary'; before = 100; after = 10 }
+    Save-OcSession
+
+    # One stored record used to load as a bare object, so the next append merged
+    # into a hashtable and threw "same key has already been added. Key: after".
+    $loaded = Open-OcSessionFile -Path $path
+    Assert-True ($loaded.compactions -is [array]) 'compactions should load as an array'
+    $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'tool-output'; before = 50; after = 40 }
+    Save-OcSession
+
+    $reloaded = Open-OcSessionFile -Path $path
+    Assert-Equal 2 @($reloaded.compactions).Count
+    Assert-Equal 'tool-output' $reloaded.compactions[1].method
+}
+
+Run-Test 'session: legacy object compaction field is repaired on load' {
+    $project = New-OcTestProject 'session-legacy-compaction'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $path = Join-Path $project 'legacy.json'
+    $json = '{"id":"legacy","version":1,"model":"mock/mock-text","agent":"build","messages":[],"compactions":{"time":"2026-12-04T15:21:41Z","method":"summary","before":126028,"after":69517}}'
+    Write-OcTextFile -Path $path -Text $json
+
+    $loaded = Open-OcSessionFile -Path $path
+    Assert-True ($loaded.compactions -is [array]) 'legacy object should be coerced to an array'
+    Assert-Equal 1 @($loaded.compactions).Count
+    Assert-Equal 'summary' $loaded.compactions[0].method
+
+    $script:Session.compactions = @($script:Session.compactions) + @{ time = Get-OcNowIso; method = 'truncate'; before = 10; after = 5 }
+    Save-OcSession
+    $reloaded = Open-OcSessionFile -Path $path
+    Assert-Equal 2 @($reloaded.compactions).Count
 }
 
 Run-Test 'permission: rules, plan agent and read-only' {
