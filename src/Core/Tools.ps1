@@ -179,16 +179,24 @@ function Invoke-OcTool {
     if ([string]::IsNullOrEmpty($text)) { $text = '(no output)' }
 
     # Truncation is configurable via options.maxToolOutput / options.maxToolOutputLines.
-    # A value of 0 disables that dimension, so the output is left untouched.
+    # A value of 0 disables that soft dimension. The hard ceiling always applies, so a
+    # runaway result (a byte array stringified into megabytes of numbers, say) can
+    # never fill the context window; it is reported instead of applied silently.
     $maxLength = 50000
     $maxLines = 2000
+    $ceiling = 100000
     if ($script:Config -and $script:Config.options) {
         if ($null -ne $script:Config.options.maxToolOutput) { $maxLength = [int]$script:Config.options.maxToolOutput }
         if ($null -ne $script:Config.options.maxToolOutputLines) { $maxLines = [int]$script:Config.options.maxToolOutputLines }
+        if ($null -ne $script:Config.options.maxToolOutputCeiling) { $ceiling = [int]$script:Config.options.maxToolOutputCeiling }
     }
+    if ($ceiling -le 0) { $ceiling = 100000 }
+
+    $limitLength = $maxLength
+    if ($limitLength -le 0 -or $limitLength -gt $ceiling) { $limitLength = $ceiling }
 
     $lineCount = @($text -split "`r?`n").Count
-    $overLength = ($maxLength -gt 0 -and $text.Length -gt $maxLength)
+    $overLength = ($limitLength -gt 0 -and $text.Length -gt $limitLength)
     $overLines = ($maxLines -gt 0 -and $lineCount -gt $maxLines)
     if ($overLength -or $overLines) {
         $savedPath = $null
@@ -199,12 +207,17 @@ function Invoke-OcTool {
             Write-OcLog -Level 'WARN' -Message "Could not save full tool output: $($_.Exception.Message)"
         }
 
-        $limited = Limit-OcText -Text $text -MaxLength $maxLength -MaxLines $maxLines
-        if ($savedPath) {
-            $limited += "`n[full output saved: $savedPath]"
+        $text = Limit-OcText -Text $text -MaxLength $limitLength -MaxLines $maxLines
+        if ($overLength -and $maxLength -le 0) {
+            $text += "`n[options.maxToolOutput is 0 (unlimited); the hard ceiling of $ceiling characters applied instead]"
         }
-        return $limited
+        if ($savedPath) {
+            $text += "`n[full output saved: $savedPath]"
+        }
     }
+
+    $hint = Get-OcOutputHint -Text $text
+    if ($hint) { $text += "`n$hint" }
 
     return $text
 }

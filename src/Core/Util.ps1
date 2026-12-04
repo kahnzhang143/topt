@@ -540,6 +540,8 @@ function Limit-OcText {
     )
 
     if ($null -eq $Text) { return '' }
+    $originalLength = $Text.Length
+    $originalLines = @($Text -split "`r?`n").Count
     $truncated = $false
     if ($MaxLength -gt 0 -and $Text.Length -gt $MaxLength) {
         $Text = $Text.Substring(0, $MaxLength)
@@ -554,9 +556,34 @@ function Limit-OcText {
 
     $output = ($lines -join "`n")
     if ($truncated) {
-        $output += "`n[output truncated]"
+        $output += "`n[output truncated: kept $($output.Length) of $originalLength characters, $($lines.Count) of $originalLines lines]"
     }
     return $output
+}
+
+# A PS 5.1 script that casts a byte array with "[string]$r.Content" turns the
+# bytes into space separated decimals ("68 65 84 65" for "HEAD"). That is not
+# text, but nothing downstream can tell it apart from a real result, so the
+# model keeps reasoning over megabytes of numbers. Detect the shape and say so.
+function Get-OcOutputHint {
+    param([string]$Text)
+
+    if ([string]::IsNullOrEmpty($Text) -or $Text.Length -lt 200) { return $null }
+
+    $sample = $Text
+    if ($sample.Length -gt 4000) { $sample = $sample.Substring(0, 4000) }
+    $tokens = @($sample -split '[\s,;]+')
+    $total = 0
+    $numeric = 0
+    foreach ($token in $tokens) {
+        if (-not $token) { continue }
+        $total++
+        if ($token -match '^\d{1,3}$') { $numeric++ }
+    }
+    if ($total -lt 100) { return $null }
+    if (($numeric / $total) -lt 0.9) { return $null }
+
+    return '[hint: this result is a byte array printed as decimal numbers (68 65 84 65 is "HEAD"), not text, so do not reason over it. Decode it instead of casting: [System.Text.Encoding]::UTF8.GetString($bytes), or use $response.RawContentStream, or save to a file with -OutFile and read it back.]'
 }
 
 function Get-OcLineDiff {

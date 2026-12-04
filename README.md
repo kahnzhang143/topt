@@ -352,9 +352,9 @@ databricks auth token --profile DEFAULT --output json
 | `memory` | 保存/搜索/读取/遗忘记忆 |
 | `question` | 向用户提问：选项带说明、可多选、允许自由作答；CLI 与 Web 端行为一致 |
 
-工具输出超过上限会截断，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。`read` 工具未显式传 `limit` 时默认读 **2000 行**（`options.maxReadLines`，`0` = 整个文件）。四种改法：
+工具输出超过上限会截断，截断处会标注**保留了多少字符/行**，并把完整内容保存到 `outputs/`；上限可配置，默认 **50000 字符 / 2000 行**，任一维度设为 `0` 即**不限制该维度**。但不管怎么配，单次工具结果都受 **硬上限 `options.maxToolOutputCeiling`（默认 100000 字符，不可关闭）** 保护——这样一段被误转成文本的二进制、或者失控的脚本输出，不会一次把上下文窗口灌满（触发时会明确标注是硬上限生效）。`read` 工具未显式传 `limit` 时默认读 **2000 行**（`options.maxReadLines`，`0` = 整个文件）。四种改法：
 
-- 配置：`options.maxToolOutput`（字符）、`options.maxToolOutputLines`（行）、`options.maxReadLines`（read 行数）
+- 配置：`options.maxToolOutput`（字符）、`options.maxToolOutputLines`（行）、`options.maxReadLines`（read 行数）、`options.maxToolOutputCeiling`（硬上限）
 - 命令行：`-MaxToolOutput 0 -MaxToolOutputLines 0`（不传则用配置值）
 - 交互命令：`/output 0 0 0`（改完写回用户配置，长期生效）；Web 端「设置 → 高级」可改**全部**可调项
 - 子会话：`read` 工具可传 `offset` / `limit` 分页
@@ -402,8 +402,9 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 运行 | `options.chunkTimeout` | 180 | 流式分片超时（秒） |
 | 运行 | `options.questionTimeout` | 600 | 等待用户作答的超时（秒），0 = 不超时 |
 | 运行 | `options.compactionThreshold` | 0.85 | 上下文占用超过该比例触发压缩 |
-| 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限 |
+| 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限（仍受硬上限约束） |
 | 输出 | `options.maxToolOutputLines` | 2000 | 工具输出行数上限，0 = 不限 |
+| 输出 | `options.maxToolOutputCeiling` | 100000 | 单次工具结果字符硬上限，不能关闭 |
 | 输出 | `options.maxReadLines` | 2000 | `read` 默认行数，0 = 整个文件 |
 | 输出 | `options.undo` | true | 记录文件快照以支持 `/undo` |
 | 输出 | `options.autoLint` | true | 编辑后自动 lint / 语法检查 |

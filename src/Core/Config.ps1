@@ -110,6 +110,7 @@ function Get-OcDefaultConfig {
             questionTimeout     = 600
             maxToolOutput       = 50000
             maxToolOutputLines  = 2000
+            maxToolOutputCeiling = 100000
             maxReadLines        = 2000
             undo                = $true
             maxSubagentSteps    = 15
@@ -790,6 +791,10 @@ function Initialize-OcConfig {
     $config.options.maxToolOutput = [Math]::Max(0, [int]$config.options.maxToolOutput)
     if ($null -eq $config.options.maxToolOutputLines) { $config.options.maxToolOutputLines = 2000 }
     $config.options.maxToolOutputLines = [Math]::Max(0, [int]$config.options.maxToolOutputLines)
+    # The ceiling cannot be disabled: 0 or a bad value falls back to the default.
+    if ($null -eq $config.options.maxToolOutputCeiling) { $config.options.maxToolOutputCeiling = 100000 }
+    if ([int]$config.options.maxToolOutputCeiling -le 0) { $config.options.maxToolOutputCeiling = 100000 }
+    $config.options.maxToolOutputCeiling = [int]$config.options.maxToolOutputCeiling
     if ($null -eq $config.options.maxReadLines) { $config.options.maxReadLines = 2000 }
     $config.options.maxReadLines = [Math]::Max(0, [int]$config.options.maxReadLines)
 

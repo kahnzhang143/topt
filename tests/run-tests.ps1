@@ -1263,8 +1263,8 @@ Run-Test 'output: truncation limits are configurable per dimension' {
     $config.options.maxToolOutput = 100
     $config.options.maxToolOutputLines = 0
     $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $text } -SkipPermission)
-    Assert-True ($out.Length -lt 300) 'expected the output to be truncated'
-    Assert-Match '\[output truncated\]' $out
+    Assert-False ($out -match ('y' * 200)) 'expected the payload itself to be truncated'
+    Assert-Match '\[output truncated: kept 100 of 300 characters' $out
     Assert-Match '\[full output saved: ' $out
 
     # 0 disables the character limit instead of meaning "truncate everything".
@@ -1280,13 +1280,55 @@ Run-Test 'output: truncation limits are configurable per dimension' {
     $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $lines } -SkipPermission)
     Assert-Match 'line1' $out
     Assert-False ($out -match 'line4') 'lines past the limit must be dropped'
-    Assert-Match '\[output truncated\]' $out
+    Assert-Match '\[output truncated: kept' $out
 
     # Both dimensions unlimited returns the payload untouched.
     $config.options.maxToolOutput = 0
     $config.options.maxToolOutputLines = 0
     $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = $lines } -SkipPermission)
     Assert-Equal $lines $out
+}
+
+Run-Test 'output: text limit reports kept and total counts' {
+    $text = ((1..50 | ForEach-Object { "line$_" }) -join "`n")
+    $limited = Limit-OcText -Text $text -MaxLines 10 -MaxLength 0
+    Assert-Match '\[output truncated: kept' $limited
+    Assert-Match '10 of 50 lines' $limited
+}
+
+Run-Test 'output: hard ceiling still applies when the soft limit is unlimited' {
+    $project = New-OcTestProject 'output-ceiling-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Initialize-OcTools
+    Register-OcTool -Name 'echobig' -Description 'test echo' -Permission 'read' `
+        -Parameters @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @() } `
+        -Handler { param($a) [string]$a.text }
+
+    $config = Get-OcConfig
+    $config.options.maxToolOutput = 0
+    $config.options.maxToolOutputLines = 0
+    $config.options.maxToolOutputCeiling = 200
+
+    $out = [string](Invoke-OcTool -Name 'echobig' -Arguments @{ text = ('z' * 300) } -SkipPermission)
+    Assert-Match '\[output truncated: kept 200 of 300 characters' $out
+    Assert-Match 'hard ceiling of 200 characters' $out
+    Assert-Match '\[full output saved: ' $out
+}
+
+Run-Test 'output: byte array dumps are annotated' {
+    $project = New-OcTestProject 'output-hint-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Initialize-OcTools
+    Register-OcTool -Name 'dump' -Description 'test dump' -Permission 'read' `
+        -Parameters @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @() } `
+        -Handler { param($a) [string]$a.text }
+
+    $dump = ((0..400) | ForEach-Object { $_ % 256 }) -join ' '
+    Assert-False ([string]::IsNullOrEmpty((Get-OcOutputHint -Text $dump))) 'a byte dump should be detected'
+    Assert-True ([string]::IsNullOrEmpty((Get-OcOutputHint -Text ('word ' * 200)))) 'normal text must not be flagged'
+
+    $out = [string](Invoke-OcTool -Name 'dump' -Arguments @{ text = $dump } -SkipPermission)
+    Assert-Match '\[hint: this result is a byte array' $out
 }
 
 Run-Test 'output: /output command reads and writes the limits' {
