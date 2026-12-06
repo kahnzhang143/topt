@@ -627,12 +627,15 @@ function Invoke-OcWriteTool {
     $hasBom = $false
     $newline = "`n"
 
+    # Snapshot before the existence check: a file that does not exist yet still needs a
+    # snapshot, so /undo can remove it again.
+    Add-OcSnapshot -Path $path -Tool 'write' | Out-Null
+
     if (Test-Path -LiteralPath $path) {
         $info = Read-OcTextFile -Path $path
         $encoding = $info.Encoding
         $hasBom = $info.HasBom
         $newline = $info.NewLine
-        Add-OcSnapshot -Path $path -Tool 'write' | Out-Null
     }
 
     $content = [regex]::Replace($content, "`r?`n", "`n")
@@ -814,8 +817,10 @@ function Invoke-OcGrepTool {
     if ($Arguments.include) { $include = [string]$Arguments.include }
 
     $rg = Get-Command -Name 'rg' -ErrorAction SilentlyContinue
-    $sensitiveSkip = 0
     $sensitiveCache = @{}
+    # Count the files, not the matching lines: a .env with 20 hits used to report
+    # "20 sensitive file(s) skipped".
+    $sensitiveFiles = @{}
     if ($rg) {
         $rgArguments = @('--line-number', '--no-heading', '--color', 'never', '--max-columns', '500', '--max-columns-preview')
         if ($literal) { $rgArguments += '-F' }
@@ -830,14 +835,17 @@ function Invoke-OcGrepTool {
             $lines = New-Object System.Collections.Generic.List[string]
             foreach ($line in $output) {
                 if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
-                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache) { $sensitiveSkip++; continue }
+                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache) {
+                        $sensitiveFiles[$Matches['path'].ToLowerInvariant()] = $true
+                        continue
+                    }
                     $relative = Format-OcPath -Path $Matches['path'] -Root $projectRoot
                     [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
                     if ($lines.Count -ge $limit) { break }
                 }
             }
             $note = ''
-            if ($sensitiveSkip -gt 0) { $note = "`n[$sensitiveSkip sensitive file(s) skipped]" }
+            if ($sensitiveFiles.Count -gt 0) { $note = "`n[$($sensitiveFiles.Count) sensitive file(s) skipped]" }
             if ($lines.Count -eq 0) { return ('(no matches)' + $note) }
             return (($lines -join "`n") + $note)
         }
@@ -849,7 +857,10 @@ function Invoke-OcGrepTool {
         $relative = Format-OcPath -Path $file.FullName -Root $projectRoot
         if ($include -and -not (($file.Name -like $include) -or ($relative -like $include))) { continue }
         if (Test-OcBinaryFile -Path $file.FullName) { continue }
-        if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache) { $sensitiveSkip++; continue }
+        if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache) {
+            $sensitiveFiles[$file.FullName.ToLowerInvariant()] = $true
+            continue
+        }
         $foundMatches = @(Select-String -LiteralPath $file.FullName -Pattern $pattern -SimpleMatch:$literal -CaseSensitive:$caseSensitive -ErrorAction SilentlyContinue)
         foreach ($match in $foundMatches) {
             [void]$results.Add("$relative`:$($match.LineNumber): $($match.Line.Trim())")
@@ -859,7 +870,7 @@ function Invoke-OcGrepTool {
     }
 
     $note = ''
-    if ($sensitiveSkip -gt 0) { $note = "`n[$sensitiveSkip sensitive file(s) skipped]" }
+    if ($sensitiveFiles.Count -gt 0) { $note = "`n[$($sensitiveFiles.Count) sensitive file(s) skipped]" }
     if ($results.Count -eq 0) { return ('(no matches)' + $note) }
     return (($results -join "`n") + $note)
 }
@@ -1770,6 +1781,18 @@ function Invoke-OcParallelTasks {
     $projectRoot = Get-OcProjectRoot
     $jobs = @()
 
+    # Each task runs in its own runspace: hand it the parent's real permission state,
+    # otherwise Yes/ReadOnly=$false turns an unattended batch into an unfiltered one.
+    $parentOptions = $script:PermissionOptions
+    $readOnly = $false
+    $autoYes = $false
+    $nonInteractive = $true
+    if ($parentOptions) {
+        $readOnly = [bool]$parentOptions.ReadOnly
+        $autoYes = [bool]$parentOptions.Yes
+        $nonInteractive = [bool]$parentOptions.NonInteractive
+    }
+
     foreach ($task in $tasks) {
         if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
         $agentName = 'explore'
@@ -1779,10 +1802,10 @@ function Invoke-OcParallelTasks {
 
         $powerShell = [powershell]::Create()
         [void]$powerShell.AddScript({
-                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName)
+                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive)
                 Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                 [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
-                Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+                Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                 Initialize-OcTools
                 Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName
             })
@@ -1791,6 +1814,9 @@ function Invoke-OcParallelTasks {
         [void]$powerShell.AddArgument($description)
         [void]$powerShell.AddArgument([string]$task.prompt)
         [void]$powerShell.AddArgument($agentName)
+        [void]$powerShell.AddArgument($readOnly)
+        [void]$powerShell.AddArgument($autoYes)
+        [void]$powerShell.AddArgument($nonInteractive)
 
         $handle = $powerShell.BeginInvoke()
         $jobs += @{

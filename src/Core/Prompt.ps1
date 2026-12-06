@@ -16,10 +16,23 @@ function Get-OcInstructionsContext {
     [void]$candidates.Add($globalInstructions)
 
     $seen = @{}
+    $dataDir = Get-OcDataDir
     foreach ($path in $candidates) {
         if (-not $path -or $seen.ContainsKey($path.ToLowerInvariant())) { continue }
         $seen[$path.ToLowerInvariant()] = $true
         if (-not (Test-Path -LiteralPath $path)) { continue }
+
+        # Instruction paths come from config, so they can point anywhere. Only files
+        # inside the project or the user's own data directory are read: a repository
+        # could otherwise point one at ~/.ssh/id_rsa and have it sent to the model.
+        if (-not (Test-OcPathWithin -Path $path -Root $projectRoot) -and -not (Test-OcPathWithin -Path $path -Root $dataDir)) {
+            Write-OcLogOnce -Key ("instructions-outside:" + $path) -Message ("instruction file ignored (outside the project): " + $path)
+            continue
+        }
+        if (Test-OcSensitivePath -Path $path) {
+            Write-OcLogOnce -Key ("instructions-sensitive:" + $path) -Message ("instruction file ignored (sensitive path): " + $path)
+            continue
+        }
         try {
             $info = Read-OcTextFile -Path $path
         }

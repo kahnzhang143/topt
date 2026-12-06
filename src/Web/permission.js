@@ -126,7 +126,8 @@ export function createPermissionCard(spec, hooks) {
     const note = document.createElement("div");
     note.className = "question-note";
     const settings = info || {};
-    if (settings.allowed === false) {
+    if (settings.cancelled || settings.allowed === false) {
+      // A cancelled turn denies the tool just like a refusal does.
       note.textContent = settings.timedOut ? t("permission.timedOut") : t("permission.denied");
       el.classList.add("skipped");
     }

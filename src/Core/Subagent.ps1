@@ -96,7 +96,10 @@ function Invoke-OcSubagent {
                     continue
                 }
 
-                $toolResult = Invoke-OcTool -Name $name -Arguments $arguments -SkipPermission
+                # No -SkipPermission: the subagent only gets read only tools, but a
+                # sensitive file or a path outside the project still needs the parent's
+                # decision instead of being read silently.
+                $toolResult = Invoke-OcTool -Name $name -Arguments $arguments
                 $messages += @{
                     role         = 'tool'
                     tool_call_id = [string]$call.id

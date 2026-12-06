@@ -796,8 +796,14 @@ function Invoke-OcCompaction {
     $recentCount = 12
     if ($nonSystem.Count -le $recentCount) { return $working }
 
-    $older = @($nonSystem[0..($nonSystem.Count - $recentCount - 1)])
-    $recent = @($nonSystem[($nonSystem.Count - $recentCount)..($nonSystem.Count - 1)])
+    $cut = $nonSystem.Count - $recentCount
+    # The kept tail must not start with a tool result: its assistant tool_calls message
+    # would be summarized away, and a tool message without its call is rejected by the
+    # provider with HTTP 400.
+    while ($cut -gt 0 -and ([string]$nonSystem[$cut].role) -eq 'tool') { $cut-- }
+    if ($cut -le 0) { return $working }
+    $older = @($nonSystem[0..($cut - 1)])
+    $recent = @($nonSystem[$cut..($nonSystem.Count - 1)])
 
     $summaryInput = New-Object System.Text.StringBuilder
     foreach ($message in $older) {
@@ -922,7 +928,9 @@ function Get-OcParallelToolResults {
         if (-not (Test-OcToolArgumentsInProject -Arguments $arguments)) { return @{} }
         $decision = Get-OcPermissionDecision -Action $actionKey -Resource $resource
         if ($sensitive) {
-            $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action $actionKey -Resource $sensitive)
+            # The sensitive rules live under the 'sensitive' action: asking for the
+            # tool action again would just repeat "read = allow" and never tighten.
+            $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action 'sensitive' -Resource $sensitive)
         }
         if ($decision -ne 'allow') { return @{} }
 

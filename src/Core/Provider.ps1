@@ -312,6 +312,14 @@ function Invoke-OcOpenAiChat {
         Invoke-OcChatWithRetry -Action $action -State $state -OnRetry {
             param($attempt, $delay)
             Write-OcLog -Level 'WARN' -Message "provider retry $attempt in ${delay}s ($($Provider.id)/$($Model.id))"
+            # A retried stream starts from scratch: keeping the partial text or tool call
+            # fragments of the failed attempt would duplicate output and corrupt json.
+            $state.Emitted = $false
+            $state.Text = New-Object System.Text.StringBuilder
+            $state.Reasoning = New-Object System.Text.StringBuilder
+            $state.ToolCalls = @{}
+            $state.Usage = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 }
+            $state.FinishReason = $null
         } | Out-Null
     }
     catch {
@@ -676,6 +684,13 @@ function Invoke-OcAnthropicChat {
         Invoke-OcChatWithRetry -Action $action -State $state -OnRetry {
             param($attempt, $delay)
             Write-OcLog -Level 'WARN' -Message "anthropic retry $attempt in ${delay}s"
+            # See the OpenAI path: a retry must not keep the fragments of the failed run.
+            $state.Emitted = $false
+            $state.Text = New-Object System.Text.StringBuilder
+            $state.Reasoning = New-Object System.Text.StringBuilder
+            $state.ToolCalls = @{}
+            $state.Usage = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 }
+            $state.FinishReason = $null
         } | Out-Null
     }
     catch {

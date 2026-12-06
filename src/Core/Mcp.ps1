@@ -493,7 +493,9 @@ function Stop-OcMcpServer {
     if ($server.Process) {
         try {
             if (-not $server.Process.HasExited) {
-                $server.Process.Kill()
+                # Kill the tree: the configured command is often a wrapper (cmd /c npx)
+                # and the real server would survive a plain Kill.
+                Stop-OcProcessTree -ProcessId ([int]$server.Process.Id) -ExpectedName ([string]$server.Process.ProcessName)
                 $server.Process.WaitForExit(2000) | Out-Null
             }
         }

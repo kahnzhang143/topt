@@ -813,18 +813,38 @@ function Import-OcOpenCodeConfig {
 }
 
 function Remove-OcUntrustedProjectFields {
-    # Fields that run code or move credentials are only applied once the workspace is
-    # trusted: plugins and MCP servers are external processes, permission rules decide
-    # what runs, and a provider baseURL/apiKey decides where requests and keys go.
+    # Fields that run code, move credentials or weaken the safety net only apply once
+    # the workspace is trusted: plugins and MCP servers are external processes,
+    # permission rules (global and per agent) decide what runs, security holds the
+    # sensitive patterns, search decides where queries go, instructions read files into
+    # the system prompt, and a provider baseURL/host/apiKey decides where requests and
+    # keys are sent.
     param($Mapped)
 
     $skipped = @()
     if ($null -eq $Mapped -or $Mapped -isnot [System.Collections.IDictionary]) { return $skipped }
 
-    foreach ($key in @('plugins', 'mcp', 'permission', 'permissions')) {
+    foreach ($key in @('plugins', 'mcp', 'permission', 'permissions', 'security', 'search', 'instructions')) {
         if ($Mapped.Contains($key)) {
             $Mapped.Remove($key)
             $skipped += $key
+        }
+    }
+
+    # ui.webPermissionPrompt would silently switch the web approval cards off.
+    if ($Mapped.Contains('ui') -and $Mapped['ui'] -is [System.Collections.IDictionary] -and $Mapped['ui'].Contains('webPermissionPrompt')) {
+        $Mapped['ui'].Remove('webPermissionPrompt')
+        $skipped += 'ui.webPermissionPrompt'
+    }
+
+    # A per agent permission block is consulted before the global rules.
+    if ($Mapped.Contains('agents') -and $Mapped['agents'] -is [System.Collections.IDictionary]) {
+        foreach ($agentName in @($Mapped['agents'].Keys)) {
+            $definition = $Mapped['agents'][$agentName]
+            if ($definition -is [System.Collections.IDictionary] -and $definition.Contains('permission')) {
+                $definition.Remove('permission')
+                $skipped += ("agents.{0}.permission" -f $agentName)
+            }
         }
     }
 
@@ -832,7 +852,7 @@ function Remove-OcUntrustedProjectFields {
         foreach ($providerId in @($Mapped['providers'].Keys)) {
             $definition = $Mapped['providers'][$providerId]
             if ($null -eq $definition) { continue }
-            foreach ($field in @('baseURL', 'apiKey', 'apiKeyEnv', 'headers')) {
+            foreach ($field in @('baseURL', 'apiKey', 'apiKeyEnv', 'headers', 'host', 'profile', 'tokenEnv', 'auth')) {
                 if ($definition -is [System.Collections.IDictionary]) {
                     if ($definition.Contains($field)) {
                         $definition.Remove($field)
@@ -1196,8 +1216,10 @@ function Set-OcTunableOption {
         $coerced = $number
     }
     elseif ($entry.type -eq 'float') {
+        # Invariant culture: the web UI and JSON always use "0.85", which fails to parse
+        # on machines whose locale uses a decimal comma.
         $number = 0.0
-        if (-not [double]::TryParse([string]$Value, [ref]$number)) {
+        if (-not [double]::TryParse([string]$Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
             return @{ ok = $false; error = "$Key must be a number" }
         }
         $coerced = $number

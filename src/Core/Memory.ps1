@@ -121,6 +121,13 @@ function Get-OcMemoryScore {
         }
     }
 
+    $keywordScore = $score
+    if (-not [string]::IsNullOrWhiteSpace($Query) -and $keywordScore -le 0) {
+        # A query was given and nothing matched: no recency bonus, otherwise an
+        # unrelated but recent memory would be injected as if it were relevant.
+        return 0.0
+    }
+
     $updated = $null
     try { $updated = [datetime]::Parse([string]$Item.updatedAt) } catch { }
     if ($updated -and $updated -gt (Get-Date).AddDays(-30)) { $score += 1 }

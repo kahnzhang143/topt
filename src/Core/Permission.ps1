@@ -275,6 +275,9 @@ function Request-OcToolPermission {
         }
         if ($answer.always) {
             $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
+            # The sensitive rule is a separate action: remember it too, or the same
+            # sensitive file asks again on the next call.
+            if ($SensitiveResource) { $script:PermissionAlways["sensitive|$SensitiveResource"] = $true }
             if ($script:Session) {
                 $script:Session.permissionAlways = $script:PermissionAlways
                 Save-OcSession
@@ -312,6 +315,7 @@ function Request-OcToolPermission {
         }
         if ($answer -in @('a', 'always')) {
             $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
+            if ($SensitiveResource) { $script:PermissionAlways["sensitive|$SensitiveResource"] = $true }
             if ($script:Session) {
                 $script:Session.permissionAlways = $script:PermissionAlways
                 Save-OcSession

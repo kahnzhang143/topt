@@ -116,6 +116,49 @@ function Get-OcWebLanguageExplicit {
     }
 }
 
+function Test-OcWebLocalRequest {
+    # Only requests that come from the local page are served. A malicious site can
+    # otherwise drive this loopback API (CSRF / DNS rebinding) and, with
+    # /api/workspace/switch plus auto-approval, turn that into code execution.
+    param($Context, [int]$Port)
+
+    $request = $null
+    if ($Context) { $request = $Context.Request }
+    if ($null -eq $request) { return $true }
+
+    $allowedHosts = @("127.0.0.1:$Port", "localhost:$Port", "[::1]:$Port")
+    $hostHeader = ''
+    try { $hostHeader = [string]$request.Headers['Host'] } catch { }
+    if ($hostHeader -and ($allowedHosts -notcontains $hostHeader.Trim().ToLowerInvariant())) { return $false }
+
+    $origin = ''
+    try { $origin = [string]$request.Headers['Origin'] } catch { }
+    if ($origin) {
+        $allowedOrigins = @("http://127.0.0.1:$Port", "http://localhost:$Port", "http://[::1]:$Port")
+        if ($allowedOrigins -notcontains $origin.Trim().TrimEnd('/').ToLowerInvariant()) { return $false }
+    }
+
+    $site = ''
+    try { $site = [string]$request.Headers['Sec-Fetch-Site'] } catch { }
+    if ($site) {
+        $siteValue = $site.Trim().ToLowerInvariant()
+        if ($siteValue -ne 'same-origin' -and $siteValue -ne 'none') { return $false }
+    }
+
+    # A state changing call from a page always carries a JSON body; a simple request
+    # with another content type is exactly what a CSRF attempt would look like.
+    $method = ''
+    try { $method = [string]$request.HttpMethod } catch { }
+    if ($method -eq 'POST') {
+        $contentType = ''
+        try { $contentType = [string]$request.ContentType } catch { }
+        if (-not $contentType) { try { $contentType = [string]$request.Headers['Content-Type'] } catch { } }
+        if ($contentType -and $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) { return $false }
+    }
+
+    return $true
+}
+
 function Publish-OcWebEvent {
     # Fan out to every connected SSE client. With no client attached the event is
     # dropped on purpose: the browser refetches state (and history) when it connects.
@@ -161,11 +204,8 @@ function Clear-OcWebRunspaces {
                 # must not kill an unrelated process.
                 foreach ($entry in @($State.McpProcessIds)) {
                     if (-not $entry -or -not $entry.id) { continue }
-                    try {
-                        $process = Get-Process -Id ([int]$entry.id) -ErrorAction Stop
-                        if ($process.ProcessName -eq [string]$entry.name) { Stop-Process -Id ([int]$entry.id) -Force }
-                    }
-                    catch { }
+                    # Tree kill: an MCP server started through cmd/npx leaves children.
+                    Stop-OcProcessTree -ProcessId ([int]$entry.id) -ExpectedName ([string]$entry.name)
                 }
                 $State.McpProcessIds = @()
             }
@@ -628,11 +668,13 @@ function Invoke-OcWebCommand {
                     $reference = [string]$items[$index].path
                 }
                 $create = ($verb -eq 'new')
-                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $create })
-                if ($create) {
-                    return @{ ok = $true; kind = 'notice'; markdown = ('Creating and switching to `' + $reference + '`...') }
+                # Synchronous, like POST /api/workspace/switch: the caller gets the real
+                # outcome instead of a queued acknowledgement.
+                $switchResult = Invoke-OcWebServerCommandSync -State $State -Command @{ kind = 'workspace-switch'; path = $reference; create = $create }
+                if (-not $switchResult.ok) {
+                    return @{ ok = $false; error = [string]$switchResult.error }
                 }
-                return @{ ok = $true; kind = 'notice'; markdown = ('Switching workspace to `' + $reference + '`...') }
+                return @{ ok = $true; kind = 'notice'; markdown = [string]$switchResult.markdown }
             }
             $items = @(Get-OcWebWorkspaceItems -State $State)
             return @{
@@ -783,7 +825,15 @@ function New-OcWebPermissionHandler {
             if ($entry.status -eq 'answered') {
                 $State.Permissions.Remove($id)
                 $State.Permission = $null
-                Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; id = $id; at = (Get-OcNowIso) }
+                # The decision travels with the event: without it the card could not
+                # tell a denial from a grant and always looked approved.
+                Publish-OcWebEvent -State $State -Event @{
+                    type    = 'permission_done'
+                    id      = $id
+                    allowed = [bool]$entry.decision.allowed
+                    always  = [bool]$entry.decision.always
+                    at      = (Get-OcNowIso)
+                }
                 return $entry.decision
             }
             if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
@@ -930,6 +980,11 @@ function Start-OcWebSse {
 
 function Invoke-OcWebRequest {
     param($Context, $State)
+
+    if (-not (Test-OcWebLocalRequest -Context $Context -Port ([int]$State.Port))) {
+        Send-OcWebResponse -Context $Context -StatusCode 403 -ContentType 'text/plain; charset=utf-8' -Body 'forbidden: this API only accepts requests from the local page'
+        return
+    }
 
     $path = $Context.Request.Url.AbsolutePath
     $method = $Context.Request.HttpMethod
@@ -1135,6 +1190,17 @@ function Invoke-OcWebRequest {
             }
         }
         $State.Question = $null
+        # A permission card the turn was waiting on has to be cancelled too, otherwise
+        # a reload brings a zombie card back that no turn will ever read.
+        foreach ($key in @($State.Permissions.Keys)) {
+            $entry = $State.Permissions[$key]
+            if ($entry) {
+                $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
+                $entry.status = 'answered'
+            }
+        }
+        $State.Permission = $null
+        Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; cancelled = $true; at = (Get-OcNowIso) }
         Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso) }
         Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso) }
         $State.Busy = $false
@@ -1597,6 +1663,8 @@ function Start-OcWebServer {
         Project        = $projectRoot
         SessionId      = $(if ($session) { $session.id } else { $null })
         AgentName      = $script:CurrentAgent
+        # The listener port is part of the allowed Host and Origin values.
+        Port           = [int]$Port
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
         # A web turn runs in its own runspace, so it cannot see this runspace's MCP
         # child processes. It records their ids here and they are reaped when the

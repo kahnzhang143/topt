@@ -582,7 +582,7 @@ CLI 开关：
 - MCP 工具默认需要权限确认
 - 启动失败只警告，不阻塞主流程
 - `/mcp restart <name>` 重启（结果同步返回，失败会直接报错，不会先提示成功）
-- Web 端每个回合在**自己的运行空间**里启动一份 MCP server（否则 Web 对话看不到任何 MCP 工具），回合结束即停止；极端情况下被取消的回合由服务端回收这些子进程
+- Web 端每个回合在**自己的运行空间**里启动一份 MCP server（否则 Web 对话看不到任何 MCP 工具），回合结束即停止；被取消的回合由服务端回收，回收按进程树结束（`cmd /c npx` 这类包装进程的子进程不会变成孤儿）
 
 老式 HTTP+SSE（`GET /sse` 取 endpoint 的旧协议）不支持，请把 `url` 指向服务端的 streamable HTTP 端点（常见为 `/mcp`）。
 
@@ -775,15 +775,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
-- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、以及 `providers.*` 的 `baseURL` / `apiKey` / `headers` 会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
-- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`，并拒绝 `Sec-Fetch-Site: cross-site`，因此恶意网页无法借 CSRF / DNS rebinding 调用本地 API（`/api/workspace/switch`、`/api/chat` 都受影响）
+- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`，以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth` 都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
+- 指令文件（`instructions`）只读取**项目内**或**用户数据目录**里的文件，且不会读取敏感文件（`Get-OcInstructionsContext` 会跳过并记日志），避免仓库用相对路径把 `~/.ssh/id_rsa` 之类塞进 System Prompt
+- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`，拒绝 `Sec-Fetch-Site: cross-site`，并拒绝非 `application/json` 的 POST；伪造来源一律 403（已用 curl 对真实服务验证：伪造 Host / 外部 Origin / cross-site 全部 403，同源请求照常工作）
 - Web 端默认自动批准（等同 `-Yes`）；需要逐个确认时打开 `ui.webPermissionPrompt`
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
 - 高级选项里的 `search.apiKey` 同样走 DPAPI（留空不修改；`{env:VAR}` 占位符保持原样以便从环境变量解析），不会回显给浏览器
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
 - 敏感文件规则是**附加**限制：`-ReadOnly` 与 `plan` / `review` 只读 agent 对敏感文件的写入依然会被拒绝（不会因为命中敏感模式就被放行）
-- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；否则退回串行并正常询问
+- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；敏感文件或项目外路径一律退回串行并正常询问。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`
@@ -842,7 +843,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 安全 | 并行只读工具只检查普通动作，不看敏感文件/项目外路径，且子运行空间强制 `Yes=$true; ReadOnly=$false`：`read .env`、`read C:\Windows\...` 可在无人值守下执行。改为“敏感路径 + 项目外路径一律不并行”，并让子运行空间沿用真实权限状态 |
 | 安全 | `grep` 会把 `.env`、`secrets.*` 的内容直接送进上下文（绕开敏感文件检查）。现在会跳过敏感文件并在结果里标注跳过数量 |
 | 安全 | 项目 `opencode.json` 里的 `plugins` / `mcp` / `permission(s)` / `providers.*` 密钥与地址会被直接执行或生效（克隆不信任仓库即等于跑它的代码）。现在默认忽略并告警，确认后用 `topt -TrustProject` 信任该工作区（记在 `trusted.json`） |
-| 安全 | Web 端没有来源校验：任意恶意网页都能 CSRF 调用本地 API（含 `/api/workspace/switch`，叠加自动批准 = 0-click 执行）。现在校验 `Host` / `Origin` 并拒绝 `Sec-Fetch-Site: cross-site` |
+| 安全 | Web 端没有来源校验：任意恶意网页都能 CSRF 调用本地 API（含 `/api/workspace/switch`，叠加自动批准 = 0-click 执行）。第四轮才真正落地：`Host` / `Origin` / `Sec-Fetch-Site` / `Content-Type` 校验（伪造来源返回 403）——本条当时只在提交信息里写了，代码没跟上 |
 | 安全 | `search.apiKey` 明文写进 `config.json`。改为与 provider key 相同的 DPAPI 加密（`{env:VAR}` 占位符保持原样），浏览器端仍只回 `secretSet` |
 | 新增 | Web 端可选**权限确认卡片**（`ui.webPermissionPrompt`）：允许一次 / 本会话始终允许 / 拒绝，`bash` 可改命令；`/api/permission` + `permission`/`permission_done` 事件，刷新后卡片恢复 |
 | 修复 | Web `/workspace`：编号与展示不一致（当前工作区被前置后 `switch 1` 打到 `[4]`）、整段参数被小写化导致路径变小写、`StartsWith('new')` 无分隔符判定（`/workspace newsletter` 会建出 `sletter` 目录）、不剥引号、相对路径按进程启动目录而非当前工作区解析、`-ReadOnly` 下仍可建目录、对话进行中可切换工作区 |
@@ -856,7 +857,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 修复 | Databricks 模型发现的 CLI 回退路径对普通数组调用 `.ToArray()`，必然抛异常；改用 `ConvertTo-OcArray`（同时兼顾泛型 `List`——`@()` 对泛型 List 反而会抛） |
 | 修复 | Web `@` 文件补全面板永远打不开（只在面板已打开时才显示结果）；命令面板过滤后 `size` 未更新，方向键/回车会越界；`snake_case` 标识符被误判为斜体 |
 
-复核后判定为**误报**的项：`options.temperature` / `ui.animations` 已经在上一轮删除（本轮复查确认无引用）；`WaitAny(@($accept.AsyncWaitHandle))` 并非泄漏（Task 的 AsyncWaitHandle 按需创建、随 Task 释放），但仍按建议改为 `Task.Wait(ms)` 以减少句柄分配；“Grep 未过滤敏感文件”以外的并行/子代理绕过链已在本轮修复，子代理 `task`/`tasks` 走的是与主流程相同的权限入口。
+复核后判定为**误报**的项：`options.temperature` / `ui.animations` 已经在上一轮删除（本轮复查确认无引用）；`WaitAny(@($accept.AsyncWaitHandle))` 并非泄漏（Task 的 AsyncWaitHandle 按需创建、随 Task 释放），但仍按建议改为 `Task.Wait(ms)` 以减少句柄分配。
+
+### 第四轮迭代（2026-12-06）
+
+> 第三轮把“Web 端来源校验”写进了提交信息，但代码里其实没有实现；本轮补上并做了端到端验证。
+
+| 类型 | 内容 |
+|---|---|
+| 安全 | 落地 Web 来源校验：`Test-OcWebLocalRequest` 检查 `Host`、`Origin`、`Sec-Fetch-Site`、POST 的 `Content-Type`，伪造来源返回 403（已对真实服务验证：伪造 Host / 外部 Origin / cross-site 均 403，同源请求正常） |
+| 安全 | 并行预检对敏感路径也按 `-Action $actionKey`（如 `read`）询问，永远得到 allow——敏感规则挂在 `sensitive` 动作下，因此并发读 `.env` 仍能绕过。改用 `-Action 'sensitive'`，并把 `Get-OcParallelToolResults` 纳入单测 |
+| 安全 | 不可信项目配置的黑名单漏了 7 类：`agents.*.permission`（agent 规则优先全局规则，可开 `bash/edit/sensitive = allow`）、`instructions`（可指向项目外任意文件，首轮对话即发送给模型）、`security.sensitivePatterns`（可清空敏感表）、`search`、`ui.webPermissionPrompt`、`providers.*` 的 `host` / `profile` / `tokenEnv` / `auth`。全部补齐，并给指令文件加“仅项目内或数据目录 + 非敏感”校验 |
+| 安全 | 子代理 `task` 仍用 `-SkipPermission`、`tasks` 仍硬编码 `Yes=$true; ReadOnly=$false`：`-ReadOnly` / `plan` 下可无提示读取敏感文件与全盘路径。现在子代理走权限检查，并行子任务继承父会话权限状态 |
+| 修复 | 权限卡片点「拒绝 / 始终允许」后界面永远显示「已允许」：`permission_done` 事件没带 `allowed` / `always`。现在带上并按单测断言 |
+| 修复 | 「本会话始终允许」只记住 `动作\|资源`，而敏感规则是独立动作，导致敏感文件反复弹窗；现在同时记住 `sensitive\|资源` |
+| 修复 | `/api/cancel` 没清空待决授权（`$State.Permission` 与 Permissions 表），刷新后僵尸卡片复活 |
+| 修复 | 会话内 `/workspace switch` 仍走异步入队，与 `/api/workspace/switch` 的同步行为不一致；现在两者都同步返回真实结果 |
+| 修复 | 中止回合时只结束包装进程（`cmd /c npx`），真正的 MCP server 变成孤儿；新增 `Stop-OcProcessTree` 递归结束整棵进程树，停服与回收路径都改用它 |
+| 修复 | grep 的“跳过敏感文件”按命中行计数（`.env` 命中 20 行会显示 `20 sensitive file(s) skipped`）；改为按文件计数 |
+| 修复 | 上下文压缩可能在 assistant(`tool_calls`) 与其 tool 结果之间切断，下一轮被 Provider 拒为 HTTP 400；切点现在前移到不带 tool 结果的边界 |
+| 修复 | Provider 流式重试沿用失败那一轮的 `$state`（文本/工具调用片段残留），重试后重复输出或 JSON 残缺；重试回调里重置状态（OpenAI 与 Anthropic 两条路径） |
+| 修复 | `write` 新建文件不记录快照，`/undo` 无法删除新建文件；快照移到存在性判断之前 |
+| 修复 | `Test-OcBinaryFile` 只看 NUL 字节，UTF-16 文本被误判为二进制；现在识别 UTF-16 / UTF-32 BOM |
+| 修复 | 浮点选项解析随当前区域，十进制逗号区域下 `0.85` 解析失败；改用 InvariantCulture |
+| 修复 | 记忆检索的“近期加分”无条件叠加，任何查询都会把无关的新记忆注入；现在只对有关键词命中者计近期分 |
+| 测试 | 新增“所有 `.ps1` 必须能被当前引擎解析”，防止再引入 PS 7 专有语法（如 `` `e ``）回归 |
 
 ## 与 opencode 的关系
 

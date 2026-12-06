@@ -409,6 +409,28 @@ function Write-OcLog {
     }
 }
 
+function Stop-OcProcessTree {
+    # Stops a process and its descendants. MCP servers are usually started through a
+    # wrapper (cmd /c npx.cmd ...), so killing only the wrapper would leave the real
+    # server (node.exe) running as an orphan.
+    param([int]$ProcessId, [string]$ExpectedName = '')
+
+    if ($ProcessId -le 0) { return }
+    $children = @()
+    try {
+        $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $ProcessId) -ErrorAction SilentlyContinue)
+    }
+    catch { }
+    foreach ($child in $children) {
+        if ($child -and $child.ProcessId) { Stop-OcProcessTree -ProcessId ([int]$child.ProcessId) }
+    }
+    try {
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        if (-not $ExpectedName -or $process.ProcessName -eq $ExpectedName) { Stop-Process -Id $ProcessId -Force }
+    }
+    catch { }
+}
+
 function ConvertTo-OcArray {
     # Returns items as a plain array whatever the source is. Neither idiom works for
     # every input: @() on a generic List throws "Argument types do not match" on both
@@ -543,10 +565,19 @@ function Write-OcTextFile {
 
 function Test-OcBinaryFile {
     param([string]$Path)
+
     $stream = [System.IO.File]::OpenRead($Path)
     try {
         $buffer = New-Object byte[] 8192
         $read = $stream.Read($buffer, 0, $buffer.Length)
+
+        # A UTF-16/UTF-32 BOM means text, even though the bytes contain NUL: without
+        # this check every UTF-16 file was refused as binary.
+        if ($read -ge 2) {
+            if (($buffer[0] -eq 0xFF -and $buffer[1] -eq 0xFE) -or ($buffer[0] -eq 0xFE -and $buffer[1] -eq 0xFF)) { return $false }
+            if ($read -ge 4 -and $buffer[0] -eq 0x00 -and $buffer[1] -eq 0x00 -and $buffer[2] -eq 0xFE -and $buffer[3] -eq 0xFF) { return $false }
+        }
+
         for ($index = 0; $index -lt $read; $index++) {
             if ($buffer[$index] -eq 0) { return $true }
         }
