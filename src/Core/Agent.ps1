@@ -259,7 +259,9 @@ function Invoke-OcRepl {
                 $command = $line.Substring(1).Trim()
                 if ($command) {
                     Write-OcInfo (Get-OcText 'Running: {0}' $command)
-                    $output = Invoke-OcPowerShellCommand -Command $command -Cwd (Get-OcProjectRoot) -TimeoutMs 120000
+                    $timeoutMs = Get-OcOptionLimit -Key 'bashTimeout' -Default 120000
+                    if ($timeoutMs -le 0) { $timeoutMs = 120000 }
+                    $output = Invoke-OcPowerShellCommand -Command $command -Cwd (Get-OcProjectRoot) -TimeoutMs $timeoutMs
                     Write-OcColorLine -Text $output -Color 'assistant'
                 }
                 continue

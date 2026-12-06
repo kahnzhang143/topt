@@ -241,7 +241,8 @@ function New-OcCommitMessage {
     $config = Get-OcConfig
     $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
     if (-not $DiffText) { $DiffText = '(no unstaged diff)' }
-    if ($DiffText.Length -gt 12000) { $DiffText = $DiffText.Substring(0, 12000) }
+    $diffCap = Get-OcOptionLimit -Key 'maxDiffChars' -Default 12000
+    if ($diffCap -gt 0 -and $DiffText.Length -gt $diffCap) { $DiffText = $DiffText.Substring(0, $diffCap) }
 
     $prompt = "Summarize these changes as a git commit message.`n`nStatus:`n$StatusText`n`nDiff:`n$DiffText"
     $messages = @(

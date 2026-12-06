@@ -415,10 +415,16 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 运行 | `options.chunkTimeout` | 180 | 流式分片超时（秒） |
 | 运行 | `options.questionTimeout` | 600 | 等待用户作答的超时（秒），0 = 不超时 |
 | 运行 | `options.compactionThreshold` | 0.85 | 上下文占用超过该比例触发压缩 |
+| 运行 | `options.bashTimeout` | 120000 | bash 默认超时（毫秒），也用于 `!command` |
 | 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限（仍受硬上限约束） |
 | 输出 | `options.maxToolOutputLines` | 2000 | 工具输出行数上限，0 = 不限 |
 | 输出 | `options.maxToolOutputCeiling` | 100000 | 单次工具结果字符硬上限，不能关闭 |
 | 输出 | `options.maxReadLines` | 2000 | `read` 默认行数，0 = 整个文件 |
+| 输出 | `options.maxReadLineLength` | 2000 | `read` 每行字符上限，0 = 不限 |
+| 输出 | `options.maxAttachChars` | 200000 | `@file` 附件总字符预算，0 = 不限 |
+| 输出 | `options.maxDiffChars` | 12000 | `/commit` 生成提交信息时送给模型的 diff 上限，0 = 不限 |
+| 输出 | `options.maxSkillBody` | 50000 | Skill 正文字符上限，0 = 不限 |
+| 输出 | `options.maxInstructionChars` | 20000 | 单个指令文件（如 AGENTS.md）字符上限，0 = 不限 |
 | 输出 | `options.undo` | true | 记录文件快照以支持 `/undo` |
 | 输出 | `options.autoLint` | true | 编辑后自动 lint / 语法检查 |
 | 界面 | `ui.showUsage` | true | 每轮显示模型 / 上下文 / token / 耗时 |

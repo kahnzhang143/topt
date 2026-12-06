@@ -284,7 +284,9 @@ function Expand-OcFileMentions {
     $fileBlocks = @()
     $images = @()
     $files = @()
-    $budget = 200000
+    # Attachment budget for @file text. 0 disables the cap.
+    $budget = Get-OcOptionLimit -Key 'maxAttachChars' -Default 200000
+    $budgetCapped = ($budget -gt 0)
     $imageExtensions = @('.png', '.jpg', '.jpeg', '.gif', '.webp')
 
     foreach ($match in $matches) {
@@ -304,7 +306,7 @@ function Expand-OcFileMentions {
         if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
         $item = Get-Item -LiteralPath $path
         if ($item.PSIsContainer) { continue }
-        if ($budget -le 0) { break }
+        if ($budgetCapped -and $budget -le 0) { break }
 
         if (Test-OcSensitivePath -Path $path) {
             $relativeSensitive = Format-OcPath -Path $path -Root $projectRoot
@@ -352,7 +354,7 @@ function Expand-OcFileMentions {
             continue
         }
         $content = $info.Text
-        if ($content.Length -gt $budget) { $content = $content.Substring(0, $budget) + "`n[truncated]" }
+        if ($budgetCapped -and $content.Length -gt $budget) { $content = $content.Substring(0, $budget) + "`n[truncated]" }
         $budget -= $content.Length
         $content = $content.Replace('</file>', '<\/file>')
         $fileBlocks += "<file path=`"$relative`">`n$content`n</file>"

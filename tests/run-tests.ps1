@@ -1245,6 +1245,77 @@ Run-Test 'security: sensitive file requires permission' {
     $script:PermissionOptions.NonInteractive = $false
 }
 
+Run-Test 'options: exposed limits are configurable and 0 means unlimited' {
+    $project = New-OcTestProject 'limit-options-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Initialize-OcTools
+
+    # Every formerly hardcoded limit now has a default and a schema entry.
+    $schema = @(Get-OcTunableOptionSchema)
+    foreach ($key in @('bashTimeout', 'maxReadLineLength', 'maxAttachChars', 'maxDiffChars', 'maxSkillBody', 'maxInstructionChars')) {
+        Assert-Equal 1 @($schema | Where-Object { $_.key -eq $key }).Count
+    }
+    $config = Get-OcConfig
+    Assert-Equal 120000 ([int]$config.options.bashTimeout)
+    Assert-Equal 2000 ([int]$config.options.maxReadLineLength)
+
+    # The helper reads the option and falls back when it is absent.
+    Assert-Equal 120000 (Get-OcOptionLimit -Key 'bashTimeout' -Default 999)
+    Assert-Equal 999 (Get-OcOptionLimit -Key 'doesNotExist' -Default 999)
+
+    # read: the per-line cap follows the option, and 0 disables it.
+    $longLine = ('z' * 5000)
+    Write-OcTextFile -Path (Join-Path $project 'longline.txt') -Text $longLine
+    $config.options.maxReadLineLength = 100
+    $out = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'longline.txt' } -SkipPermission)
+    Assert-Match '[z]{100}...' $out
+    Assert-False ($out -match ('z' * 200)) 'the line must be cut at the configured cap'
+
+    $config.options.maxReadLineLength = 0
+    $out = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'longline.txt' } -SkipPermission)
+    Assert-Match ('z' * 5000) $out
+    $config.options.maxReadLineLength = 2000
+
+    # bash: the documented default follows the option (passed through unchanged).
+    Register-OcTool -Name 'bashprobe' -Description 'probe' -Permission 'read' `
+        -Parameters @{ type = 'object'; properties = @{ command = @{ type = 'string' } }; required = @() } `
+        -Handler { param($a) [string](Get-OcOptionLimit -Key 'bashTimeout' -Default 120000) }
+    $config.options.bashTimeout = 900000
+    Assert-Equal '900000' ([string](Invoke-OcTool -Name 'bashprobe' -Arguments @{} -SkipPermission))
+    $config.options.bashTimeout = 120000
+
+    # The skill body cap follows the option, and 0 disables it.
+    $skillDir = Join-Path $project '.opencode\skills\big-body'
+    New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+    $bigBody = ('b' * 80000)
+    Write-OcTextFile -Path (Join-Path $skillDir 'SKILL.md') -Text ("---`nname: big-body`ndescription: big`n---`n`n$bigBody")
+    Reset-OcSkills
+    $config.options.maxSkillBody = 1000
+    $content = Get-OcSkillContent -Name 'big-body'
+    Assert-Match '[b]{1000}' $content
+    Assert-Match '\[truncated\]' $content
+    $config.options.maxSkillBody = 0
+    $content = Get-OcSkillContent -Name 'big-body'
+    Assert-Match ('b' * 80000) $content
+    $config.options.maxSkillBody = 50000
+
+    # Out-of-range values are still rejected by the schema.
+    Assert-False (Set-OcTunableOption -Key 'bashTimeout' -Value 0).ok
+    Assert-True (Set-OcTunableOption -Key 'bashTimeout' -Value 60000).ok
+    [void](Set-OcTunableOption -Key 'bashTimeout' -Value 120000)
+}
+
+Run-Test 'web: /review and /commit explain they are CLI only' {
+    # Regression: the same string used by /mcp restart was shown for these.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Web\commands.js') -Raw
+    Assert-False ($source -match 'mcp\.restartUnsupported') '/review must not reuse the mcp restart message'
+    Assert-Match 'cmd\.cliOnly' $source
+
+    $i18n = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Web\i18n.js') -Raw
+    Assert-Match '"cmd\.cliOnly"' $i18n
+    Assert-Match '\{0\}' $i18n 'the CLI-only message needs a {0} placeholder'
+}
+
 Run-Test 'security: sensitive path cannot be written in read-only or by a read-only agent' {
     $project = New-OcTestProject 'sensitive-write-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })

@@ -140,7 +140,8 @@ function Get-OcSkillContent {
     $info = Read-OcTextFile -Path $skill.path
     $parsed = ConvertFrom-OcSkillFrontmatter -Text $info.Text
     $body = $parsed.body
-    if ($body.Length -gt 50000) { $body = $body.Substring(0, 50000) + "`n[truncated]" }
+    $bodyCap = Get-OcOptionLimit -Key 'maxSkillBody' -Default 50000
+    if ($bodyCap -gt 0 -and $body.Length -gt $bodyCap) { $body = $body.Substring(0, $bodyCap) + "`n[truncated]" }
 
     $resources = @()
     try {

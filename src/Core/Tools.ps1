@@ -233,6 +233,9 @@ function Register-OcBuiltinTools {
         $readDefault = [int]$script:Config.options.maxReadLines
     }
     $readLimitHint = if ($readDefault -gt 0) { "Maximum lines to return (default $readDefault)." } else { 'Maximum lines to return (default: all lines).' }
+    $bashDefault = Get-OcOptionLimit -Key 'bashTimeout' -Default 120000
+    if ($bashDefault -le 0) { $bashDefault = 120000 }
+    $bashTimeoutHint = "Timeout in milliseconds (default $bashDefault)."
 
     Register-OcTool -Name 'read' -Description 'Read a text file with line numbers, or list a directory. Use offset and limit to page through large files.' -Permission 'read' -Parameters @{
         type = 'object'
@@ -301,7 +304,7 @@ function Register-OcBuiltinTools {
         properties = @{
             command = @{ type = 'string'; description = 'PowerShell code to run.' }
             workdir = @{ type = 'string'; description = 'Working directory relative to the project root.' }
-            timeout = @{ type = 'integer'; description = 'Timeout in milliseconds (default 120000).' }
+            timeout = @{ type = 'integer'; description = $bashTimeoutHint }
         }
         required = @('command')
     } -Handler { param($a) Invoke-OcBashTool -Arguments $a }
@@ -556,7 +559,8 @@ function Invoke-OcReadTool {
     $output = New-Object System.Collections.Generic.List[string]
     for ($index = $offset; $index -lt $end; $index++) {
         $line = [string]$lines[$index]
-        if ($line.Length -gt 2000) { $line = $line.Substring(0, 2000) + '...' }
+        $lineCap = Get-OcOptionLimit -Key 'maxReadLineLength' -Default 2000
+        if ($lineCap -gt 0 -and $line.Length -gt $lineCap) { $line = $line.Substring(0, $lineCap) + '...' }
         [void]$output.Add(('{0,5}| {1}' -f ($index + 1), $line))
     }
 
@@ -873,7 +877,8 @@ function Invoke-OcBashTool {
     Assert-OcExternalPath -Path $cwd
     if (-not (Test-Path -LiteralPath $cwd)) { throw "Working directory not found: $cwd" }
 
-    $timeout = 120000
+    $timeout = Get-OcOptionLimit -Key 'bashTimeout' -Default 120000
+    if ($timeout -le 0) { $timeout = 120000 }
     if ($null -ne $Arguments.timeout) { $timeout = [int]$Arguments.timeout }
 
     return Invoke-OcPowerShellCommand -Command $command -Cwd $cwd -TimeoutMs $timeout

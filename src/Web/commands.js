@@ -211,7 +211,7 @@ export function createDispatcher(services) {
         return true;
       case "/review":
       case "/commit":
-        services.toast(t("mcp.restartUnsupported"), "info");
+        services.toast(t("cmd.cliOnly", name), "info");
         return true;
       default:
         break;

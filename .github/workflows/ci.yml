@@ -24,7 +24,6 @@ jobs:
   test-powershell7:
     name: test (PowerShell 7)
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 

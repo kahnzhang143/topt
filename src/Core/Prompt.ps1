@@ -27,7 +27,8 @@ function Get-OcInstructionsContext {
             continue
         }
         $text = $info.Text
-        if ($text.Length -gt 20000) { $text = $text.Substring(0, 20000) + "`n[truncated]" }
+        $instructionCap = Get-OcOptionLimit -Key 'maxInstructionChars' -Default 20000
+        if ($instructionCap -gt 0 -and $text.Length -gt $instructionCap) { $text = $text.Substring(0, $instructionCap) + "`n[truncated]" }
         if (($total + $text.Length) -gt 40000) { break }
         $relative = Format-OcPath -Path $path -Root $projectRoot
         $parts += "<instructions path=`"$relative`">`n$text`n</instructions>"

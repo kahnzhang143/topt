@@ -113,6 +113,12 @@ function Get-OcDefaultConfig {
             maxToolOutputLines  = 2000
             maxToolOutputCeiling = 100000
             maxReadLines        = 2000
+            maxReadLineLength   = 2000
+            bashTimeout         = 120000
+            maxAttachChars      = 200000
+            maxDiffChars        = 12000
+            maxSkillBody        = 50000
+            maxInstructionChars = 20000
             undo                = $true
             maxSubagentSteps    = 15
             compactionThreshold = 0.85
@@ -595,6 +601,25 @@ function Get-OcConfig {
     return $script:Config
 }
 
+function Get-OcOptionLimit {
+    # Reads options.<Key>, falling back to Default when unset. Character caps treat
+    # 0 as "unlimited", so callers must check the value before truncating.
+    param([string]$Key, [int]$Default)
+
+    $value = $null
+    try {
+        $config = Get-OcConfig
+        if ($config -and $config.options -is [System.Collections.IDictionary] -and $config.options.Contains($Key)) {
+            $value = $config.options[$Key]
+        }
+    }
+    catch {
+        $value = $null
+    }
+    if ($null -eq $value) { return $Default }
+    return [int]$value
+}
+
 function Get-OcProjectRoot {
     if (-not $script:ProjectRoot) { return (Get-Location).Path }
     return $script:ProjectRoot
@@ -801,6 +826,20 @@ function Initialize-OcConfig {
     if ($null -eq $config.options.maxReadLines) { $config.options.maxReadLines = 2000 }
     $config.options.maxReadLines = [Math]::Max(0, [int]$config.options.maxReadLines)
 
+    # Other hardcoded limits, exposed so they can be tuned. 0 means unlimited for the
+    # character caps; bashTimeout falls back to its default when non-positive.
+    foreach ($entry in @(
+            @{ key = 'maxReadLineLength'; default = 2000; minimum = 0 },
+            @{ key = 'bashTimeout'; default = 120000; minimum = 1 },
+            @{ key = 'maxAttachChars'; default = 200000; minimum = 0 },
+            @{ key = 'maxDiffChars'; default = 12000; minimum = 0 },
+            @{ key = 'maxSkillBody'; default = 50000; minimum = 0 },
+            @{ key = 'maxInstructionChars'; default = 20000; minimum = 0 }
+        )) {
+        if ($null -eq $config.options[$entry.key]) { $config.options[$entry.key] = $entry.default }
+        $config.options[$entry.key] = [Math]::Max([int]$entry.minimum, [int]$config.options[$entry.key])
+    }
+
     # Search backend selection and result count come from the search block, which is
     # also user visible in the web UI's Advanced tab.
     if ($config.search -is [System.Collections.IDictionary]) {
@@ -920,6 +959,12 @@ function Get-OcTunableOptionSchema {
         @{ key = 'maxReadLines'; path = @('options', 'maxReadLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
         @{ key = 'undo'; path = @('options', 'undo'); group = 'output'; type = 'bool'; default = $true },
         @{ key = 'autoLint'; path = @('options', 'autoLint'); group = 'output'; type = 'bool'; default = $true },
+        @{ key = 'maxReadLineLength'; path = @('options', 'maxReadLineLength'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
+        @{ key = 'bashTimeout'; path = @('options', 'bashTimeout'); group = 'runtime'; type = 'int'; min = 1000; max = 3600000; step = 10000; default = 120000 },
+        @{ key = 'maxAttachChars'; path = @('options', 'maxAttachChars'); group = 'output'; type = 'int'; min = 0; max = 100000000; step = 10000; default = 200000 },
+        @{ key = 'maxDiffChars'; path = @('options', 'maxDiffChars'); group = 'output'; type = 'int'; min = 0; max = 10000000; step = 1000; default = 12000 },
+        @{ key = 'maxSkillBody'; path = @('options', 'maxSkillBody'); group = 'output'; type = 'int'; min = 0; max = 10000000; step = 1000; default = 50000 },
+        @{ key = 'maxInstructionChars'; path = @('options', 'maxInstructionChars'); group = 'output'; type = 'int'; min = 0; max = 10000000; step = 1000; default = 20000 },
 
         @{ key = 'searchProvider'; path = @('search', 'provider'); group = 'search'; type = 'enum'; options = @('duckduckgo', 'brave', 'bing', 'searxng'); default = 'duckduckgo' },
         @{ key = 'searchMaxResults'; path = @('search', 'maxResults'); group = 'search'; type = 'int'; min = 1; max = 20; step = 1; default = 8 },
