@@ -423,6 +423,16 @@ export function createTranscript(options) {
     return current.permissions.some(function (card) { return card.id === target; });
   }
 
+  function clearPermissions(info) {
+    // Only cards nobody touched: a card the user already answered (or the server
+    // already resolved) keeps its own note.
+    if (!current || !current.permissions) { return; }
+    current.permissions.forEach(function (card) {
+      if (card.isPending && !card.isPending()) { return; }
+      card.resolve(info);
+    });
+  }
+
   function takePending(id, name) {
     const turn = current;
     if (!turn) { return null; }
@@ -623,6 +633,7 @@ export function createTranscript(options) {
     hasQuestion: hasQuestion,
     addPermission: addPermission,
     resolvePermission: resolvePermission,
+    clearPermissions: clearPermissions,
     hasPermission: hasPermission,
     showError: showError,
     showNotice: showNotice,

@@ -776,7 +776,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
-- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`，以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth` 都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
+- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`，以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth`（含 `providers.*.models.*.headers`）都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
 - 指令文件（`instructions`）只读取**项目内**或**用户数据目录**里的文件，且不会读取敏感文件（`Get-OcInstructionsContext` 会跳过并记日志），避免仓库用相对路径把 `~/.ssh/id_rsa` 之类塞进 System Prompt
 - Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`、`Sec-Fetch-Site`，并拒绝非 `application/json` 的 POST。**回环地址不区分端口**（`127.0.0.1` / `localhost` / `::1` 都放行），所以端口转发、`localhost` 与 `127.0.0.1` 混用都不会误伤；外来 `Host` / `Origin` 或 `cross-site` 一律 403，并在响应体里写明原因（浏览器会直接把这句显示出来）。需要从机器名或局域网地址访问时，把它们加进 `ui.webAllowedHosts`（逗号分隔，例如 `desktop-abc,192.168.1.9`）
 - Web 端默认自动批准（等同 `-Yes`）；需要逐个确认时打开 `ui.webPermissionPrompt`
@@ -788,7 +788,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；敏感文件或项目外路径一律退回串行并正常询问。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
-- `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`
+- `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
+- 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖
+- Web 端**不做**同机进程鉴权（没有启动令牌 / Bearer）：按你的选择保留现状，来源校验只防跨站页面与 DNS rebinding，挡不住同一台机器上其他本地进程伪造 `Host: 127.0.0.1:<port>` 直接调用 API。需要更强的隔离时，用独立 Windows 账户或防火墙限制本机回环访问
 - 项目里的 `AGENTS.md` / `instructions` 仍然会被加载（这是提示词注入面），只信任你读过的仓库
 
 ## 故障排查
@@ -884,6 +886,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 修复 | 记忆检索的“近期加分”无条件叠加，任何查询都会把无关的新记忆注入；现在只对有关键词命中者计近期分 |
 | 测试 | 新增“所有 `.ps1` 必须能被当前引擎解析”，防止再引入 PS 7 专有语法（如 `` `e ``）回归 |
 | 修复 | 来源校验的第一个版本把**端口**也算进了 `Host` / `Origin` 的比较：一旦服务端记录的端口与实际访问端口不一致（例如加载到的是中间状态的进程），**所有请求**都会被 403，表现为对话里一条 “HTTP 403” 加状态栏一直“连接中”。现在回环地址不区分端口、`same-site` 也放行，403 响应体带上具体原因，前端也会把这句话显示出来（`parseError` 不再只显示状态码） |
+
+### 第五轮迭代（2026-12-06）
+
+| 类型 | 内容 |
+|---|---|
+| 安全 | `Stop-OcProcessTree` 先杀子进程、后校验进程名：原 MCP 进程提前退出后 PID 可能被 Windows 复用，函数会先把无辜进程的子进程杀光，最后才发现名字不匹配。改为**先校验根进程存在且匹配 `-ExpectedName`**，不匹配直接返回，并加回归单测（名字不匹配时父子进程都必须存活） |
+| 安全 | `/api/cancel` 广播一条**不带 id** 的 `permission_done{cancelled}`，前端会把它套用到本轮**所有**权限卡片上，把用户刚点过「允许」的卡片改写成「已拒绝」。改为抽出 `Clear-OcWebWaitingPermissions`：只处理仍在等待的卡片，并**按 id** 逐个推送（已答复的卡片原样保留），前端 `resolve()` 加幂等保护（`resolved` 标记）+ `isPending()`；回合结束（`done`）时兜底清理没人处理过的卡片 |
+| 安全 | 上下文压缩把保留段切在 `assistant` 上：Anthropic Messages API 要求 `messages[0]` 必须是 `user`（system 消息在 Anthropic 走顶层字段），一旦切在 assistant 就 HTTP 400。切点改为**回退到最近的 `user` 消息**（回退到 0 则表示本次不压缩），并断言 `ConvertTo-OcAnthropicPayload` 的首条消息是 `user`、且没有孤立的 tool 结果 |
+| 安全 | `Test-OcWebLocalRequest` 两处收紧：POST **缺失** `Content-Type` 时原先会放行（跨站表单正是这个形状），现在要求必须含 `application/json`；`Host` 缺失（HTTP/1.0 之类）原先跳过校验，现在直接拒绝。补齐无端口（80 端口）的 `Host` / `Origin` 用例 |
+| 安全 | 不可信项目配置还能通过 `providers.*.models.*.headers`（模型级请求头会被合并进每次请求）指向别处；现已一并剥离并加断言 |
+| 安全 | 路径包含检查只看字符串前缀，仓库里放一个指向项目外的 NTFS 联接点（Junction）即可绕过。新增 `Get-OcLinkResolvedPath` 逐段解析联接/符号链接（最多 8 层，带缓存），`Test-OcPathWithin` 对 `Path` 与 `Root` 都解析后再比较，解析失败按“项目外”处理；单测用真实 Junction 验证逃逸被拦 |
+| 安全 | `webfetch`（以及 MCP HTTP、搜索后端、错误响应体）用 `ReadAsStringAsync()` 读整个响应体：既没有大小上限，也没有读取超时。新增 `Read-OcHttpText`（按块读取 + 字节上限 + 读取截止时间，并尊重 charset），`webfetch` 保持 2 MB 上限、超限标注 `[truncated]` |
+| 修复 | `memory(action=list/search)` 在不指定 `scope` 时默认只查 `project`，用户保存的**全局记忆**对模型不可见；现在不指定即查 project + global（`save` 不带 scope 仍写入 project） |
+| 修复 | 权限卡片 `resolve()` 不幂等（同一事件重放会在卡片上叠加第二条说明并把绿色卡片改回拒绝），顺带删掉 `el.appendChild(body)` 的重复调用 |
+| 测试 | 新增：进程树名字不匹配、停止回合只取消等待中的授权、压缩保留段以 user 开头、Web 来源校验的 Host/Content-Type/无端口用例、不可信模型请求头、记忆全局 scope、`Read-OcHttpText` 上限，以及前端权限卡片幂等（新增零依赖 DOM 桩，19 个前端测试） |
+
+经你确认后**保留现状**的两项（不是遗漏）：Web 端权限卡片默认仍为关闭（未加 `-Yes` 即自动批准，需要时在「设置 → 高级」打开 `ui.webPermissionPrompt`）；Web 端不加启动令牌 / Bearer，也不做同机进程鉴权。
 
 ## 与 opencode 的关系
 

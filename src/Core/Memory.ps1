@@ -224,15 +224,19 @@ function Invoke-OcMemoryAction {
 
     $action = [string]$Arguments.action
     if (-not $action) { $action = 'search' }
-    $scope = 'project'
+    # No scope means "everywhere": reading only the project store would hide the
+    # memories the user saved globally. An explicit scope still narrows the search.
+    $scope = ''
     if ($Arguments.scope) { $scope = [string]$Arguments.scope }
 
     switch ($action) {
         'save' {
             $tags = @()
             if ($Arguments.tags) { $tags = @($Arguments.tags) }
-            $entry = Add-OcMemory -Title ([string]$Arguments.title) -Content ([string]$Arguments.content) -Tags $tags -Scope $scope
-            return "Saved memory $($entry.id) [$scope] $($entry.title)"
+            $saveScope = $scope
+            if (-not $saveScope) { $saveScope = 'project' }
+            $entry = Add-OcMemory -Title ([string]$Arguments.title) -Content ([string]$Arguments.content) -Tags $tags -Scope $saveScope
+            return "Saved memory $($entry.id) [$saveScope] $($entry.title)"
         }
         'search' {
             $query = [string]$Arguments.query

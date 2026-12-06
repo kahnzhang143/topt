@@ -454,6 +454,8 @@ function handleEvent(event) {
       break;
     case "done":
       transcript.clearQuestions({ cancelled: true });
+      // A prompt killed together with the turn never got its own done event.
+      transcript.clearPermissions({ cancelled: true });
       transcript.endTurn(state.lastUsage);
       setBusy(false);
       state.lastUsage = null;

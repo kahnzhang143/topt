@@ -260,17 +260,102 @@ function Resolve-OcPath {
     return [System.IO.Path]::GetFullPath($Path)
 }
 
+function Get-OcLinkResolvedPath {
+    # Replaces every NTFS junction / symbolic link along the path with its target, so a
+    # link committed inside a repository cannot point a path check at a directory
+    # outside it. Returns $null when a link cannot be resolved: the caller has to treat
+    # that as "outside the sandbox" rather than as safe.
+    param([string]$Path, [int]$MaxDepth = 8)
+
+    if (-not $script:OcLinkPathCache) { $script:OcLinkPathCache = @{} }
+    if ($script:OcLinkPathCache.ContainsKey($Path)) { return $script:OcLinkPathCache[$Path] }
+    # Remembering directories that hold no link at any level keeps this cheap for the
+    # thousands of paths grep checks (Get-Item would cost milliseconds each).
+    if (-not $script:OcLinkFreeCache) { $script:OcLinkFreeCache = @{} }
+
+    $result = $null
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+    }
+    catch {
+        $script:OcLinkPathCache[$Path] = $null
+        return $null
+    }
+
+    try {
+        for ($depth = 0; $depth -lt $MaxDepth; $depth++) {
+            $link = ''
+            $probe = $full
+            $visited = New-Object System.Collections.Generic.List[string]
+            while ($probe) {
+                if ($script:OcLinkFreeCache.ContainsKey($probe)) { break }
+                [void]$visited.Add($probe)
+                $attributes = $null
+                try { $attributes = [System.IO.File]::GetAttributes($probe) } catch { $attributes = $null }
+                if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $link = $probe
+                    break
+                }
+                $parent = [System.IO.Path]::GetDirectoryName($probe)
+                if (-not $parent -or $parent -eq $probe) { break }
+                $probe = $parent
+            }
+
+            if (-not $link) {
+                foreach ($visitedPath in $visited) { $script:OcLinkFreeCache[$visitedPath] = $true }
+                $result = $full
+                break
+            }
+
+            $item = $null
+            try { $item = Get-Item -LiteralPath $link -Force -ErrorAction Stop } catch { $item = $null }
+            if ($null -eq $item) { $result = $null; break }
+
+            $raw = $item.Target
+            if ($raw -is [System.Collections.IEnumerable] -and $raw -isnot [string]) { $raw = @($raw)[0] }
+            $target = [string]$raw
+            if (-not $target) { $result = $null; break }
+
+            if (-not [System.IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path ([System.IO.Path]::GetDirectoryName($link)) $target
+            }
+            $full = [System.IO.Path]::GetFullPath($target).TrimEnd('\', '/') + $full.Substring($link.Length)
+        }
+    }
+    catch {
+        $result = $null
+    }
+
+    $script:OcLinkPathCache[$Path] = $result
+    return $result
+}
+
 function Test-OcPathWithin {
+    param([string]$Path, [string]$Root)
+    # A folder link inside the project would otherwise escape a purely lexical check.
+    $realPath = Get-OcLinkResolvedPath -Path $Path
+    $realRoot = Get-OcLinkResolvedPath -Path $Root
+    if ($null -eq $realPath -or $null -eq $realRoot) { return $false }
+
+    $rootEdge = $realRoot.TrimEnd('\', '/')
+    return $realPath.StartsWith(($rootEdge + [System.IO.Path]::DirectorySeparatorChar), [System.StringComparison]::OrdinalIgnoreCase) -or
+        ($realPath.TrimEnd('\', '/') -eq $rootEdge)
+}
+
+function Test-OcPathLexicalWithin {
+    # String-only containment, for display work: link resolution costs a few Windows
+    # calls per path, which shows up when a listing or a grep fallback walks thousands
+    # of files. Never use this for a permission decision.
     param([string]$Path, [string]$Root)
     try {
         $fullPath = [System.IO.Path]::GetFullPath($Path)
-        $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-        return $fullPath.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
-            ($fullPath.TrimEnd('\', '/') -eq $fullRoot.TrimEnd('\', '/'))
+        $rootEdge = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
     }
     catch {
         return $false
     }
+    return $fullPath.StartsWith(($rootEdge + [System.IO.Path]::DirectorySeparatorChar), [System.StringComparison]::OrdinalIgnoreCase) -or
+        ($fullPath.TrimEnd('\', '/') -eq $rootEdge)
 }
 
 function Get-OcRelativePath {
@@ -307,7 +392,8 @@ function Format-OcPath {
     try {
         $fullPath = [System.IO.Path]::GetFullPath($Path)
         $fullRoot = [System.IO.Path]::GetFullPath($Root)
-        if (Test-OcPathWithin -Path $fullPath -Root $fullRoot) {
+        # Display only: the link-aware check is reserved for permission decisions.
+        if (Test-OcPathLexicalWithin -Path $fullPath -Root $fullRoot) {
             return Get-OcRelativePath -BasePath $fullRoot -TargetPath $fullPath
         }
         return $fullPath
@@ -416,6 +502,15 @@ function Stop-OcProcessTree {
     param([int]$ProcessId, [string]$ExpectedName = '')
 
     if ($ProcessId -le 0) { return }
+
+    # The root is validated before its children are touched: the process may already be
+    # gone and Windows may have recycled its id, and in that case the "children" belong
+    # to an unrelated program which must not be killed.
+    $process = $null
+    try { $process = Get-Process -Id $ProcessId -ErrorAction Stop }
+    catch { return }
+    if ($ExpectedName -and $process.ProcessName -ne $ExpectedName) { return }
+
     $children = @()
     try {
         $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $ProcessId) -ErrorAction SilentlyContinue)
@@ -424,11 +519,7 @@ function Stop-OcProcessTree {
     foreach ($child in $children) {
         if ($child -and $child.ProcessId) { Stop-OcProcessTree -ProcessId ([int]$child.ProcessId) }
     }
-    try {
-        $process = Get-Process -Id $ProcessId -ErrorAction Stop
-        if (-not $ExpectedName -or $process.ProcessName -eq $ExpectedName) { Stop-Process -Id $ProcessId -Force }
-    }
-    catch { }
+    try { Stop-Process -Id $ProcessId -Force } catch { }
 }
 
 function ConvertTo-OcArray {

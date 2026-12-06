@@ -10,6 +10,7 @@ const webDir = path.resolve(here, "..", "..", "src", "Web");
 const markdown = await import(pathToFileURL(path.join(webDir, "markdown.js")).href);
 const i18n = await import(pathToFileURL(path.join(webDir, "i18n.js")).href);
 const icons = await import(pathToFileURL(path.join(webDir, "icons.js")).href);
+const permission = await import(pathToFileURL(path.join(webDir, "permission.js")).href);
 
 let tests = 0;
 let failures = 0;
@@ -222,6 +223,115 @@ test("icons: every tool maps to a known icon", () => {
     assertMatch("<svg", markup, tool + " should render svg");
     assert(markup.indexOf("undefined") < 0, tool + " produced an undefined path");
   }
+});
+
+/* ---------------- permission card ---------------- */
+
+// A tiny DOM stand-in: the card only needs to build a small element tree, so the
+// runner stays dependency free.
+function createStubElement(tag) {
+  const el = {
+    tagName: tag,
+    children: [],
+    attributes: {},
+    classes: new Set(),
+    style: {},
+    textContent: "",
+    innerHTML: "",
+    className: "",
+    disabled: false,
+    value: "",
+    childrenCount: 0,
+    appendChild: function (child) {
+      // Mirrors the DOM: appending an existing node moves it instead of copying it.
+      if (child.__parent && child.__parent !== el) {
+        const at = child.__parent.children.indexOf(child);
+        if (at >= 0) { child.__parent.children.splice(at, 1); }
+      }
+      child.__parent = el;
+      el.children.push(child);
+      return child;
+    },
+    insertBefore: function (child) { return el.appendChild(child); },
+    setAttribute: function (name, value) { el.attributes[name] = value; },
+    addEventListener: function (name, handler) { if (name === "click") { el.__click = handler; } },
+    get childNodes() { return el.children; },
+    classList: {
+      add: function (name) { el.classes.add(name); },
+      remove: function (name) { el.classes.delete(name); },
+      contains: function (name) { return el.classes.has(name); },
+      toggle: function (name, on) { if (on) { el.classes.add(name); } else { el.classes.delete(name); } }
+    }
+  };
+  return el;
+}
+
+function withStubDom(body) {
+  const saved = globalThis.document;
+  globalThis.document = {
+    createElement: createStubElement,
+    createTextNode: function (text) { return { nodeValue: text, text: String(text) }; }
+  };
+  try {
+    return body();
+  } finally {
+    globalThis.document = saved;
+  }
+}
+
+function collectNotes(node, found) {
+  const out = found || [];
+  (node.children || []).forEach(function (child) {
+    if (String(child.className).indexOf("question-note") >= 0) { out.push(child); }
+    collectNotes(child, out);
+  });
+  return out;
+}
+
+test("permission card: a repeated resolve adds a single note", () => {
+  withStubDom(() => {
+    const card = permission.createPermissionCard(
+      { id: "p1", tool: "bash", action: "bash", resource: "echo hi", arguments: { command: "echo hi" } },
+      {}
+    );
+    assert(card.isPending(), "a fresh card counts as pending");
+    card.resolve({ allowed: false });
+    assert(!card.isPending(), "a resolved card is no longer pending");
+    assertEqual(1, collectNotes(card.el).length, "the first resolve adds one note");
+    assert(card.el.classList.contains("skipped"), "a denial must be marked skipped");
+
+    // The same event arriving twice (turn cancelled right after the answer) used to
+    // stack a second note and flip a granted card back to denied.
+    card.resolve({ allowed: true, always: true, cancelled: true });
+    assertEqual(1, collectNotes(card.el).length, "the second resolve must not add a note");
+    assert(card.el.classList.contains("skipped"), "the first decision must stick");
+  });
+});
+
+test("permission card: a card the user answered is not pending", () => {
+  withStubDom(() => {
+    const saved = globalThis.fetch;
+    globalThis.fetch = () => Promise.resolve({ ok: true, status: 204, json: () => Promise.resolve({}) });
+    try {
+      const card = permission.createPermissionCard({ id: "p2", tool: "bash", action: "bash", arguments: { command: "x" } }, {});
+      const buttons = [];
+      (function walk(node) {
+        (node.children || []).forEach(function (child) {
+          if (child.tagName === "button") { buttons.push(child); }
+          walk(child);
+        });
+      })(card.el);
+      assert(buttons.length >= 3, "expected the allow / always / deny buttons");
+      assert(typeof buttons[0].__click === "function", "the allow button must have a click handler");
+
+      // While the answer travels to the server the card must not look pending: the
+      // turn-end cleanup would otherwise rewrite a granted card as denied.
+      buttons[0].__click();
+      assert(!card.isPending(), "a card with a request in flight must not look pending");
+    } finally {
+      globalThis.fetch = saved;
+    }
+  });
 });
 
 console.log("");

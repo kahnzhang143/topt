@@ -974,7 +974,10 @@ function Invoke-OcWebFetchTool {
         if ($mediaType -and $mediaType -notmatch 'text|json|xml|javascript|html|x-yaml') {
             throw "Unsupported content type: $mediaType"
         }
-        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        # No size limit and no read deadline on ReadAsStringAsync: a huge or stalled
+        # response would hang the turn and could exhaust memory.
+        $read = Read-OcHttpText -Response $response -MaxBytes 2097152 -TimeoutSeconds ([Math]::Max(10, $timeout))
+        $text = [string]$read.Text
     }
     finally {
         $response.Dispose()
@@ -982,7 +985,7 @@ function Invoke-OcWebFetchTool {
         if ($result.Linked) { $result.Linked.Dispose() }
     }
 
-    if ($text.Length -gt 2MB) { $text = $text.Substring(0, 2MB) + "`n[truncated]" }
+    if ([bool]$read.Truncated) { $text += "`n[truncated]" }
 
     if ($format -eq 'html') { return $text }
     if ($format -eq 'markdown' -or $mediaType -match 'html' -or $text -match '(?i)<html') {
@@ -1015,7 +1018,7 @@ function Invoke-OcSearchRequest {
     $response = $result.Response
     try {
         $status = [int]$response.StatusCode
-        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $text = [string](Read-OcHttpText -Response $response -MaxBytes 4194304 -TimeoutSeconds ([Math]::Max(10, $Timeout))).Text
     }
     finally {
         $response.Dispose()

@@ -11,6 +11,7 @@ export function createPermissionCard(spec, hooks) {
   const tool = String(spec.tool || "");
   const canEdit = tool === "bash";
   let locked = false;
+  let resolved = false;
 
   const el = document.createElement("div");
   el.className = "question-card permission-card";
@@ -118,9 +119,11 @@ export function createPermissionCard(spec, hooks) {
   addButton(t("permission.deny"), "deny", "danger");
   body.appendChild(actions);
 
-  el.appendChild(body);
-
   function resolve(info) {
+    // Idempotent: a late permission_done (turn cancelled right after the user
+    // answered) must not stack a second note on an already resolved card.
+    if (resolved) { return; }
+    resolved = true;
     locked = true;
     setEnabled(false);
     const note = document.createElement("div");
@@ -138,5 +141,5 @@ export function createPermissionCard(spec, hooks) {
     body.appendChild(note);
   }
 
-  return { id: id, el: el, resolve: resolve };
+  return { id: id, el: el, resolve: resolve, isPending: function () { return !resolved && !locked; } };
 }

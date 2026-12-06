@@ -107,7 +107,7 @@ function Invoke-OcHttp {
             $retryAfter = $null
             if ($response.Headers.RetryAfter) { $retryAfter = $response.Headers.RetryAfter.ToString() }
             $errorBody = ''
-            try { $errorBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { }
+            try { $errorBody = (Read-OcHttpText -Response $response -MaxBytes 65536 -TimeoutSeconds 30).Text } catch { }
             $response.Dispose()
             $exception = New-OcHttpError -StatusCode $statusCode -StatusText $statusText -Body $errorBody -Url $Url
             if ($retryAfter) {
@@ -127,6 +127,57 @@ function Invoke-OcHttp {
         if ($linked) { $linked.Dispose() }
         throw
     }
+}
+
+function Read-OcHttpText {
+    # Reads a response body with a hard byte cap and a read deadline. ReadAsStringAsync
+    # offers neither, so a hostile or runaway server could otherwise exhaust memory or
+    # hold the turn open forever.
+    param(
+        $Response,
+        [int]$MaxBytes = 2097152,
+        [int]$TimeoutSeconds = 60
+    )
+
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+    $stream = $null
+    $memory = New-Object System.IO.MemoryStream
+    $remaining = [Math]::Max(1, $MaxBytes)
+    $truncated = $false
+
+    $encoding = [System.Text.Encoding]::UTF8
+    try {
+        $charset = [string]$Response.Content.Headers.ContentType.CharSet
+        if ($charset) { $encoding = [System.Text.Encoding]::GetEncoding($charset.Trim('"')) }
+    }
+    catch { $encoding = [System.Text.Encoding]::UTF8 }
+
+    try {
+        $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        while ($remaining -gt 0) {
+            $size = [Math]::Min(65536, $remaining)
+            $buffer = New-Object byte[] $size
+            $readTask = $stream.ReadAsync($buffer, 0, $size)
+            $left = ($deadline - (Get-Date)).TotalMilliseconds
+            if ($left -le 0 -or -not $readTask.Wait([int][Math]::Max(1, $left))) {
+                $truncated = $true
+                break
+            }
+            $count = $readTask.GetAwaiter().GetResult()
+            if ($count -le 0) { break }
+            $memory.Write($buffer, 0, $count)
+            $remaining -= $count
+        }
+        if ($remaining -le 0) { $truncated = $true }
+    }
+    finally {
+        if ($stream) { $stream.Dispose() }
+    }
+
+    $text = ''
+    try { $text = $encoding.GetString($memory.ToArray()) } catch { $text = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()) }
+    $memory.Dispose()
+    return @{ Text = $text; Truncated = $truncated }
 }
 
 function Read-OcSseStream {
@@ -291,7 +342,7 @@ function Invoke-OcRestJson {
     $result = Invoke-OcHttp -Method $Method -Url $Url -Headers $Headers -Body $bodyText -HeaderTimeout $HeaderTimeout
     $response = $result.Response
     try {
-        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $text = (Read-OcHttpText -Response $response -MaxBytes 8388608 -TimeoutSeconds 120).Text
     }
     finally {
         $response.Dispose()

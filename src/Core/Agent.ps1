@@ -797,10 +797,11 @@ function Invoke-OcCompaction {
     if ($nonSystem.Count -le $recentCount) { return $working }
 
     $cut = $nonSystem.Count - $recentCount
-    # The kept tail must not start with a tool result: its assistant tool_calls message
-    # would be summarized away, and a tool message without its call is rejected by the
-    # provider with HTTP 400.
-    while ($cut -gt 0 -and ([string]$nonSystem[$cut].role) -eq 'tool') { $cut-- }
+    # The kept tail must start at a user turn. A leading 'tool' result would lose the
+    # assistant tool_calls message that produced it, and a leading 'assistant' message
+    # is rejected by the Anthropic Messages API ("first message must use the user
+    # role"), because the system messages travel in a separate field there.
+    while ($cut -gt 0 -and ([string]$nonSystem[$cut].role) -ne 'user') { $cut-- }
     if ($cut -le 0) { return $working }
     $older = @($nonSystem[0..($cut - 1)])
     $recent = @($nonSystem[$cut..($nonSystem.Count - 1)])

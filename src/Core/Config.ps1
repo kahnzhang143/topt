@@ -870,6 +870,45 @@ function Remove-OcUntrustedProjectFields {
                     }
                 }
             }
+
+            # A model can carry its own headers (and they are merged into every request),
+            # so they are a second way to point a key or a gateway somewhere else.
+            $models = $null
+            if ($definition -is [System.Collections.IDictionary] -and $definition.Contains('models')) { $models = $definition['models'] }
+            elseif ($definition -isnot [System.Collections.IDictionary] -and $null -ne $definition.PSObject.Properties['models']) { $models = $definition.PSObject.Properties['models'].Value }
+            if ($null -eq $models) { continue }
+
+            $modelEntries = New-Object System.Collections.Generic.List[object]
+            if ($models -is [System.Collections.IDictionary]) {
+                foreach ($key in @($models.Keys)) { [void]$modelEntries.Add(@([string]$key, $models[$key])) }
+            }
+            elseif ($models -is [System.Collections.IEnumerable] -and -not ($models -is [string])) {
+                foreach ($item in $models) {
+                    $id = ''
+                    if ($item -is [System.Collections.IDictionary] -and $item.Contains('id')) { $id = [string]$item['id'] }
+                    elseif ($item -isnot [System.Collections.IDictionary] -and $null -ne $item.PSObject.Properties['id']) { $id = [string]$item.PSObject.Properties['id'].Value }
+                    if ($id) { [void]$modelEntries.Add(@($id, $item)) }
+                }
+            }
+
+            foreach ($pair in $modelEntries) {
+                $modelId = [string]$pair[0]
+                $model = $pair[1]
+                if ($null -eq $model) { continue }
+                if ($model -is [System.Collections.IDictionary]) {
+                    if ($model.Contains('headers')) {
+                        $model.Remove('headers')
+                        $skipped += ("providers.{0}.models.{1}.headers" -f $providerId, $modelId)
+                    }
+                }
+                else {
+                    $property = $model.PSObject.Properties['headers']
+                    if ($null -ne $property) {
+                        $property.Value = $null
+                        $skipped += ("providers.{0}.models.{1}.headers" -f $providerId, $modelId)
+                    }
+                }
+            }
         }
     }
 

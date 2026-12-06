@@ -163,13 +163,15 @@ function Test-OcWebLocalRequest {
 
     $hostHeader = ''
     try { $hostHeader = [string]$request.Headers['Host'] } catch { }
-    if ($hostHeader) {
-        # The port is not part of the decision: the same loopback server can be reached
-        # through a port forward, and a configured name may carry a port or not.
-        $hostName = Get-OcWebHostName -Value $hostHeader
-        if ($hosts -notcontains $hostName) {
-            return ("host '" + $hostHeader + "' is not allowed; open http://127.0.0.1:" + $Port + "/ instead, or add the name to ui.webAllowedHosts")
-        }
+    if (-not $hostHeader) {
+        # Every browser request carries Host; a request without one is not from the page.
+        return 'the Host header is missing'
+    }
+    # The port is not part of the decision: the same loopback server can be reached
+    # through a port forward, and a configured name may carry a port or not.
+    $hostName = Get-OcWebHostName -Value $hostHeader
+    if ($hosts -notcontains $hostName) {
+        return ("host '" + $hostHeader + "' is not allowed; open http://127.0.0.1:" + $Port + "/ instead, or add the name to ui.webAllowedHosts")
     }
 
     $origin = ''
@@ -202,8 +204,12 @@ function Test-OcWebLocalRequest {
         $contentType = ''
         try { $contentType = [string]$request.ContentType } catch { }
         if (-not $contentType) { try { $contentType = [string]$request.Headers['Content-Type'] } catch { } }
-        if ($contentType -and $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) {
-            return ("POST needs application/json, got '" + $contentType + "'")
+        # application/json is required even when the header is missing: a form-like
+        # request is exactly the shape a cross site attempt takes.
+        if (-not $contentType -or $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) {
+            $got = $contentType
+            if (-not $got) { $got = '(none)' }
+            return ("POST needs application/json, got '" + $got + "'")
         }
     }
 
@@ -898,6 +904,32 @@ function New-OcWebPermissionHandler {
     }.GetNewClosure()
 }
 
+function Clear-OcWebWaitingPermissions {
+    # Denies every permission prompt that is still waiting for an answer and publishes
+    # the decision per id. An id-less event would also re-resolve the cards the user
+    # answered earlier in the same turn, and a prompt left behind would come back as a
+    # zombie card after a reload.
+    param($State)
+
+    if ($null -eq $State -or $null -eq $State.Permissions) { return }
+
+    foreach ($key in @($State.Permissions.Keys)) {
+        $entry = $State.Permissions[$key]
+        if ($null -eq $entry -or [string]$entry.status -eq 'answered') { continue }
+        $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
+        $entry.status = 'answered'
+        Publish-OcWebEvent -State $State -Event @{
+            type      = 'permission_done'
+            id        = $key
+            allowed   = $false
+            always    = $false
+            cancelled = $true
+            at        = (Get-OcNowIso)
+        }
+    }
+    $State.Permission = $null
+}
+
 function Start-OcWebTurn {
     param($State, [string]$Text, $Attachments = $null)
 
@@ -1243,17 +1275,7 @@ function Invoke-OcWebRequest {
             }
         }
         $State.Question = $null
-        # A permission card the turn was waiting on has to be cancelled too, otherwise
-        # a reload brings a zombie card back that no turn will ever read.
-        foreach ($key in @($State.Permissions.Keys)) {
-            $entry = $State.Permissions[$key]
-            if ($entry) {
-                $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
-                $entry.status = 'answered'
-            }
-        }
-        $State.Permission = $null
-        Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; cancelled = $true; at = (Get-OcNowIso) }
+        Clear-OcWebWaitingPermissions -State $State
         Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso) }
         Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso) }
         $State.Busy = $false
