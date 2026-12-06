@@ -165,7 +165,6 @@
   },
   "options": {
     "maxSteps": 40,
-    "temperature": 0.2,
     "requestTimeout": 300,
     "chunkTimeout": 180,
     "maxToolOutput": 50000,

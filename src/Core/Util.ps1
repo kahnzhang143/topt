@@ -4,6 +4,7 @@ $script:OcVersion = '0.1.0'
 $script:OcDebug = $false
 $script:OcLogPath = $null
 $script:OcDataDir = $null
+$script:OcLogOnceKeys = @{}
 
 function Get-OcVersion {
     return $script:OcVersion
@@ -406,6 +407,23 @@ function Write-OcLog {
     catch {
         # Logging must never break the agent.
     }
+}
+
+function Write-OcLogOnce {
+    <#
+        Log a message at most once per key and per process. Used for failures that
+        would otherwise repeat on every poll or keystroke, so the first occurrence
+        is visible in the log without flooding it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Key,
+        [string]$Level = 'WARN',
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+
+    if ($script:OcLogOnceKeys.ContainsKey($Key)) { return }
+    $script:OcLogOnceKeys[$Key] = $true
+    Write-OcLog -Level $Level -Message $Message
 }
 
 function Read-OcTextFile {

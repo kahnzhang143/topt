@@ -20,7 +20,9 @@ function Get-OcMcpDiagnostics {
             $parts += 'process still running'
         }
     }
-    catch { }
+    catch {
+        $parts += 'process state unavailable'
+    }
 
     try {
         if ($Server.StdErrTask -and $Server.StdErrTask.IsCompleted) {
@@ -35,7 +37,9 @@ function Get-OcMcpDiagnostics {
             $parts += 'stderr: no output'
         }
     }
-    catch { }
+    catch {
+        $parts += 'stderr unreadable'
+    }
 
     if (-not $parts.Count) { return '' }
     return ' (' + ($parts -join '; ') + ')'

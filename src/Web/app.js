@@ -428,6 +428,9 @@ function handleEvent(event) {
     case "error":
       transcript.showError(event.message);
       break;
+    case "notice":
+      transcript.showNotice(String(event.markdown || ""), String(event.kind || "info"));
+      break;
     case "cancelled":
       break;
     case "done":

@@ -221,10 +221,10 @@ export function createSettings(options) {
       restart.innerHTML = iconMarkup("refresh", 13);
       restart.addEventListener("click", function () {
         postJson("/api/mcp/restart", { name: item.name }).then(function () {
-          services.toast(t("setting.saved"), "success");
+          services.toast(t("mcp.restarted", item.name), "success");
           loadMcp();
-        }).catch(function () {
-          services.toast(t("mcp.restartUnsupported"), "info");
+        }).catch(function (err) {
+          services.toast(err.message || t("toast.requestFailed"), "error");
         });
       });
       head.appendChild(title);

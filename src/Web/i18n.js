@@ -129,6 +129,8 @@ const STRINGS = {
     "adv.maxInstructionChars.label": "指令文件字符上限",
     "adv.maxInstructionChars.desc": "AGENTS.md 等指令文件单个的字符上限；0 = 不限制",
     "cmd.cliOnly": "Web 端暂不支持 {0}，请在 CLI 中运行",
+    "mcp.restartUsage": "用法：/mcp restart <name>",
+    "mcp.restarted": "已重启 MCP {0}",
     "adv.showUsage.label": "显示用量",
     "adv.showUsage.desc": "CLI 每轮结束显示模型、上下文占用、token 与耗时",
     "adv.showThinking.label": "显示思考过程",
@@ -139,6 +141,8 @@ const STRINGS = {
     "adv.memoryEnabled.desc": "允许项目 / 全局记忆，并自动注入",
     "adv.memoryAutoInject.label": "自动注入条数",
     "adv.memoryAutoInject.desc": "每次对话自动带入多少条记忆",
+    "adv.memoryAutoExtract.label": "自动提取记忆",
+    "adv.memoryAutoExtract.desc": "提示模型在学到持久事实（约定、命令、坑、决策）时用 memory 工具记下来；模型自行判断，不保存密钥",
     "setting.readOnly": "只读",
     "setting.readWrite": "读写",
     "setting.saved": "设置已应用",
@@ -318,6 +322,8 @@ const STRINGS = {
     "adv.maxInstructionChars.label": "Instruction file cap (chars)",
     "adv.maxInstructionChars.desc": "Character cap for a single instruction file such as AGENTS.md. 0 = unlimited",
     "cmd.cliOnly": "{0} is not available in the web UI yet; run it in the CLI",
+    "mcp.restartUsage": "Usage: /mcp restart <name>",
+    "mcp.restarted": "Restarted MCP {0}",
     "adv.showUsage.label": "Show usage",
     "adv.showUsage.desc": "Print model, context, tokens and timing after each turn",
     "adv.showThinking.label": "Show reasoning",
@@ -328,6 +334,8 @@ const STRINGS = {
     "adv.memoryEnabled.desc": "Allow project/global memory and auto injection",
     "adv.memoryAutoInject.label": "Auto-inject count",
     "adv.memoryAutoInject.desc": "How many memories are pulled into each conversation",
+    "adv.memoryAutoExtract.label": "Auto-extract memories",
+    "adv.memoryAutoExtract.desc": "Prompt the model to record durable facts (conventions, commands, gotchas, decisions) with the memory tool. The model decides; secrets are excluded",
     "setting.readOnly": "Read-only",
     "setting.readWrite": "Read-write",
     "setting.saved": "Settings applied",
@@ -385,8 +393,9 @@ let current = "zh";
 
 export function setLang(lang) {
   current = STRINGS[lang] ? lang : "zh";
-  const root = document.documentElement;
-  root.setAttribute("lang", current === "zh" ? "zh-CN" : "en");
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.setAttribute("lang", current === "zh" ? "zh-CN" : "en");
+  }
 }
 
 export function getLang() {

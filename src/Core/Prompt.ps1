@@ -146,6 +146,21 @@ Cite file paths and line numbers. Do not edit files. Prioritize findings by seve
     $memory = Get-OcMemoryPrompt -Query $UserQuery
     $environment = Get-OcEnvironmentContext
 
+    # memory.autoExtract is a prompt level feature: the model decides what is durable
+    # enough to keep, and writes it with the memory tool.
+    $config = Get-OcConfig
+    $memoryGuidance = ''
+    if ($config.memory -and $config.memory.autoExtract -eq $true -and $config.memory.enabled -ne $false) {
+        $memoryGuidance = @'
+# Memory capture
+- When you learn a durable fact about this project (a convention, a command that
+  works, a gotcha, a decision and its reason), save it with the memory tool.
+- Save at most a few entries per turn, each one short and self contained.
+- Do not save secrets, credentials or large code blocks.
+- Do not announce the saving in your reply; just do it when it is worth keeping.
+'@
+    }
+
     $prompt = @"
 You are topt, a coding agent implemented entirely in Windows PowerShell.
 
@@ -179,6 +194,8 @@ $skills
 
 # Memory
 $memory
+
+$memoryGuidance
 "@
 
     return $prompt.Trim()

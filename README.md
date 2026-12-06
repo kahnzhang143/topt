@@ -10,7 +10,7 @@
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
 | 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\topt` 并生成 `topt` 启动器 |
-| Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片（含 diff）、斜杠命令、@文件、图片粘贴、会话管理、中英切换 |
+| Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片（含 diff）、斜杠命令、@文件、图片粘贴、会话管理、工作区与 MCP 重启、中英切换 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
 | 自定义服务商 | 任意 `providers.<id>` + `baseURL` + `apiKey` + `models` |
@@ -64,15 +64,16 @@ topt -Web -WebPort 8080   # 换端口
 
 | 能力 | 说明 |
 |---|---|
-| 流式输出 | SSE 实时推送模型文本与思考过程，支持按步骤堆叠多条回答 |
+| 流式输出 | SSE 实时推送模型文本与思考过程，支持按步骤堆叠多条回答；文本按**已确定的 Markdown 边界增量渲染**，长回答不会每次 token 都整体重排 |
 | Markdown | 标题、有序/无序/嵌套列表、任务列表、表格、引用、行内代码、代码块（带自研语法高亮与复制按钮） |
 | 工具调用 | 每个工具一张可折叠卡片，**默认收起**，点开看细节；用调用 id 精确配对，`edit` / `write` / `patch` 显示彩色 diff，其余显示输出，均可复制；执行失败会自动展开 |
 | 活动指示 | 顶栏显示当前阶段（等待响应 / 生成中 / 正在调用某工具）与**已用秒数**，运行中的工具卡片同步计时，长时间等待不会看起来像卡死 |
 | 提问 | 模型调用 `question` 时弹出选择卡片，点选项或自行输入后回车提交；页面刷新会自动恢复未答的卡片 |
 | 用量 | 每个回合显示模型、上下文占用、tokens、缓存命中与耗时，顶栏显示上下文占用 |
 | 会话 | 侧栏搜索、重命名、删除；切换会话会重放历史（含工具调用） |
-| 命令 | 输入 `/` 弹出命令面板：`/diff` `/undo` `/compact` `/todo` `/status` `/export` `/init` `/theme` `/language` 等 |
+| 命令 | 输入 `/` 弹出命令面板：`/diff` `/undo` `/compact` `/todo` `/status` `/export` `/init` `/theme` `/language` `/models` `/workspace` `/mcp restart` 等；只能命令行跑的（`/review` `/commit`）会明确提示 |
 | 文件 | 输入 `@` 弹出文件补全，支持拖拽或粘贴图片（PNG/JPEG/GIF/WebP，≤5MB） |
+| 服务端动作 | 切换工作区、重启 MCP 这类必须在内核运行空间执行的操作由 Web 入队执行，结果以 `notice` 事件（成功/失败）显示在对话里，并在 250ms 内生效 |
 | 消息操作 | 复制、编辑并重发、重新生成（基于服务端 rewind，不重复上下文） |
 | 界面 | 深色 / 浅色主题、中英文切换（与 CLI 设置同步）、响应式侧栏、键盘快捷键、无障碍焦点管理 |
 | 状态 | 模型、工作区、工具数、权限模式、连接状态 |
@@ -97,6 +98,10 @@ POST /api/session/delete     删除 {"id"}
 POST /api/session/rewind     回退到第 N 个用户回合 {"keepUserTurns": N}
 POST /api/model|/agent|/language|/theme   切换模型 / Agent / 语言 / 主题
 GET  /api/memory|/skills|/mcp   记忆 / Skill / MCP
+POST /api/mcp/restart        重启 MCP 服务 {"name": "..."}（未知名字返回 400）
+GET  /api/workspace          工作区列表与当前项
+POST /api/workspace/switch   切换工作区 {"path", "create"}
+GET  /api/options|/settings  可调项 / 设置面板数据（密钥只回 secretSet，不回显）
 ```
 
 Web 端的权限行为与 `-Yes` 相同（自动批准），需要严格限制时用 `topt -Web -ReadOnly` 启动。
@@ -437,8 +442,9 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 界面 | `ui.expandDetails` | false | 思考过程与工具卡片（bash 等）默认展开；false = 默认折叠 |
 | 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
 | 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
+| 记忆 | `memory.autoExtract` | false | 提示模型主动保存持久事实（提示词级） |
 
-> 另有 `options.temperature`、`ui.animations`、`memory.autoExtract` 三个字段存在于默认配置中，但**当前代码没有任何地方读取**，因此未在界面暴露。
+> 记忆的自动提取（`memory.autoExtract`）是提示词级功能：开启后系统提示词会要求模型在学到持久事实时主动调用 memory 工具保存。
 > 工具卡片默认折叠（失败的工具会自动展开以显示错误）；把 `ui.expandDetails` 设为 true 可让思考过程与工具框默认展开。
 
 ### 联网搜索
@@ -796,6 +802,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 低 | Skill/自定义命令的 frontmatter 只有 frontmatter 时，降序区间会把结尾 `---` 当作正文 | 加边界判断，正文为空字符串 |
 
 另有两条经核实为**有意设计**，非缺陷：CLI `/theme` 不持久化（见「已知限制」）；`ConvertTo-OcRelativePath` 的前缀比较不带分隔符（快照路径必在项目内，不可达）。
+
+### 第二轮迭代（2026-12-06）
+
+| 类型 | 内容 |
+|---|---|
+| 新增 | 前端单元测试 `tests/js/run-js-tests.mjs`（Markdown、代码高亮、增量渲染边界、i18n 键对齐），并纳入 CI |
+| 新增 | 增量 Markdown 渲染：`stableBoundary` 找出不会被后续 token 改动的边界，只重绘尾部；结果与整体渲染逐字节一致 |
+| 新增 | Web 端补齐 `/models`、`/workspace`、`/mcp restart <name>`（原先重启是 501 占位） |
+| 新增 | Web 端 `notice` 事件：服务端动作的结果（成功 / 失败原因）直接出现在对话里 |
+| 新增 | `memory.autoExtract` 落地：开启后系统提示词要求模型把持久事实写进记忆，并在「设置 → 高级」暴露 |
+| 修复 | 死配置：`options.temperature`、`ui.animations` 在默认配置里存在但从未被读取，已移除。`temperature` 保持 per-model（`o3-mini` 用 `temperature=$null` 表示「不发送」，全局兜底会把它重新打开） |
+| 修复 | 10 处静默 `catch { }` 会掩盖真实故障，改为 `Write-OcLogOnce` 记录（同一键只记一次，避免刷屏）；MCP 诊断里的两处改为在错误文本里输出可见标记 |
+| 修复 | Web 监听循环阻塞在 accept，入队的服务端命令要等下一个请求才生效（表现为「切了工作区但界面还是旧的」）；改为 250ms 分片等待，命令立即执行 |
+| 修复 | 会话文件被删除（或传入的会话 id 失效）后 Web 端每个请求都返回 500；现在警告并回退为新建会话 |
+| 修复 | Web 端 500 响应没有响应体，前端只看到「HTTP 500」；现在返回 JSON 错误信息 |
 
 ## 与 opencode 的关系
 

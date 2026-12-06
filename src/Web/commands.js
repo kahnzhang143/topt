@@ -19,7 +19,7 @@ let commands = [
 ];
 
 const CLIENT_COMMANDS = ["/help", "/new", "/clear", "/theme", "/language", "/settings", "/shortcuts"];
-const SERVER_COMMANDS = ["/diff", "/undo", "/compact", "/todo", "/status", "/export", "/init"];
+const SERVER_COMMANDS = ["/diff", "/undo", "/compact", "/todo", "/status", "/export", "/init", "/workspace"];
 
 export function setCommands(list) {
   if (Array.isArray(list) && list.length) { commands = list; }
@@ -40,7 +40,6 @@ export async function loadCommands() {
     if (payload && payload.commands) { setCommands(payload.commands); }
   } catch (err) { /* keep the built-in list */ }
 }
-
 /* ---------------- palette ---------------- */
 
 export function createPalette(element) {
@@ -192,6 +191,50 @@ export function createDispatcher(services) {
         services.refreshState();
         services.toast(t("meta.model") + ": " + args, "success");
         return true;
+      case "/models": {
+        const info = await getJson("/api/settings");
+        const models = info.models || [];
+        const body = models.length
+          ? models.map(function (item) {
+              const mark = String(item.display) === String(info.model) ? "*" : " ";
+              return "- " + mark + " `" + item.display + "`" + (item.context ? "  ctx=" + item.context : "");
+            }).join("\n")
+          : "_" + t("meta.none") + "_";
+        services.showNotice("### " + t("meta.model") + "\n\n" + body, "info");
+        return true;
+      }
+      case "/workspace":
+      case "/mcp": {
+        // /mcp with no arguments is the settings panel; restart goes through the API.
+        if (name === "/mcp" && !args) { services.openSettingsTab("mcp"); return true; }
+        if (name === "/mcp") {
+          if (args.toLowerCase().indexOf("restart") === 0) {
+            const target = args.slice(7).trim();
+            if (!target) {
+              services.openSettingsTab("mcp");
+              services.toast(t("mcp.restartUsage"), "info");
+              return true;
+            }
+            try {
+              await postJson("/api/mcp/restart", { name: target });
+              services.toast(t("mcp.restarted", target), "success");
+            } catch (err) {
+              services.toast(err.message || t("toast.requestFailed"), "error");
+            }
+            return true;
+          }
+          services.openSettingsTab("mcp");
+          return true;
+        }
+        try {
+          const result = await postJson("/api/command", { name: "/workspace", args: args });
+          services.showNotice(result.markdown || "", result.kind || "info");
+          services.refreshState();
+        } catch (err) {
+          services.toast(err.message || t("toast.requestFailed"), "error");
+        }
+        return true;
+      }
       case "/agent":
         if (!args) { services.openSettingsTab("general"); return true; }
         await postJson("/api/agent", { agent: args });

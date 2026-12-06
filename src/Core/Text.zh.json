@@ -99,6 +99,7 @@
   "Unknown workspace number ": "未知的工作区编号 ",
   "Run /workspace list.": "运行 /workspace list 查看。",
   "No previous session found; starting a new one.": "没有历史会话，已新建一个。",
+  "Session {0} was not found; starting a new one.": "找不到会话 {0}，已新建一个。",
   "New session": "新会话",
   "Resumed session ": "已恢复会话 ",
   "New session: ": "新会话：",

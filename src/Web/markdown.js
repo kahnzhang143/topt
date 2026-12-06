@@ -197,6 +197,62 @@ function codeBlockHtml(lang, code) {
     highlightCode(trimmed, lang) + "</code></pre></div>";
 }
 
+/* ---------------- incremental rendering ---------------- */
+
+// Index of the last block boundary (a blank line) that is not inside a code fence.
+// Everything before it is stable: rendering head and tail separately produces the
+// same blocks as rendering the whole text, so a streaming answer can append to the
+// head and only re-render the still-growing tail.
+export function stableBoundary(text) {
+  const source = String(text == null ? "" : text);
+  const lines = source.split("\n");
+  let offset = 0;
+  let split = 0;
+  let fence = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length) { fence = null; }
+    }
+    else if (marker) {
+      fence = marker[1];
+    }
+
+    const isLast = (i === lines.length - 1);
+    if (!fence && !isLast && line.trim() === "" && offset + line.length + 1 < source.length) {
+      split = offset + line.length + 1;
+    }
+    offset += line.length + 1;
+  }
+
+  return split;
+}
+
+// Streaming helper: keep the html of the already-stable head, append only the newly
+// stable blocks, and re-render just the growing tail. Joining the parts with "\n"
+// mirrors renderMarkdown's own block separator, so the result is byte identical to a
+// full render of the whole text (which the JS tests assert).
+export function renderMarkdownIncremental(previous, text) {
+  const state = previous || { headHtml: "", headLength: 0 };
+  const split = stableBoundary(text);
+
+  let headHtml = state.headHtml;
+  let headLength = state.headLength;
+  if (split > headLength) {
+    const chunk = renderMarkdown(text.slice(headLength, split));
+    headHtml = headHtml ? (headHtml + "\n" + chunk) : chunk;
+    headLength = split;
+  }
+
+  const tailText = text.slice(split);
+  const tailHtml = tailText ? renderMarkdown(tailText) : "";
+  const html = tailHtml ? (headHtml ? headHtml + "\n" + tailHtml : tailHtml) : headHtml;
+
+  return { headHtml: headHtml, headLength: headLength, tailHtml: tailHtml, html: html };
+}
+
 export function renderMarkdown(text) {
   const source = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
   const codes = [];

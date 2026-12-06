@@ -99,13 +99,11 @@ function Get-OcDefaultConfig {
             language     = 'en'
             showUsage    = $true
             showThinking = $true
-            animations   = $true
             banner       = $true
             expandDetails = $false
         }
         options      = @{
             maxSteps            = 40
-            temperature         = 0.2
             requestTimeout      = 300
             chunkTimeout        = 180
             questionTimeout     = 600
@@ -568,7 +566,10 @@ function Resolve-OcModel {
         $provider = $config.providers[$providerId]
         if (-not $provider.models.ContainsKey($modelKey)) {
             # Try a dynamic refresh once.
-            try { [void](Update-OcProviderModels -ProviderId $providerId) } catch { }
+            try { [void](Update-OcProviderModels -ProviderId $providerId) }
+            catch {
+                Write-OcLogOnce -Key "provider-model-refresh:$providerId" -Message "provider '$providerId': model refresh failed: $($_.Exception.Message)"
+            }
             $provider = $config.providers[$providerId]
         }
         if (-not $provider.models.ContainsKey($modelKey)) {
@@ -977,7 +978,8 @@ function Get-OcTunableOptionSchema {
         @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
 
         @{ key = 'memoryEnabled'; path = @('memory', 'enabled'); group = 'memory'; type = 'bool'; default = $true },
-        @{ key = 'memoryAutoInject'; path = @('memory', 'autoInject'); group = 'memory'; type = 'int'; min = 0; max = 50; step = 1; default = 5 }
+        @{ key = 'memoryAutoInject'; path = @('memory', 'autoInject'); group = 'memory'; type = 'int'; min = 0; max = 50; step = 1; default = 5 },
+        @{ key = 'memoryAutoExtract'; path = @('memory', 'autoExtract'); group = 'memory'; type = 'bool'; default = $false }
     )
 }
 

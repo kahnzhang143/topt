@@ -153,8 +153,22 @@ function Initialize-OcSession {
     $path = $null
 
     if ($Options.Session) {
-        $path = Find-OcSessionFile -ProjectRoot $projectRoot -IdPrefix ([string]$Options.Session)
-        $session = Open-OcSessionFile -Path $path
+        # A session id can point at a file that was deleted (or renamed) since the
+        # caller recorded it - the web UI keeps the id in server state, so a deleted
+        # session must not make every later request fail.
+        try {
+            $path = Find-OcSessionFile -ProjectRoot $projectRoot -IdPrefix ([string]$Options.Session)
+        }
+        catch {
+            $path = $null
+        }
+        if (-not $path) {
+            Write-OcLogOnce -Key ("session-missing:" + [string]$Options.Session) -Message ("session '" + [string]$Options.Session + "' was not found; starting a new one.")
+            Write-OcWarning (Get-OcText 'Session {0} was not found; starting a new one.' @([string]$Options.Session))
+        }
+        else {
+            $session = Open-OcSessionFile -Path $path
+        }
     }
     elseif ($Options.Continue) {
         $list = @(Get-OcSessionList -ProjectRoot $projectRoot)
@@ -174,7 +188,9 @@ function Initialize-OcSession {
             $model = Get-OcCurrentModel -AgentName $agent
             $modelReference = $model.display
         }
-        catch { }
+        catch {
+            Write-OcLogOnce -Key "session-model:$agent" -Message "new session: model resolution failed for agent '$agent': $($_.Exception.Message)"
+        }
 
         $session = New-OcSession -ProjectRoot $projectRoot -Model $modelReference -Agent $agent
         $path = Get-OcSessionPath -ProjectRoot $projectRoot -Id $session.id

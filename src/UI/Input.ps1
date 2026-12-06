@@ -494,6 +494,7 @@ function Get-OcTabCompletion {
                 })
         }
         catch {
+            Write-OcLogOnce -Key 'completion-skills' -Message "skill completion failed: $($_.Exception.Message)"
             return @()
         }
     }

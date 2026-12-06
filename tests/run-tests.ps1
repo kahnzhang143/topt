@@ -1316,6 +1316,81 @@ Run-Test 'web: /review and /commit explain they are CLI only' {
     Assert-Match '\{0\}' $i18n 'the CLI-only message needs a {0} placeholder'
 }
 
+Run-Test 'config: dead keys are gone and memory.autoExtract is wired' {
+    $project = New-OcTestProject 'dead-config-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    # options.temperature and ui.animations were never read; they are removed rather
+    # than half-wired (temperature is a per-model field, see Normalize-OcProvider).
+    $config = Get-OcConfig
+    Assert-False $config.options.Contains('temperature') 'options.temperature must be gone'
+    Assert-False $config.ui.Contains('animations') 'ui.animations must be gone'
+
+    # memory.autoExtract is now a real, visible switch.
+    $schema = @(Get-OcTunableOptionSchema)
+    Assert-Equal 1 @($schema | Where-Object { $_.key -eq 'memoryAutoExtract' -and $_.group -eq 'memory' }).Count
+    Assert-Equal $false ([bool](Get-OcTunableOptionValues)['memoryAutoExtract'])
+    Assert-True (Set-OcTunableOption -Key 'memoryAutoExtract' -Value $true).ok
+    Assert-Equal $true ([bool]$config.memory.autoExtract)
+
+    # It changes the system prompt, which is the whole point of the switch.
+    $script:CurrentAgent = 'build'
+    $script:Session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $script:Session -Path (Get-OcSessionPath -ProjectRoot $project -Id $script:Session.id)
+    $on = Build-OcSystemPrompt -AgentName 'build' -UserQuery 'hi'
+    Assert-Match 'Memory capture' $on
+    Assert-Match 'memory tool' $on
+
+    [void](Set-OcTunableOption -Key 'memoryAutoExtract' -Value $false)
+    $off = Build-OcSystemPrompt -AgentName 'build' -UserQuery 'hi'
+    Assert-False ($off -match 'Memory capture') 'the guidance must be absent when disabled'
+}
+
+Run-Test 'config: web workspace and mcp restart endpoints exist' {
+    # The web /workspace and /mcp restart paths now go through the server command
+    # queue instead of the old 501 stub.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw
+    Assert-False ($source -match 'StatusCode 501') 'the mcp restart stub must be gone'
+    Assert-Match 'ServerCommands' $source
+    Assert-Match '/api/workspace/switch' $source
+    Assert-Match 'Invoke-OcWebServerCommand' $source
+    Assert-Match 'Switch-OcWorkspace' $source
+}
+
+Run-Test 'session: a deleted session id falls back to a new session' {
+    $project = New-OcTestProject 'missing-session-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    # First create a real session, then ask for one that does not exist any more.
+    $first = Initialize-OcSession -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null }
+    Assert-True ($first.id.Length -gt 0) 'we need a session to delete'
+
+    $missing = Initialize-OcSession -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null; Session = 'does-not-exist-404' }
+    Assert-True ($null -ne $missing) 'a missing session id must not abort session setup'
+    Assert-True ($missing.id.Length -gt 0) 'a replacement session must have an id'
+
+    # The replacement is a different, persisted session.
+    $path = Get-OcSessionPath -ProjectRoot $project -Id $missing.id
+    Assert-True (Test-Path -LiteralPath $path) 'the replacement session must be saved'
+}
+
+Run-Test 'logging: Write-OcLogOnce records a failure once per key' {
+    $project = New-OcTestProject 'log-once-project'
+    Initialize-OcLogging -Enabled $true -ProjectRoot $project
+    Assert-True ($null -ne $script:OcLogPath) 'logging should be enabled'
+
+    Write-OcLogOnce -Key 'unit-log-once' -Message 'first failure'
+    Write-OcLogOnce -Key 'unit-log-once' -Message 'repeated failure'
+    Write-OcLogOnce -Key 'unit-log-other' -Message 'unrelated failure'
+
+    $text = Get-Content -LiteralPath $script:OcLogPath -Raw
+    Assert-Equal 1 ([regex]::Matches($text, 'first failure')).Count
+    Assert-Equal 0 ([regex]::Matches($text, 'repeated failure')).Count 'a suppressed repeat must not be written'
+    Assert-Equal 1 ([regex]::Matches($text, 'unrelated failure')).Count
+
+    Initialize-OcLogging -Enabled $false -ProjectRoot $project
+}
+
 Run-Test 'security: sensitive path cannot be written in read-only or by a read-only agent' {
     $project = New-OcTestProject 'sensitive-write-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })

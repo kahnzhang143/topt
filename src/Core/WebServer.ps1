@@ -176,6 +176,93 @@ function Add-OcWebRunspace {
     }
 }
 
+function Get-OcWebWorkspaceItems {
+    param($State)
+
+    $items = @()
+    $index = 0
+    foreach ($entry in @(Get-OcWorkspaceIndex)) {
+        $index++
+        $items += @{
+            index   = $index
+            name    = [string]$entry.name
+            path    = [string]$entry.path
+            current = ([string]$entry.path -eq [string]$State.Project)
+            exists  = (Test-Path -LiteralPath ([string]$entry.path))
+        }
+    }
+    if (-not (@($items | Where-Object { $_.current }).Count)) {
+        $index++
+        $items = @(@{
+                index   = $index
+                name    = (Split-Path -Leaf ([string]$State.Project))
+                path    = [string]$State.Project
+                current = $true
+                exists  = $true
+            }) + $items
+    }
+    return $items
+}
+
+function Format-OcWebWorkspaceList {
+    param($Items)
+
+    $lines = @('### Workspaces')
+    if (-not @($Items).Count) { return ($lines + '_(none)_') -join "`n" }
+    foreach ($item in @($Items)) {
+        $mark = ' '
+        if ($item.current) { $mark = '*' }
+        $state = ''
+        if (-not $item.exists) { $state = '  [missing]' }
+        $lines += ('- ' + $mark + ' [' + $item.index + '] ' + $item.name + '  `' + $item.path + '`' + $state)
+    }
+    return ($lines -join "`n")
+}
+
+function Invoke-OcWebServerCommand {
+    # Runs in the server runspace, where the project root, config and MCP servers
+    # actually live. API workers can only queue these and report the outcome.
+    param($State, $Command)
+
+    switch ([string]$Command.kind) {
+        'mcp-restart' {
+            $name = [string]$Command.name
+            try {
+                [void](Restart-OcMcpServer -Name $name)
+                $State.Mcp = @()
+                foreach ($server in @(Get-OcMcpStatus)) {
+                    $State.Mcp += @{ name = $server.name; tools = $server.tools; running = $server.running; transport = $server.transport }
+                }
+                return @{ ok = $true; markdown = ("Restarted MCP '" + $name + "'"); kind = 'notice' }
+            }
+            catch {
+                return @{ ok = $false; error = [string]$_.Exception.Message }
+            }
+        }
+        'workspace-switch' {
+            try {
+                $target = Switch-OcWorkspace -Path ([string]$Command.path) -Create:([bool]$Command.create)
+                $State.Project = $target
+                if ($script:Session) {
+                    $State.SessionId = $script:Session.id
+                    $State.AgentName = $script:Session.agent
+                }
+                $State.Mcp = @()
+                foreach ($server in @(Get-OcMcpStatus)) {
+                    $State.Mcp += @{ name = $server.name; tools = $server.tools; running = $server.running; transport = $server.transport }
+                }
+                return @{ ok = $true; markdown = ("Switched workspace to `"$target`""); kind = 'notice' }
+            }
+            catch {
+                return @{ ok = $false; error = [string]$_.Exception.Message }
+            }
+        }
+        default {
+            return @{ ok = $false; error = ("Unknown server command: " + [string]$Command.kind) }
+        }
+    }
+}
+
 function Get-OcWebState {
     param($State)
 
@@ -186,7 +273,9 @@ function Get-OcWebState {
         $modelDisplay = $resolved.display
         $contextLimit = [int]$resolved.context
     }
-    catch { }
+    catch {
+        Write-OcLogOnce -Key 'web-state-model' -Message "web state: model resolution failed: $($_.Exception.Message)"
+    }
 
     $sessionList = @()
     foreach ($item in @(Get-OcSessionList -ProjectRoot (Get-OcProjectRoot) | Select-Object -First 50)) {
@@ -345,7 +434,9 @@ function Get-OcWebStatus {
         $model = $resolved.display
         $contextLimit = [int]$resolved.context
     }
-    catch { }
+    catch {
+        Write-OcLogOnce -Key 'web-status-model' -Message "web status: model resolution failed: $($_.Exception.Message)"
+    }
 
     $pairs = @()
     $pairs += 'Project: ' + (Get-OcProjectRoot)
@@ -489,6 +580,40 @@ function Invoke-OcWebCommand {
             return @{ ok = $true; kind = 'todo'; markdown = ($md -join "`n"); data = @{ todos = $todos } }
         }
         'status' { return (Get-OcWebStatus -State $State) }
+        'workspace' {
+            $action = ([string]$Arguments).Trim().ToLowerInvariant()
+            if ($action.StartsWith('switch')) {
+                $reference = $action.Substring(6).Trim()
+                if (-not $reference) {
+                    return @{ ok = $false; error = 'Usage: /workspace switch <number|path>' }
+                }
+                if ($reference -match '^\d+$') {
+                    $items = @(Get-OcWebWorkspaceItems -State $State)
+                    $index = [int]$reference - 1
+                    if ($index -lt 0 -or $index -ge $items.Count) {
+                        return @{ ok = $false; error = ("Unknown workspace number " + $reference) }
+                    }
+                    $reference = [string]$items[$index].path
+                }
+                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $false })
+                return @{ ok = $true; kind = 'notice'; markdown = ('Switching workspace to `' + $reference + '`...') }
+            }
+            if ($action.StartsWith('new')) {
+                $reference = $action.Substring(3).Trim()
+                if (-not $reference) {
+                    return @{ ok = $false; error = 'Usage: /workspace new <path>' }
+                }
+                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $true })
+                return @{ ok = $true; kind = 'notice'; markdown = ('Creating and switching to `' + $reference + '`...') }
+            }
+            $items = @(Get-OcWebWorkspaceItems -State $State)
+            return @{
+                ok       = $true
+                kind     = 'workspace'
+                markdown = (Format-OcWebWorkspaceList -Items $items)
+                data     = @{ current = [string]$State.Project; items = $items }
+            }
+        }
         'export' { return (Get-OcWebExport) }
         'init' {
             $path = Join-Path (Get-OcProjectRoot) 'AGENTS.md'
@@ -1006,7 +1131,9 @@ function Invoke-OcWebRequest {
                 $models += @{ display = $item.display; name = $item.name; context = $item.context }
             }
         }
-        catch { }
+        catch {
+            Write-OcLogOnce -Key 'web-settings-models' -Message "web settings: model list failed: $($_.Exception.Message)"
+        }
 
         $agents = @()
         if ($config.agents) { $agents = @($config.agents.Keys | Sort-Object) }
@@ -1237,8 +1364,49 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'GET' -and $path -eq '/api/workspace') {
+        $items = Get-OcWebWorkspaceItems -State $State
+        Send-OcWebJson -Context $Context -Object @{
+            current  = [string]$State.Project
+            items    = $items
+            markdown = (Format-OcWebWorkspaceList -Items $items)
+        }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/workspace/switch') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $reference = [string]$body.path
+        if (-not $reference) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'path is required' } -StatusCode 400
+            return
+        }
+        # A bare number refers to the workspace list, like the CLI.
+        if ($reference -match '^\d+$') {
+            $items = @(Get-OcWebWorkspaceItems -State $State)
+            $index = [int]$reference - 1
+            if ($index -lt 0 -or $index -ge $items.Count) {
+                Send-OcWebJson -Context $Context -Object @{ error = ("Unknown workspace number " + $reference) } -StatusCode 400
+                return
+            }
+            $reference = [string]$items[$index].path
+        }
+        $create = [bool]$body.create
+        $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $create })
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; queued = $true; path = $reference }
+        return
+    }
+
     if ($method -eq 'POST' -and $path -eq '/api/mcp/restart') {
-        Send-OcWebJson -Context $Context -Object @{ error = 'Restart from the CLI with /mcp restart <name>.' } -StatusCode 501
+        $body = Read-OcWebJsonBody -Context $Context
+        $name = [string]$body.name
+        $config = Get-OcConfig
+        if (-not $name -or -not $config.mcp -or -not $config.mcp.ContainsKey($name)) {
+            Send-OcWebJson -Context $Context -Object @{ error = ("Unknown MCP server '" + $name + "'.") } -StatusCode 400
+            return
+        }
+        $State.ServerCommands.Enqueue(@{ kind = 'mcp-restart'; name = $name })
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; queued = $true; name = $name }
         return
     }
 
@@ -1258,6 +1426,8 @@ function Start-OcWebServer {
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
         # One queue per SSE connection; Publish-OcWebEvent fans events out to them.
         Clients        = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
+        # Actions that must run in the server runspace (MCP restart, workspace switch).
+        ServerCommands = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
         Busy           = $false
         BusyLock       = New-Object object
         PendingLock    = New-Object object
@@ -1284,6 +1454,12 @@ function Start-OcWebServer {
     $listener.Prefixes.Add("http://127.0.0.1:$Port/")
     $listener.Start()
 
+    # Accept asynchronously and wait in short slices: queued server commands
+    # (MCP restart, workspace switch) must run promptly instead of only when the
+    # next request happens to arrive while the loop is blocked in an accept.
+    $acceptWaitMs = 250
+    $accept = $listener.GetContextAsync()
+
     Write-OcBlankLine
     Write-OcSuccess ("Web UI: http://127.0.0.1:$Port/")
     Write-OcInfo 'Press Ctrl+C to stop the server.'
@@ -1296,9 +1472,31 @@ function Start-OcWebServer {
             # Reclaim runspaces of finished requests/turns before taking the next one.
             Clear-OcWebRunspaces -State $state
 
+            # Run queued server-side actions (they need this runspace's MCP/root state).
+            $serverCommand = $null
+            while ($state.ServerCommands.TryDequeue([ref]$serverCommand)) {
+                $result = Invoke-OcWebServerCommand -State $state -Command $serverCommand
+                if ($result.ok) {
+                    Publish-OcWebEvent -State $state -Event @{ type = 'notice'; markdown = [string]$result.markdown; kind = 'info'; at = (Get-OcNowIso) }
+                }
+                else {
+                    Publish-OcWebEvent -State $state -Event @{ type = 'notice'; markdown = [string]$result.error; kind = 'error'; at = (Get-OcNowIso) }
+                }
+                Publish-OcWebEvent -State $state -Event @{ type = 'state'; at = (Get-OcNowIso) }
+            }
+
             $context = $null
+            $waitIndex = -1
             try {
-                $context = $listener.GetContext()
+                $waitIndex = [System.Threading.WaitHandle]::WaitAny([System.Threading.WaitHandle[]]@($accept.AsyncWaitHandle), $acceptWaitMs)
+            }
+            catch {
+                break
+            }
+            if ($waitIndex -ne 0) { continue }
+            try {
+                $context = $accept.GetAwaiter().GetResult()
+                $accept = $listener.GetContextAsync()
             }
             catch {
                 break
@@ -1324,10 +1522,15 @@ function Start-OcWebServer {
                     }
                     catch {
                         try {
-                            $Context.Response.StatusCode = 500
-                            $Context.Response.Close()
+                            Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 500
                         }
-                        catch { }
+                        catch {
+                            try {
+                                $Context.Response.StatusCode = 500
+                                $Context.Response.Close()
+                            }
+                            catch { }
+                        }
                     }
                 }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot)
             $handle = $powerShell.BeginInvoke()

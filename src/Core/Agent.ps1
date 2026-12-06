@@ -118,7 +118,10 @@ function Write-OcJsonEvent {
     }
 
     if ($script:OcEventSink) {
-        try { & $script:OcEventSink $payload } catch { }
+        try { & $script:OcEventSink $payload }
+        catch {
+            Write-OcLogOnce -Key 'event-sink' -Message "event sink failed: $($_.Exception.Message)"
+        }
     }
 
     if ($script:OcConsoleEventMode -eq 'status') {

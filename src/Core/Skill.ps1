@@ -150,7 +150,9 @@ function Get-OcSkillContent {
                 Select-Object -First 30 |
                 ForEach-Object { $_.Name })
     }
-    catch { }
+    catch {
+        Write-OcLogOnce -Key "skill-resources:$Name" -Message "skill '$Name': could not list '$($skill.directory)': $($_.Exception.Message)"
+    }
 
     $footer = "`n`n[Skill directory: $($skill.directory)]"
     if ($resources.Count -gt 0) {

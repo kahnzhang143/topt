@@ -21,6 +21,10 @@ jobs:
         shell: powershell
         run: .\tests\run-tests.ps1
 
+      - name: Run frontend tests
+        shell: pwsh
+        run: node tests\js\run-js-tests.mjs
+
   test-powershell7:
     name: test (PowerShell 7)
     runs-on: windows-latest

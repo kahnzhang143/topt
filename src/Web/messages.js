@@ -1,5 +1,5 @@
 // Transcript rendering: turns, streamed text, reasoning, tool cards and usage.
-import { renderMarkdown, escapeHtml } from "./markdown.js";
+import { renderMarkdown, renderMarkdownIncremental, escapeHtml } from "./markdown.js";
 import { iconMarkup, toolIconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
 import { copyText } from "./api.js";
@@ -228,10 +228,23 @@ export function createTranscript(options) {
     block.className = "block text";
     const md = document.createElement("div");
     md.className = "md";
+    const head = document.createElement("div");
+    head.className = "md-head";
+    const tail = document.createElement("div");
+    tail.className = "md-tail";
+    md.appendChild(head);
+    md.appendChild(tail);
     block.appendChild(md);
     turn.body.insertBefore(block, turn.foot);
-    turn.textBlock = { el: md, text: "", queued: false };
+    turn.textBlock = { el: md, headEl: head, tailEl: tail, head: { headHtml: "", headLength: 0 }, text: "", queued: false };
     return turn.textBlock;
+  }
+
+  function applyTextBlock(block) {
+    const result = renderMarkdownIncremental(block.head, block.text);
+    block.head = { headHtml: result.headHtml, headLength: result.headLength };
+    block.headEl.innerHTML = result.headHtml;
+    block.tailEl.innerHTML = result.tailHtml;
   }
 
   function scheduleTextRender(block) {
@@ -239,7 +252,7 @@ export function createTranscript(options) {
     block.queued = true;
     requestAnimationFrame(function () {
       block.queued = false;
-      block.el.innerHTML = renderMarkdown(block.text);
+      applyTextBlock(block);
       autoScroll();
     });
   }
@@ -499,6 +512,10 @@ export function createTranscript(options) {
       if (turn.textBlock && !turn.textBlock.text.trim()) {
         turn.textBlock.el.innerHTML = '<span class="muted-note">' + escapeHtml(t("msg.emptyReply")) + "</span>";
       }
+      else if (turn.textBlock) {
+        // One canonical render at the end, in case a chunk landed mid-stream.
+        turn.textBlock.el.innerHTML = renderMarkdown(turn.textBlock.text);
+      }
       const actions = document.createElement("div");
       actions.className = "msg-actions assistant-actions";
       actions.appendChild(copyButton(function () {
@@ -529,7 +546,7 @@ export function createTranscript(options) {
         if (block.type === "text") {
           if (!live.textBlock) { startTextBlock(); }
           live.textBlock.text = block.text;
-          live.textBlock.el.innerHTML = renderMarkdown(block.text);
+          applyTextBlock(live.textBlock);
         } else if (block.type === "tool") {
           live.textBlock = null;
           const card = addTool(block.name, block.args, block.id);
