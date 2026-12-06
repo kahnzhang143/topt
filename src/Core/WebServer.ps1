@@ -169,6 +169,7 @@ function Get-OcWebState {
         language     = (Get-OcLanguage)
         hasLanguage  = (Get-OcWebLanguageExplicit)
         theme        = (Get-OcConfig).ui.theme
+        expandDetails = [bool](Get-OcConfig).ui.expandDetails
         version      = (Get-OcVersion)
         readOnly     = [bool]$State.ReadOnly
         busy         = [bool]$State.Busy
@@ -1010,8 +1011,9 @@ function Invoke-OcWebRequest {
 
     if ($method -eq 'GET' -and $path -eq '/api/options') {
         Send-OcWebJson -Context $Context -Object @{
-            schema = @(Get-OcTunableOptionSchema)
-            values = (Get-OcTunableOptionValues)
+            schema    = @(Get-OcTunableOptionSchema)
+            values    = (Get-OcTunableOptionValues)
+            secretSet = (Get-OcTunableOptionSecretSet)
         }
         return
     }
@@ -1030,9 +1032,16 @@ function Invoke-OcWebRequest {
 
         $applied = @{}
         $errors = @()
+        $secretKeys = @{}
+        foreach ($entry in @(Get-OcTunableOptionSchema)) {
+            if ($entry.type -eq 'secret') { $secretKeys[$entry.key] = $true }
+        }
         foreach ($key in $incoming.Keys) {
-            $result = Set-OcTunableOption -Key ([string]$key) -Value $incoming[$key]
-            if ($result.ok) { $applied[[string]$key] = $result.value }
+            $name = [string]$key
+            # An empty secret field means "leave it unchanged", not "clear it".
+            if ($secretKeys.ContainsKey($name) -and [string]::IsNullOrWhiteSpace([string]$incoming[$key])) { continue }
+            $result = Set-OcTunableOption -Key $name -Value $incoming[$key]
+            if ($result.ok) { $applied[$name] = $result.value }
             else { $errors += [string]$result.error }
         }
 
@@ -1042,7 +1051,12 @@ function Invoke-OcWebRequest {
         }
 
         $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; applied = $applied; values = (Get-OcTunableOptionValues) }
+        Send-OcWebJson -Context $Context -Object @{
+            ok        = $true
+            applied   = $applied
+            values    = (Get-OcTunableOptionValues)
+            secretSet = (Get-OcTunableOptionSecretSet)
+        }
         return
     }
 

@@ -413,11 +413,14 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 界面 | `ui.banner` | true | 启动横幅 |
 | 搜索 | `search.provider` | duckduckgo | websearch 默认后端：duckduckgo / brave / bing / searxng |
 | 搜索 | `search.maxResults` | 8 | websearch 默认返回条数（1–20） |
+| 搜索 | `search.baseURL` | 空 | SearxNG 地址，仅 `provider=searxng` 时使用 |
+| 搜索 | `search.apiKey` | 空 | Brave / Bing 密钥（界面里不回显，留空表示不修改；明文存用户配置，也可用环境变量） |
+| 界面 | `ui.expandDetails` | false | 思考过程与工具卡片（bash 等）默认展开；false = 默认折叠 |
 | 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
 | 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
 
-> `search.apiKey`（Brave/Bing 密钥）与 `search.baseURL`（SearxNG 地址）不在界面里，直接在配置文件或环境变量设置，见下方「联网搜索」。
 > 另有 `options.temperature`、`ui.animations`、`memory.autoExtract` 三个字段存在于默认配置中，但**当前代码没有任何地方读取**，因此未在界面暴露。
+> 工具卡片默认折叠（失败的工具会自动展开以显示错误）；把 `ui.expandDetails` 设为 true 可让思考过程与工具框默认展开。
 
 ### 联网搜索
 
@@ -430,7 +433,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | `bing` | Bing Web Search API | `search.apiKey` 或环境变量 `BING_API_KEY` |
 | `searxng` | 自建 SearxNG 实例（JSON 格式） | `search.baseURL`，例如 `http://127.0.0.1:8080` |
 
-密钥解析顺序：`search.apiKey` → `OPENCODE_PS_SEARCH_API_KEY` → `BRAVE_API_KEY` → `BING_API_KEY`；`search.apiKey` 支持 `{env:VAR}` 占位符展开。
+密钥解析顺序：`search.apiKey` → `OPENCODE_PS_SEARCH_API_KEY` → `BRAVE_API_KEY` → `BING_API_KEY`；`search.apiKey` 支持 `{env:VAR}` 占位符展开。以上四项都可在 Web 端「设置 → 高级 → 搜索」里配置（密钥框不回显已存值，留空即不修改）。
 
 ```json
 {

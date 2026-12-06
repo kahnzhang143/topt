@@ -278,6 +278,7 @@ async function refreshState() {
     els.version.textContent = info.version || "—";
     els.sessionTitle.textContent = info.session ? (info.session.title || info.session.id) : t("session.untitled");
     els.sessionTitle.title = info.session ? info.session.id : "";
+    if (typeof info.expandDetails === "boolean") { transcript.setExpandDetails(info.expandDetails); }
     sidebar.setData(info);
     if (info.hasLanguage) { setLang(info.language || getLang()); }
     applyI18n(document);

@@ -1450,7 +1450,7 @@ Run-Test 'search: config block is read and the schema exposes provider and count
 
     # Both keys are user visible, and the backend is a constrained choice.
     $schema = @(Get-OcTunableOptionSchema)
-    foreach ($key in @('searchProvider', 'searchMaxResults')) {
+    foreach ($key in @('searchProvider', 'searchMaxResults', 'searchBaseURL', 'searchApiKey')) {
         Assert-Equal 1 @($schema | Where-Object { $_.key -eq $key -and $_.group -eq 'search' }).Count
     }
     $providerEntry = @($schema | Where-Object { $_.key -eq 'searchProvider' })[0]
@@ -1487,6 +1487,46 @@ Run-Test 'search: config block is read and the schema exposes provider and count
     [void](Set-OcTunableOption -Key 'searchMaxResults' -Value 8)
     Assert-Equal 'duckduckgo' ([string]((Get-OcConfig).search.provider))
     Assert-Equal 8 ([int]((Get-OcConfig).search.maxResults))
+
+    # baseURL is a plain string and clears when set to an empty value.
+    Assert-True (Set-OcTunableOption -Key 'searchBaseURL' -Value 'http://127.0.0.1:8080').ok
+    Assert-Equal 'http://127.0.0.1:8080' ([string]((Get-OcConfig).search.baseURL))
+    Assert-True (Set-OcTunableOption -Key 'searchBaseURL' -Value '').ok
+    Assert-True ([string]::IsNullOrEmpty([string]((Get-OcConfig).search.baseURL)))
+
+    # The API key is stored but never handed back to the client.
+    Assert-True (Set-OcTunableOption -Key 'searchApiKey' -Value 'secret-token').ok
+    $values = Get-OcTunableOptionValues
+    Assert-False ($values.ContainsKey('searchApiKey')) 'secret values must not be returned'
+    Assert-True ((Get-OcTunableOptionSecretSet)['searchApiKey'])
+    Assert-Equal 'secret-token' ([string]((Get-OcConfig).search.apiKey))
+    [void](Set-OcTunableOption -Key 'searchApiKey' -Value '')
+    Assert-False ((Get-OcTunableOptionSecretSet)['searchApiKey'])
+}
+
+Run-Test 'options: expandDetails toggles the default card state' {
+    $project = New-OcTestProject 'expand-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    # Collapsed by default, so reasoning and tool cards start closed.
+    Assert-Equal $false ([bool]((Get-OcConfig).ui.expandDetails))
+    $entry = @(Get-OcTunableOptionSchema | Where-Object { $_.key -eq 'expandDetails' })
+    Assert-Equal 1 $entry.Count
+    Assert-Equal 'interface' ([string]$entry[0].group)
+    Assert-Equal $false ([bool]($entry[0].default))
+
+    Assert-True (Set-OcTunableOption -Key 'expandDetails' -Value $true).ok
+    Assert-Equal $true ([bool]((Get-OcConfig).ui.expandDetails))
+    Assert-Equal $true ([bool]((Get-OcTunableOptionValues)['expandDetails']))
+
+    # Strings and 1/0 are coerced like the other booleans.
+    Assert-True (Set-OcTunableOption -Key 'expandDetails' -Value 'false').ok
+    Assert-Equal $false ([bool]((Get-OcConfig).ui.expandDetails))
+    Assert-True (Set-OcTunableOption -Key 'expandDetails' -Value '1').ok
+    Assert-Equal $true ([bool]((Get-OcConfig).ui.expandDetails))
+
+    # Restore for the rest of the suite.
+    [void](Set-OcTunableOption -Key 'expandDetails' -Value $false)
 }
 
 Run-Test 'commands: custom markdown slash command' {

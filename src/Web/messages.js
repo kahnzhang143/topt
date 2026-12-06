@@ -98,6 +98,7 @@ export function createTranscript(options) {
   let emptyEl = document.getElementById("empty");
   let current = null;
   let lastUsage = null;
+  let expandDetails = false;
 
   function nearBottom() {
     if (!container) { return true; }
@@ -256,8 +257,7 @@ export function createTranscript(options) {
     if (!turn.reason) {
       const details = document.createElement("details");
       details.className = "reasoning";
-      // Collapsed by default: reasoning streams in, and a click opens it.
-      details.open = false;
+      details.open = expandDetails;
       const summary = document.createElement("summary");
       summary.innerHTML = iconMarkup("brain", 14) + "<span>" + escapeHtml(t("reasoning.title")) + "</span>";
       const pre = document.createElement("pre");
@@ -275,8 +275,7 @@ export function createTranscript(options) {
     const args = parseArgs(argsRaw);
     const details = document.createElement("details");
     details.className = "tool running";
-    // Collapsed until opened; a failing tool expands itself so the error is visible.
-    details.open = false;
+    details.open = expandDetails;
 
     const summary = document.createElement("summary");
     const icon = document.createElement("span");
@@ -573,6 +572,8 @@ export function createTranscript(options) {
     renderTurns: renderTurns,
     startTextBlock: startTextBlock,
     scrollToBottom: scrollToBottom,
-    isNearBottom: nearBottom
+    isNearBottom: nearBottom,
+    setExpandDetails: function (value) { expandDetails = Boolean(value); },
+    getExpandDetails: function () { return expandDetails; }
   };
 }

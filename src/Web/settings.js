@@ -246,6 +246,7 @@ export function createSettings(options) {
   const GROUP_ORDER = ["runtime", "output", "search", "interface", "memory"];
   let advancedSchema = [];
   let advancedValues = {};
+  let advancedSecretSet = {};
 
   function advancedText(item, kind) {
     const key = "adv." + item.key + "." + kind;
@@ -293,6 +294,24 @@ export function createSettings(options) {
       });
       input.setAttribute("data-adv-type", "enum");
     }
+    else if (item.type === "secret") {
+      input = document.createElement("input");
+      input.type = "password";
+      input.className = "input adv-input adv-text";
+      input.value = "";
+      input.autocomplete = "new-password";
+      // The stored value is never sent to the browser, so indicate its state instead.
+      input.placeholder = advancedSecretSet[item.key] ? t("adv.secretSet") : t("adv.secretUnset");
+      input.setAttribute("data-adv-type", "secret");
+    }
+    else if (item.type === "string") {
+      input = document.createElement("input");
+      input.type = "text";
+      input.className = "input adv-input adv-text";
+      input.value = current === undefined || current === null ? "" : String(current);
+      input.placeholder = item.default === undefined || item.default === null ? "" : String(item.default);
+      input.setAttribute("data-adv-type", "string");
+    }
     else {
       input = document.createElement("input");
       input.type = "number";
@@ -308,9 +327,10 @@ export function createSettings(options) {
     return row;
   }
 
-  function renderAdvanced(schema, values) {
+  function renderAdvanced(schema, values, secretSet) {
     advancedSchema = schema || [];
     advancedValues = values || {};
+    advancedSecretSet = secretSet || {};
     advancedForm.innerHTML = "";
 
     const groups = {};
@@ -337,7 +357,7 @@ export function createSettings(options) {
 
   function loadAdvanced() {
     getJson("/api/options").then(function (info) {
-      renderAdvanced(info.schema || [], info.values || {});
+      renderAdvanced(info.schema || [], info.values || {}, info.secretSet || {});
     }).catch(function () {});
   }
 
@@ -348,12 +368,18 @@ export function createSettings(options) {
       const type = input.getAttribute("data-adv-type");
       if (type === "bool") { values[key] = input.checked; return; }
       if (type === "enum") { values[key] = input.value; return; }
+      if (type === "string") { values[key] = input.value; return; }
+      if (type === "secret") {
+        // Blank means "keep the stored key"; only send it when the user typed one.
+        if (input.value !== "") { values[key] = input.value; }
+        return;
+      }
       if (input.value === "") { return; }
       values[key] = Number(input.value);
     });
     try {
       const result = await postJson("/api/options", { values: values });
-      renderAdvanced(advancedSchema, result.values || values);
+      renderAdvanced(advancedSchema, result.values || advancedValues, result.secretSet || advancedSecretSet);
       services.refreshState();
       services.toast(t("setting.saved"), "success");
     }

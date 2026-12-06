@@ -101,6 +101,7 @@ function Get-OcDefaultConfig {
             showThinking = $true
             animations   = $true
             banner       = $true
+            expandDetails = $false
         }
         options      = @{
             maxSteps            = 40
@@ -786,6 +787,7 @@ function Initialize-OcConfig {
     }
 
     $config.ui.theme = if ($config.ui.theme) { [string]$config.ui.theme } else { 'dark' }
+    $config.ui.expandDetails = ConvertTo-OcBool -Value $config.ui.expandDetails -Default $false
     $config.options.maxSteps = [int]$config.options.maxSteps
     $config.options.requestTimeout = [int]$config.options.requestTimeout
     $config.options.chunkTimeout = [int]$config.options.chunkTimeout
@@ -921,9 +923,12 @@ function Get-OcTunableOptionSchema {
 
         @{ key = 'searchProvider'; path = @('search', 'provider'); group = 'search'; type = 'enum'; options = @('duckduckgo', 'brave', 'bing', 'searxng'); default = 'duckduckgo' },
         @{ key = 'searchMaxResults'; path = @('search', 'maxResults'); group = 'search'; type = 'int'; min = 1; max = 20; step = 1; default = 8 },
+        @{ key = 'searchBaseURL'; path = @('search', 'baseURL'); group = 'search'; type = 'string'; default = '' },
+        @{ key = 'searchApiKey'; path = @('search', 'apiKey'); group = 'search'; type = 'secret'; default = '' },
 
         @{ key = 'showUsage'; path = @('ui', 'showUsage'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'showThinking'; path = @('ui', 'showThinking'); group = 'interface'; type = 'bool'; default = $true },
+        @{ key = 'expandDetails'; path = @('ui', 'expandDetails'); group = 'interface'; type = 'bool'; default = $false },
         @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
 
         @{ key = 'memoryEnabled'; path = @('memory', 'enabled'); group = 'memory'; type = 'bool'; default = $true },
@@ -935,6 +940,10 @@ function Get-OcTunableOptionValues {
     $config = Get-OcConfig
     $values = @{}
     foreach ($entry in @(Get-OcTunableOptionSchema)) {
+        # Secret values are never sent to the client; Get-OcTunableOptionSecretSet
+        # reports only whether something is configured.
+        if ($entry.type -eq 'secret') { continue }
+
         $node = $config
         $missing = $false
         foreach ($segment in $entry.path) {
@@ -948,6 +957,25 @@ function Get-OcTunableOptionValues {
         else { $values[$entry.key] = $node }
     }
     return $values
+}
+
+function Get-OcTunableOptionSecretSet {
+    $config = Get-OcConfig
+    $set = @{}
+    foreach ($entry in @(Get-OcTunableOptionSchema)) {
+        if ($entry.type -ne 'secret') { continue }
+        $node = $config
+        $missing = $false
+        foreach ($segment in $entry.path) {
+            if ($null -eq $node -or -not ($node -is [System.Collections.IDictionary]) -or -not $node.Contains($segment)) {
+                $missing = $true
+                break
+            }
+            $node = $node[$segment]
+        }
+        $set[$entry.key] = (-not $missing -and -not [string]::IsNullOrWhiteSpace([string]$node))
+    }
+    return $set
 }
 
 function Set-OcTunableOption {
@@ -972,6 +1000,10 @@ function Set-OcTunableOption {
             return @{ ok = $false; error = "$Key must be one of: $($allowed -join ', ')" }
         }
         $coerced = $text
+    }
+    elseif ($entry.type -eq 'string' -or $entry.type -eq 'secret') {
+        $text = ([string]$Value).Trim()
+        if ($text) { $coerced = $text } else { $coerced = $null }
     }
     elseif ($entry.type -eq 'int') {
         $number = 0

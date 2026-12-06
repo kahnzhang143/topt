@@ -693,6 +693,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 .adv-label { font-size: 13px; font-weight: 600; }
 .adv-desc { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 .adv-input { width: 120px; flex: none; text-align: right; }
+.adv-text { width: 220px; max-width: 100%; text-align: left; }
 .adv-select { width: 140px; flex: none; }
 .adv-check { width: 18px; height: 18px; flex: none; margin-top: 2px; accent-color: var(--accent); }
 .inline-form { display: flex; gap: 8px; }
