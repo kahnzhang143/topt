@@ -101,6 +101,19 @@ GET  /api/memory|/skills|/mcp   记忆 / Skill / MCP
 
 Web 端的权限行为与 `-Yes` 相同（自动批准），需要严格限制时用 `topt -Web -ReadOnly` 启动。
 
+启动 `-Web` 的终端只打印**人读的状态行**（不再输出原始 JSON 事件），方便随时确认 agent 是否在正常工作；富内容（流式文本、思考、工具卡片、diff）都在浏览器里：
+
+```text
+[09:57:11] >> Run the PowerShell command: Write-Output hello-topt
+[09:57:13] .. thinking
+[09:57:14] == jiyuan/deepseek-flash  tok 3107/56  ctx 0%  1.8s
+[09:57:14] +- bash running  Write-Output hello-topt
+[09:57:14] +- bash ok (396 ms)
+[09:57:15] == turn finished
+```
+
+`-Json`（非交互 JSONL 事件流）不受影响。
+
 首次使用需要配置一个 provider。两种方式：
 
 1. 在 PowerShell 里设置环境变量，然后启动：

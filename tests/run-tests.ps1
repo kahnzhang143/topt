@@ -2113,7 +2113,52 @@ try {
         Assert-Match 'alpha beta' $text
     }
 
-    Run-Test 'agent: -Json emits JSONL events' {
+    Run-Test 'agent: status console mode prints readable lines instead of JSON' {
+    $script:OcStatusPhase = ''
+    Set-OcConsoleEventMode -Mode 'status'
+    Assert-Equal 'status' $script:OcConsoleEventMode
+
+    $lines = @()
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'user'; text = "fix  the`nbug" })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'reasoning'; text = 'x' })
+    # A second reasoning chunk is part of the same phase, so it prints nothing.
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'reasoning'; text = 'y' })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'tool'; name = 'read'; arguments = '{"path":"src/a.ps1","limit":5}' })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'tool_result'; name = 'read'; ok = $true; ms = 42 })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'tool_result'; name = 'bash'; ok = $false; ms = 1500 })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'usage'; model = 'm/x'; input = 1200; output = 40; cacheRead = 800; contextUsed = 5000; contextLimit = 10000; seconds = 3.25 })
+    $lines += [string](Format-OcEventStatus -Event @{ type = 'done' })
+    $text = ($lines -join "`n")
+
+    Assert-Match '>> fix the bug' $text
+    Assert-Match 'thinking' $text
+    Assert-Match '\+- read running\s+src/a\.ps1' $text
+    Assert-Match '\+- read ok \(42 ms\)' $text
+    Assert-Match '\+- bash FAILED \(1500 ms\)' $text
+    Assert-Match 'tok 1200/40' $text
+    Assert-Match 'ctx 50%' $text
+    Assert-Match 'turn finished' $text
+    # The whole point: no raw JSON leaks to the console.
+    Assert-False ($text -match '"type"') 'status mode must not print JSON'
+
+    # Only one line per contiguous reasoning / generating phase.
+    Assert-Equal 1 ([regex]::Matches($text, 'thinking')).Count
+
+    # Errors are surfaced, and the closing line reflects them.
+    $script:OcStatusPhase = ''
+    $errorLine = [string](Format-OcEventStatus -Event @{ type = 'error'; message = "boom`nsecond" })
+    $done = [string](Format-OcEventStatus -Event @{ type = 'done' })
+    Assert-Match 'boom second' $errorLine
+    Assert-Match 'finished with an error' $done
+
+    # JSON remains the default so `-Json` and the tests are unaffected.
+    Set-OcConsoleEventMode -Mode 'json'
+    Assert-Equal 'json' $script:OcConsoleEventMode
+    Set-OcConsoleEventMode -Mode 'nonsense'
+    Assert-Equal 'json' $script:OcConsoleEventMode 'unknown modes are ignored'
+}
+
+Run-Test 'agent: -Json emits JSONL events' {
         $project = New-OcMockProject 'json-project'
         Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
 

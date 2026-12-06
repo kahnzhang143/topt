@@ -531,15 +531,18 @@ function Start-OcWebTurn {
             $script:CurrentAgent = $AgentName
             Set-OcEventSink -Sink ({ param($event) $Queue.Enqueue($event) }.GetNewClosure())
             Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State -Queue $Queue)
+            # The browser owns the rich view; keep the console to one readable status line.
+            Set-OcConsoleEventMode -Mode 'status'
 
             try {
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
             }
             catch {
-                $Queue.Enqueue(@{ type = 'error'; message = [string]$_.Exception.Message; at = (Get-OcNowIso) })
+                Write-OcJsonEvent -Type 'error' -Data @{ message = [string]$_.Exception.Message }
             }
             finally {
-                $Queue.Enqueue(@{ type = 'done'; at = (Get-OcNowIso) })
+                # Through the event channel so the console status line is emitted too.
+                Write-OcJsonEvent -Type 'done'
                 $State.Busy = $false
             }
         }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments)

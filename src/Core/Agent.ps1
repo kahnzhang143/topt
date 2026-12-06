@@ -3,10 +3,104 @@
 $script:AppOptions = $null
 $script:CancelSource = $null
 $script:OcEventSink = $null
+$script:OcConsoleEventMode = 'json'
+$script:OcStatusPhase = ''
 
 function Set-OcEventSink {
     param([scriptblock]$Sink = $null)
     $script:OcEventSink = $Sink
+}
+
+# 'json' keeps the JSONL stream that `-Json` and the tests rely on; 'status' prints
+# a short human line per event instead, which is what `-Web` shows in the console.
+function Set-OcConsoleEventMode {
+    param([string]$Mode)
+    if ($Mode -eq 'status' -or $Mode -eq 'json') { $script:OcConsoleEventMode = $Mode }
+}
+
+function Format-OcEventStatus {
+    param($Event)
+
+    $stamp = (Get-Date).ToString('HH:mm:ss')
+    $type = [string]$Event.type
+
+    switch ($type) {
+        'user' {
+            $text = ([string]$Event.text -replace '\s+', ' ').Trim()
+            if ($text.Length -gt 70) { $text = $text.Substring(0, 70) + '...' }
+            if (-not $text) { $text = '(empty)' }
+            $script:OcStatusPhase = ''
+            return "[$stamp] >> $text"
+        }
+        'reasoning' {
+            if ($script:OcStatusPhase -eq 'thinking') { return '' }
+            $script:OcStatusPhase = 'thinking'
+            return "[$stamp] .. thinking"
+        }
+        'text' {
+            if ($script:OcStatusPhase -eq 'generating') { return '' }
+            $script:OcStatusPhase = 'generating'
+            return "[$stamp] .. generating"
+        }
+        'tool' {
+            $name = [string]$Event.name
+            if (-not $name) { $name = 'tool' }
+            $preview = ''
+            $argsText = [string]$Event.arguments
+            if ($argsText -match '"(?:path|command|query|pattern|url)"\s*:\s*"([^"]{1,60})') { $preview = '  ' + $Matches[1] }
+            $script:OcStatusPhase = 'tool'
+            return "[$stamp] +- $name running$preview"
+        }
+        'tool_result' {
+            $name = [string]$Event.name
+            if (-not $name) { $name = 'tool' }
+            $ok = $true
+            if ($null -ne $Event.ok) { $ok = [bool]$Event.ok }
+            $mark = if ($ok) { 'ok' } else { 'FAILED' }
+            $suffix = ''
+            if ($null -ne $Event.ms) { $suffix = ' (' + [int]$Event.ms + ' ms)' }
+            $script:OcStatusPhase = 'tool-done'
+            return "[$stamp] +- $name $mark$suffix"
+        }
+        'usage' {
+            $parts = @()
+            if ($Event.model) { $parts += [string]$Event.model }
+            if ($null -ne $Event.input -or $null -ne $Event.output) {
+                $parts += ('tok ' + [int]$Event.input + '/' + [int]$Event.output)
+            }
+            if ($Event.cacheRead) { $parts += ('cache ' + [int]$Event.cacheRead) }
+            if ($Event.contextLimit -and $null -ne $Event.contextUsed) {
+                $percent = [Math]::Min(100, [Math]::Round(([double]$Event.contextUsed / [int]$Event.contextLimit) * 100))
+                $parts += ('ctx ' + $percent + '%')
+            }
+            if ($Event.seconds) { $parts += ([Math]::Round([double]$Event.seconds, 1).ToString() + 's') }
+            if (-not $parts.Count) { return '' }
+            return "[$stamp] == " + ($parts -join '  ')
+        }
+        'error' {
+            $message = ([string]$Event.message -replace '\s+', ' ').Trim()
+            $script:OcStatusPhase = 'error'
+            return "[$stamp] !! $message"
+        }
+        'cancelled' {
+            $script:OcStatusPhase = 'cancelled'
+            return "[$stamp] -- cancelled by the user"
+        }
+        'done' {
+            $line = "[$stamp] == turn finished"
+            if ($script:OcStatusPhase -eq 'error') { $line = "[$stamp] == turn finished with an error" }
+            elseif ($script:OcStatusPhase -eq 'cancelled') { $line = "[$stamp] == turn cancelled" }
+            $script:OcStatusPhase = ''
+            return $line
+        }
+        default { return '' }
+    }
+}
+
+function Write-OcEventStatus {
+    param($Event)
+    $line = Format-OcEventStatus -Event $Event
+    if ($line) { [Console]::Out.WriteLine($line) }
 }
 
 function Write-OcJsonEvent {
@@ -26,7 +120,13 @@ function Write-OcJsonEvent {
     if ($script:OcEventSink) {
         try { & $script:OcEventSink $payload } catch { }
     }
-    [Console]::Out.WriteLine((ConvertTo-OcJson -InputObject $payload))
+
+    if ($script:OcConsoleEventMode -eq 'status') {
+        Write-OcEventStatus -Event $payload
+    }
+    else {
+        [Console]::Out.WriteLine((ConvertTo-OcJson -InputObject $payload))
+    }
 }
 
 function Start-OpenCode {
