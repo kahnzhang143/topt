@@ -343,7 +343,7 @@ databricks auth token --profile DEFAULT --output json
 | `patch` | 一次应用多个精确替换，跨文件；全部校验通过后才写入 |
 | `git` | status/diff/log/show/branch/commit；commit 只提交已暂存内容 |
 | `webfetch` | 抓取 HTTP(S) 并转可读文本 |
-| `websearch` | 联网搜索：默认 DuckDuckGo，可切 Brave / Bing / SearXNG |
+| `websearch` | 联网搜索：默认 DuckDuckGo（无需密钥），可切 Brave / Bing / SearXNG，见「联网搜索」 |
 | `lint` | PowerShell 静态检查：优先 PSScriptAnalyzer，缺失时内置语法解析 |
 | `todowrite` / `todoread` | 会话 todo |
 | `task` | 派发只读 `explore` 或 `review` 子代理 |
@@ -411,10 +411,38 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 界面 | `ui.showUsage` | true | 每轮显示模型 / 上下文 / token / 耗时 |
 | 界面 | `ui.showThinking` | true | 实时打印思考过程 |
 | 界面 | `ui.banner` | true | 启动横幅 |
+| 搜索 | `search.provider` | duckduckgo | websearch 默认后端：duckduckgo / brave / bing / searxng |
+| 搜索 | `search.maxResults` | 8 | websearch 默认返回条数（1–20） |
 | 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
 | 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
 
+> `search.apiKey`（Brave/Bing 密钥）与 `search.baseURL`（SearxNG 地址）不在界面里，直接在配置文件或环境变量设置，见下方「联网搜索」。
 > 另有 `options.temperature`、`ui.animations`、`memory.autoExtract` 三个字段存在于默认配置中，但**当前代码没有任何地方读取**，因此未在界面暴露。
+
+### 联网搜索
+
+`websearch` 工具（默认权限 `ask`）支持四个后端，参数 `query` 必填，`count`（1–20，默认取 `search.maxResults`）和 `backend` 可由模型覆盖：
+
+| 后端 | 说明 | 需要的配置 |
+|---|---|---|
+| `duckduckgo`（默认） | 抓取 `html.duckduckgo.com` 的 HTML 结果页并解析；**无需密钥** | 无 |
+| `brave` | Brave Search API | `search.apiKey` 或环境变量 `BRAVE_API_KEY` |
+| `bing` | Bing Web Search API | `search.apiKey` 或环境变量 `BING_API_KEY` |
+| `searxng` | 自建 SearxNG 实例（JSON 格式） | `search.baseURL`，例如 `http://127.0.0.1:8080` |
+
+密钥解析顺序：`search.apiKey` → `OPENCODE_PS_SEARCH_API_KEY` → `BRAVE_API_KEY` → `BING_API_KEY`；`search.apiKey` 支持 `{env:VAR}` 占位符展开。
+
+```json
+{
+  "search": {
+    "provider": "searxng",
+    "baseURL": "http://127.0.0.1:8080",
+    "maxResults": 8
+  }
+}
+```
+
+结果以纯文本编号列表返回（标题 / URL / 摘要）；抓取单个网页用 `webfetch` 工具。
 
 图片输入使用 `@image.png`，会以 base64 图片块发送给模型；OpenAI-compatible 需要模型支持 `image_url`，Anthropic 使用原生 image block。
 

@@ -243,7 +243,7 @@ export function createSettings(options) {
     getJson("/api/mcp").then(function (info) { renderMcp(info.items || []); }).catch(function () {});
   }
 
-  const GROUP_ORDER = ["runtime", "output", "interface", "memory"];
+  const GROUP_ORDER = ["runtime", "output", "search", "interface", "memory"];
   let advancedSchema = [];
   let advancedValues = {};
 
@@ -273,15 +273,28 @@ export function createSettings(options) {
     row.appendChild(main);
 
     const current = advancedValues[item.key];
-    const input = document.createElement("input");
-    input.setAttribute("data-adv-key", item.key);
+    let input;
     if (item.type === "bool") {
+      input = document.createElement("input");
       input.type = "checkbox";
       input.className = "adv-check";
       input.checked = current !== false;
       input.setAttribute("data-adv-type", "bool");
     }
+    else if (item.type === "enum") {
+      input = document.createElement("select");
+      input.className = "select adv-select";
+      (item.options || []).forEach(function (value) {
+        const optionEl = document.createElement("option");
+        optionEl.value = value;
+        optionEl.textContent = value;
+        if (String(current) === String(value)) { optionEl.selected = true; }
+        input.appendChild(optionEl);
+      });
+      input.setAttribute("data-adv-type", "enum");
+    }
     else {
+      input = document.createElement("input");
       input.type = "number";
       input.className = "input adv-input";
       input.value = current === undefined || current === null ? "" : String(current);
@@ -290,6 +303,7 @@ export function createSettings(options) {
       if (item.step !== undefined && item.step !== null) { input.step = String(item.step); }
       input.setAttribute("data-adv-type", "number");
     }
+    input.setAttribute("data-adv-key", item.key);
     row.appendChild(input);
     return row;
   }
@@ -331,7 +345,9 @@ export function createSettings(options) {
     const values = {};
     advancedForm.querySelectorAll("[data-adv-key]").forEach(function (input) {
       const key = input.getAttribute("data-adv-key");
-      if (input.getAttribute("data-adv-type") === "bool") { values[key] = input.checked; return; }
+      const type = input.getAttribute("data-adv-type");
+      if (type === "bool") { values[key] = input.checked; return; }
+      if (type === "enum") { values[key] = input.value; return; }
       if (input.value === "") { return; }
       values[key] = Number(input.value);
     });

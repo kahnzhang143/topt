@@ -707,6 +707,7 @@ function Import-OcOpenCodeConfig {
     if ($Raw.options -is [System.Collections.IDictionary]) { $mapped.options = $Raw.options }
     if ($Raw.memory -is [System.Collections.IDictionary]) { $mapped.memory = $Raw.memory }
     if ($Raw.security -is [System.Collections.IDictionary]) { $mapped.security = $Raw.security }
+    if ($Raw.search -is [System.Collections.IDictionary]) { $mapped.search = $Raw.search }
 
     return $mapped
 }
@@ -797,6 +798,14 @@ function Initialize-OcConfig {
     $config.options.maxToolOutputCeiling = [int]$config.options.maxToolOutputCeiling
     if ($null -eq $config.options.maxReadLines) { $config.options.maxReadLines = 2000 }
     $config.options.maxReadLines = [Math]::Max(0, [int]$config.options.maxReadLines)
+
+    # Search backend selection and result count come from the search block, which is
+    # also user visible in the web UI's Advanced tab.
+    if ($config.search -is [System.Collections.IDictionary]) {
+        if ($config.search.provider) { $config.search.provider = ([string]$config.search.provider).ToLowerInvariant() }
+        if ($null -eq $config.search.maxResults) { $config.search.maxResults = 8 }
+        $config.search.maxResults = [int]$config.search.maxResults
+    }
 
     $script:Config = $config
     $script:ProjectRoot = $projectRoot
@@ -910,6 +919,9 @@ function Get-OcTunableOptionSchema {
         @{ key = 'undo'; path = @('options', 'undo'); group = 'output'; type = 'bool'; default = $true },
         @{ key = 'autoLint'; path = @('options', 'autoLint'); group = 'output'; type = 'bool'; default = $true },
 
+        @{ key = 'searchProvider'; path = @('search', 'provider'); group = 'search'; type = 'enum'; options = @('duckduckgo', 'brave', 'bing', 'searxng'); default = 'duckduckgo' },
+        @{ key = 'searchMaxResults'; path = @('search', 'maxResults'); group = 'search'; type = 'int'; min = 1; max = 20; step = 1; default = 8 },
+
         @{ key = 'showUsage'; path = @('ui', 'showUsage'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'showThinking'; path = @('ui', 'showThinking'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
@@ -953,6 +965,14 @@ function Set-OcTunableOption {
     if ($entry.type -eq 'bool') {
         $coerced = ConvertTo-OcBool -Value $Value -Default ([bool]$entry.default)
     }
+    elseif ($entry.type -eq 'enum') {
+        $text = ([string]$Value).Trim().ToLowerInvariant()
+        $allowed = @($entry.options)
+        if ($allowed -notcontains $text) {
+            return @{ ok = $false; error = "$Key must be one of: $($allowed -join ', ')" }
+        }
+        $coerced = $text
+    }
     elseif ($entry.type -eq 'int') {
         $number = 0
         if (-not [int]::TryParse([string]$Value, [ref]$number)) {
@@ -971,7 +991,7 @@ function Set-OcTunableOption {
         return @{ ok = $false; error = "Unsupported option type for $Key" }
     }
 
-    if ($entry.type -ne 'bool') {
+    if ($entry.type -eq 'int' -or $entry.type -eq 'float') {
         if ($null -ne $entry.min -and $coerced -lt [double]$entry.min) {
             return @{ ok = $false; error = "$Key must be at least $($entry.min)" }
         }

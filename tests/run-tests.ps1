@@ -1382,8 +1382,7 @@ Run-Test 'read: default page size follows options.maxReadLines' {
     Assert-False ($out -match '\| line 4') 'explicit limit must be honoured'
 }
 
-Run-Test 'options: tunable schema validates and persists' {
-    $project = New-OcTestProject 'tunable-project'
+Run-Test 'options: tunable schema validates and persists' {    $project = New-OcTestProject 'tunable-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
 
     $schema = @(Get-OcTunableOptionSchema)
@@ -1432,6 +1431,62 @@ Run-Test 'options: tunable schema validates and persists' {
     [void](Set-OcTunableOption -Key 'showThinking' -Value $true)
     Assert-Equal 40 ([int]((Get-OcConfig).options.maxSteps))
     Assert-Equal 100000 ([int]((Get-OcConfig).options.maxToolOutputCeiling))
+}
+
+Run-Test 'search: config block is read and the schema exposes provider and count' {
+    $project = New-OcTestProject 'search-project'
+    $config = @{
+        model  = 'mock/mock-tools'
+        search = @{ provider = 'SearxNG'; baseURL = 'http://127.0.0.1:8080'; maxResults = 3 }
+    }
+    Write-OcTextFile -Path (Join-Path $project 'opencode.json') -Text ($config | ConvertTo-Json -Depth 8)
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    # This is the regression: the search block used to be dropped by the mapper.
+    $search = (Get-OcConfig).search
+    Assert-Equal 'searxng' ([string]$search.provider)
+    Assert-Equal 'http://127.0.0.1:8080' ([string]$search.baseURL)
+    Assert-Equal 3 ([int]$search.maxResults)
+
+    # Both keys are user visible, and the backend is a constrained choice.
+    $schema = @(Get-OcTunableOptionSchema)
+    foreach ($key in @('searchProvider', 'searchMaxResults')) {
+        Assert-Equal 1 @($schema | Where-Object { $_.key -eq $key -and $_.group -eq 'search' }).Count
+    }
+    $providerEntry = @($schema | Where-Object { $_.key -eq 'searchProvider' })[0]
+    Assert-Equal 'enum' ([string]$providerEntry.type)
+    Assert-True (@($providerEntry.options) -contains 'duckduckgo')
+
+    $values = Get-OcTunableOptionValues
+    Assert-Equal 'searxng' ([string]($values['searchProvider']))
+    Assert-Equal 3 ([int]($values['searchMaxResults']))
+
+    # The provider is validated against the known backends and lowercased.
+    Assert-True (Set-OcTunableOption -Key 'searchProvider' -Value 'Brave').ok
+    Assert-Equal 'brave' ([string]((Get-OcConfig).search.provider))
+    $bad = Set-OcTunableOption -Key 'searchProvider' -Value 'google'
+    Assert-False $bad.ok
+    Assert-Match 'must be one of' ([string]$bad.error)
+    Assert-Equal 'brave' ([string]((Get-OcConfig).search.provider))
+
+    # The count keeps its range.
+    Assert-True (Set-OcTunableOption -Key 'searchMaxResults' -Value 5).ok
+    Assert-Equal 5 ([int]((Get-OcConfig).search.maxResults))
+    Assert-False (Set-OcTunableOption -Key 'searchMaxResults' -Value 99).ok
+    Assert-Equal 5 ([int]((Get-OcConfig).search.maxResults))
+
+    # Both land in the (isolated) user config, so a later session keeps them.
+    # A bare project has no search block, so the user config must supply it.
+    $bare = New-OcTestProject 'search-bare-project'
+    [void](Initialize-OcConfig -Options @{ Project = $bare; Config = $null; Model = $null; Agent = $null })
+    Assert-Equal 'brave' ([string]((Get-OcConfig).search.provider))
+    Assert-Equal 5 ([int]((Get-OcConfig).search.maxResults))
+
+    # Restore, because this user config is shared by the rest of the suite.
+    [void](Set-OcTunableOption -Key 'searchProvider' -Value 'duckduckgo')
+    [void](Set-OcTunableOption -Key 'searchMaxResults' -Value 8)
+    Assert-Equal 'duckduckgo' ([string]((Get-OcConfig).search.provider))
+    Assert-Equal 8 ([int]((Get-OcConfig).search.maxResults))
 }
 
 Run-Test 'commands: custom markdown slash command' {
