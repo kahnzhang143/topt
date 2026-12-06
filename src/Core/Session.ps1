@@ -236,6 +236,195 @@ function Update-OcSessionTitle {
     if ($clean) { $session.title = $clean }
 }
 
+function New-OcMarkdownFence {
+    # A fence longer than any fence inside the text: a message that itself contains a
+    # code block must not be able to close the fence and swallow the rest of the file.
+    param([string]$Text)
+
+    $longest = 3
+    foreach ($match in [regex]::Matches([string]$Text, '(`{3,}|~{3,})')) {
+        if ($match.Value.Length -ge $longest) { $longest = $match.Value.Length + 1 }
+    }
+    return ((New-Object string ([char]96, $longest)))
+}
+
+function Test-OcMarkdownUnbalancedFence {
+    # True when the text leaves a code block open: everything the export writes next
+    # would land inside that block, so such a message gets fenced instead.
+    param([string]$Text)
+
+    $count = 0
+    foreach ($line in @([string]$Text -split "`n")) {
+        if ($line -match '^\s*(`{3,}|~{3,})') { $count++ }
+    }
+    return (($count % 2) -ne 0)
+}
+
+function Get-OcSessionExportPath {
+    # The export lands inside the workspace (not in the data directory) so a following
+    # session can simply read it.
+    param([string]$ProjectRoot, [string]$Id = '')
+
+    if (-not $ProjectRoot) { $ProjectRoot = Get-OcProjectRoot }
+    if (-not $Id) {
+        $session = $script:Session
+        if ($session) { $Id = [string]$session.id }
+    }
+    $name = 'session-' + $Id + '.md'
+    return (Join-Path $ProjectRoot $name)
+}
+
+function Get-OcSessionExportMarkdown {
+    # Renders a whole session as one self contained Markdown document: every user
+    # request, every model reply, the model's thinking and the tool calls with their
+    # results, in the order they happened. It is meant to be handed to the next session
+    # as context, so nothing is summarized away here.
+    param(
+        $Session,
+        [int]$ToolResultLimit = 1200,
+        [int]$ThinkingLimit = 4000
+    )
+
+    if ($null -eq $Session) { return '' }
+    $messages = @($Session.messages)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $projectRoot = ''
+    try { $projectRoot = Get-OcProjectRoot } catch { $projectRoot = [string]$Session.cwd }
+
+    $lines.Add('# ' + [string]$Session.title)
+    $lines.Add('')
+    $lines.Add('- Workspace: `' + $projectRoot + '`')
+    $lines.Add('- Model: `' + [string]$Session.model + '`')
+    $lines.Add('- Agent: `' + [string]$Session.agent + '`')
+    $lines.Add('- Session: `' + [string]$Session.id + '`')
+    $lines.Add('- Exported: ' + (Get-OcNowIso))
+    $lines.Add('')
+    $lines.Add('This is one conversation, in order: what the user asked, what the model answered, what it was thinking and which tools it ran. To continue the work, start a new session in this workspace and ask the model to read this file (for example `read ' + (Split-Path -Leaf (Get-OcSessionExportPath -ProjectRoot $projectRoot -Id ([string]$Session.id))) + '`, or mention it as `@<that file>`), or add it to `AGENTS.md`.')
+    $lines.Add('')
+    $lines.Add('---')
+    $lines.Add('')
+
+    $turn = 0
+    foreach ($message in $messages) {
+        if ($null -eq $message) { continue }
+        $role = [string]$message.role
+        if ($role -eq 'system') { continue }
+
+        if ($role -eq 'user') {
+            $turn++
+            $body = [string]$message.display
+            if (-not $body) { $body = [string]$message.content }
+            $lines.Add('## Turn ' + $turn + ' - user')
+            $lines.Add('')
+            if (Test-OcMarkdownUnbalancedFence -Text $body) {
+                $fence = New-OcMarkdownFence -Text $body
+                $lines.Add($fence + 'text')
+                $lines.Add($body)
+                $lines.Add($fence)
+            }
+            else {
+                foreach ($bodyLine in @($body -split "`n")) { $lines.Add($bodyLine.TrimEnd()) }
+            }
+            $attachments = @($message.attachments)
+            if ($attachments.Count -gt 0) {
+                $lines.Add('')
+                $lines.Add('_[{0} image attachment(s) are not part of this text export.]_' -f $attachments.Count)
+            }
+            $lines.Add('')
+            continue
+        }
+
+        if ($role -eq 'tool') {
+            $name = [string]$message.name
+            if (-not $name) { $name = 'tool' }
+            $text = Limit-OcText -Text ([string]$message.content) -MaxLength $ToolResultLimit -MaxLines 60
+            $lines.Add('')
+            $lines.Add('- result from `' + $name + '`:')
+            $lines.Add('')
+            $fence = New-OcMarkdownFence -Text $text
+            $lines.Add('  ' + $fence + 'text')
+            foreach ($resultLine in @($text -split "`n")) { $lines.Add('  ' + $resultLine.TrimEnd()) }
+            $lines.Add('  ' + $fence)
+            $lines.Add('')
+            continue
+        }
+
+        if ($role -ne 'assistant') { continue }
+
+        if ($turn -eq 0) {
+            $turn = 1
+            $lines.Add('## Turn 1 - assistant (before the first request)')
+            $lines.Add('')
+        }
+
+        $text = [string]$message.content
+        if ($text) {
+            if (Test-OcMarkdownUnbalancedFence -Text $text) {
+                $fence = New-OcMarkdownFence -Text $text
+                $lines.Add($fence + 'text')
+                $lines.Add($text)
+                $lines.Add($fence)
+            }
+            else {
+                foreach ($textLine in @($text -split "`n")) { $lines.Add($textLine.TrimEnd()) }
+            }
+            if ([bool]$message.cancelled) { $lines.Add(''); $lines.Add('_[the user stopped this reply after the text above.]_') }
+            $lines.Add('')
+        }
+
+        $thinking = [string]$message.reasoning
+        if ($thinking) {
+            $lines.Add('### Thinking')
+            $lines.Add('')
+            $fence = New-OcMarkdownFence -Text $thinking
+            $lines.Add($fence + 'text')
+            foreach ($thinkingLine in @((Limit-OcText -Text $thinking -MaxLength $ThinkingLimit -MaxLines 200) -split "`n")) {
+                $lines.Add($thinkingLine.TrimEnd())
+            }
+            $lines.Add($fence)
+            $lines.Add('')
+        }
+
+        $calls = @($message.tool_calls)
+        if ($calls.Count -gt 0) {
+            $lines.Add('### Tool calls')
+            $lines.Add('')
+            foreach ($call in $calls) {
+                if ($null -eq $call) { continue }
+                $callName = [string]$call.function.name
+                if (-not $callName) { $callName = [string]$call.name }
+                $arguments = [string]$call.function.arguments
+                if (-not $arguments) { $arguments = [string]$call.arguments }
+                $arguments = ($arguments -replace '\s+', ' ').Trim()
+                if ($arguments.Length -gt 400) { $arguments = $arguments.Substring(0, 400) + '...' }
+                $lines.Add('- `' + $callName + '` `' + $arguments + '`')
+            }
+            $lines.Add('')
+        }
+    }
+
+    if ($turn -eq 0) { $lines.Add('_(no messages in this session yet)_') }
+    return ($lines -join "`n")
+}
+
+function Export-OcSessionMarkdown {
+    # Writes the session document into the workspace and returns the path.
+    param($Session, [string]$Path = '')
+
+    $session = $Session
+    if ($null -eq $session) { $session = $script:Session }
+    if ($null -eq $session) { throw 'No session is active.' }
+
+    if (-not $Path) { $Path = Get-OcSessionExportPath -Id ([string]$session.id) }
+    $markdown = Get-OcSessionExportMarkdown -Session $session
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    }
+    Write-OcTextFile -Path $Path -Text ($markdown + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+    return $Path
+}
+
 function Add-OcSessionUsage {
     param([int]$InputTokens, [int]$OutputTokens, [int]$CacheReadTokens = 0, [int]$CacheWriteTokens = 0)
 

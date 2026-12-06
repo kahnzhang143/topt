@@ -127,6 +127,18 @@ function Handle-OpenAiChat {
             }
             catch { }
         }
+        elseif ($model -eq 'mock-reasoning') {
+            # A model that streams its thinking first: the session must keep it so the
+            # export can show it again.
+            foreach ($chunk in @('Let', ' me', ' think.')) {
+                Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ reasoning_content = $chunk }; finish_reason = $null }) }
+            }
+            foreach ($chunk in @('Answer', ' ready', '.')) {
+                Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ content = $chunk }; finish_reason = $null }) }
+            }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'stop' }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 5 } }
+        }
         elseif ($model -eq 'mock-tools' -and $hasTools -and -not $hasToolResult) {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_mock_1'; type = 'function'; function = @{ name = 'read'; arguments = '{"path":"' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ tool_calls = @(@{ index = 0; function = @{ arguments = 'note.txt"}' } }) }; finish_reason = $null }) }

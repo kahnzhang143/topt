@@ -433,6 +433,9 @@ function Invoke-OcAgentTurn {
     $spinnerEnabled = (-not $Quiet -and -not $Json -and (Test-OcSpinnerTerminal))
 
     $partialText = New-Object System.Text.StringBuilder
+    # Thinking chunks are kept too: the session export has to show what the model was
+    # thinking, and the provider only streams it.
+    $partialThinking = New-Object System.Text.StringBuilder
     $cancelSource = New-Object System.Threading.CancellationTokenSource
 
     try {
@@ -444,6 +447,7 @@ function Invoke-OcAgentTurn {
             $session.messages = $history
             Save-OcSession
             [void]$partialText.Clear()
+            [void]$partialThinking.Clear()
 
             $onDelta = {
                 param($chunk)
@@ -465,6 +469,7 @@ function Invoke-OcAgentTurn {
             $onReasoning = {
                 param($chunk)
                 Stop-OcSpinner -Spinner $waitSpinner
+                [void]$partialThinking.Append($chunk)
                 if ($Json) {
                     Write-OcJsonEvent -Type 'reasoning' -Data @{ text = $chunk }
                 }
@@ -528,6 +533,8 @@ function Invoke-OcAgentTurn {
                                 cancelled  = $true
                                 at         = Get-OcNowIso
                             }
+                            $partialReasoning = $partialThinking.ToString()
+                            if ($partialReasoning) { $message.reasoning = $partialReasoning }
                             Add-OcSessionMessage -Message $message | Out-Null
                             Save-OcSession
                         }
@@ -554,6 +561,9 @@ function Invoke-OcAgentTurn {
                 tool_calls = @($response.toolCalls)
                 at         = Get-OcNowIso
             }
+            # Keep the thinking with the message: the export is the only place where the
+            # user can read it again (it is streamed, never stored by the provider).
+            if ($response.reasoning) { $assistantMessage.reasoning = [string]$response.reasoning }
             $messages += $assistantMessage
             Add-OcSessionMessage -Message $assistantMessage | Out-Null
             Add-OcSessionUsage -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) `

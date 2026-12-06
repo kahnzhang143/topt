@@ -116,7 +116,7 @@
   "Usage: /skill <name>": "用法：/skill <名称>",
   "Usage: /remember <text>": "用法：/remember <文本>",
   "Saved ": "已保存 ",
-  "Exported to ": "已导出到 ",
+  "Exported to {0}": "已导出到 {0}（下一个会话可直接读取）",
   "Created ": "已创建 ",
   "Nothing to remove at ": "没有可删除的内容：",
   "Restarted MCP ": "已重启 MCP ",

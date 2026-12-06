@@ -334,7 +334,7 @@ databricks auth token --profile DEFAULT --output json
 | `/status` | 配置、模型、会话、token、工具数量 |
 | `/output [chars] [lines] [readLines]` | 查看/设置工具输出与 read 上限，`0` = 不限制 |
 | `/init` | 生成 `AGENTS.md` 模板 |
-| `/export` | 导出会话 Markdown |
+| `/export` | 导出会话到**工作区**：`session-<id>.md`（用户输入 + 模型回复 + 思考 + 工具调用结果），下一个会话可直接读取 |
 | `/paste` | 多行输入，单独一行 `.` 结束 |
 | `/theme dark\|light` | 主题 |
 | `/language en\|zh` | 切换界面语言（默认英文），写入用户配置 |
@@ -539,6 +539,23 @@ CLI 开关：
 
 `bash` 对文件的副作用无法撤销，请用 git 或自行备份。
 
+## 导出会话
+
+`/export`（或 Web 端 **设置 → 关于 → 导出会话**）会把当前会话写成一个 Markdown 文件，**直接放在工作区根目录**，文件名 `session-<会话ID>.md`（例如 `session-20261206-140438-6247.md`），Web 端会在对话里显示相对路径并弹出「已导出到 …」。
+
+文件内容是一段完整、按时间顺序的对话，不做事后摘要：
+
+- 每个用户请求（使用你输入的原文，`@file` 展开后的内容不会重复塞进去）
+- 模型的每次回复（含被 Ctrl+C 中断的片段）
+- 模型的思考过程（`reasoning`，现在会随消息一起存入会话，导出时放在 `### Thinking` 下）
+- 每次工具调用及其结果（结果截断到 1200 字符，思考截断到 4000 字符）
+
+正因为是完整对话，它可以**直接交给下一个会话当上下文**：在新会话里说「读取 `session-xxx.md`」或用 `@session-xxx.md` 附加，也可以把它加进 `AGENTS.md`。文件本身的开头也写了这句用法提示。
+
+代码块围栏按内容自适应（内容里有 ```` ``` ```` 就用更长的围栏，见 `New-OcMarkdownFence`），并且会检测未闭合的围栏——否则一条被中断的消息会把后面的内容全吞进代码块里。
+
+文件写在工作区根目录，所以 `git status` 会看到它；不想提交就把它加进 `.gitignore`（或提交它，当作这次会话的记录）。
+
 ## 子代理
 
 主 agent 可以调用 `task` 派发只读子代理，或用 `tasks` 并行运行多个子代理：
@@ -728,7 +745,6 @@ docs/superpowers/           设计规格与实现计划
   memory\global.json
   skills\
   plugins\
-  exports\
   logs\
 ```
 

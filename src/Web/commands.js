@@ -131,18 +131,6 @@ export function createPalette(element) {
 
 /* ---------------- dispatcher ---------------- */
 
-function downloadMarkdown(title, markdown) {
-  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = (String(title || "session").replace(/[\\/:*?"<>|]/g, "_")) + ".md";
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-}
-
 export function createDispatcher(services) {
   return async function dispatch(line) {
     const trimmed = String(line || "").trim();
@@ -255,7 +243,10 @@ export function createDispatcher(services) {
       try {
         const result = await postJson("/api/command", { name: name, args: args });
         services.showNotice(result.markdown || "", result.kind || "info");
-        if (name === "/export" && result.markdown) { downloadMarkdown(result.title, result.markdown); }
+        if (name === "/export" && result.path) {
+          // The file is written into the workspace; tell the user where.
+          services.toast(t("toast.exported", result.path), "success");
+        }
         services.refreshState();
       } catch (err) {
         services.toast(err.message || t("toast.requestFailed"), "error");

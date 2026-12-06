@@ -445,6 +445,81 @@ Run-Test 'session: legacy object compaction field is repaired on load' {
     Assert-Equal 2 @($reloaded.compactions).Count
 }
 
+Run-Test 'session: the export is a whole transcript in the workspace' {
+    $project = New-OcTestProject 'export-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+    $session.title = 'Fix the parser'
+
+    Add-OcSessionMessage -Message @{
+        role        = 'user'
+        content     = 'WIRE-ONLY-EXPANDED-FILE-CONTENT'
+        display     = 'run the tests'
+        attachments = @()
+        at          = Get-OcNowIso
+    } | Out-Null
+    Add-OcSessionMessage -Message @{
+        role       = 'assistant'
+        content    = 'Running them now.'
+        reasoning  = 'I should run the test suite first.'
+        tool_calls = @(@{ id = 'call-1'; function = @{ name = 'bash'; arguments = '{"command":"npm test"}' } })
+        at         = Get-OcNowIso
+    } | Out-Null
+    Add-OcSessionMessage -Message @{
+        role         = 'tool'
+        tool_call_id = 'call-1'
+        name         = 'bash'
+        content      = "all tests passed`nsecond line"
+        at           = Get-OcNowIso
+    } | Out-Null
+
+    $markdown = Get-OcSessionExportMarkdown -Session $session
+    Assert-Match 'Fix the parser' $markdown
+    Assert-Match 'run the tests' $markdown
+    Assert-Match 'Running them now' $markdown
+    Assert-Match 'I should run the test suite first' $markdown
+    Assert-Match 'npm test' $markdown
+    Assert-Match 'all tests passed' $markdown
+    Assert-Match 'Turn 1' $markdown
+    # The expanded @file content stays out: it is already on disk and would bloat the file.
+    Assert-False ($markdown -match 'WIRE-ONLY-EXPANDED-FILE-CONTENT')
+
+    $path = Export-OcSessionMarkdown -Session $session
+    Assert-Equal (Join-Path $project ('session-' + $session.id + '.md')) $path 'the export has to land in the workspace'
+    Assert-True (Test-Path -LiteralPath $path)
+    $written = [System.IO.File]::ReadAllText($path)
+    Assert-Match 'Running them now' $written
+    Assert-Match 'I should run the test suite first' $written
+    Assert-Match 'read ' $written 'the header must tell the next session how to read it back'
+}
+
+Run-Test 'session: an unclosed code fence cannot swallow the rest' {
+    $project = New-OcTestProject 'export-fence-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+
+    $fence = ([string][char]96 * 3)
+    Add-OcSessionMessage -Message @{
+        role    = 'user'
+        content = 'start'
+        display = ('look at this:' + "`n" + $fence + 'ps1' + "`n" + '$a = 1')
+        at      = Get-OcNowIso
+    } | Out-Null
+    Add-OcSessionMessage -Message @{ role = 'user'; content = 'later request'; display = 'later request'; at = Get-OcNowIso } | Out-Null
+
+    $markdown = Get-OcSessionExportMarkdown -Session $session
+    # The unfinished block is wrapped in a longer fence, so the next turn stays readable.
+    Assert-True (Test-OcMarkdownUnbalancedFence -Text ('look at this:' + "`n" + $fence + 'ps1' + "`n" + '$a = 1'))
+    Assert-Match ([string][char]96 * 4) $markdown
+    Assert-Match 'later request' $markdown
+    Assert-Match 'Turn 2' $markdown
+
+    $balanced = 'code' + "`n" + $fence + 'js' + "`n" + 'x = 1' + "`n" + $fence
+    Assert-False (Test-OcMarkdownUnbalancedFence -Text $balanced)
+}
+
 Run-Test 'permission: rules, plan agent and read-only' {
     $project = New-OcTestProject 'permission-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -3142,6 +3217,52 @@ try {
         Assert-Match 'alpha beta' $text
     }
 
+    Run-Test 'agent: the model thinking is kept in the session and exported' {
+        $project = New-OcMockProject 'reasoning-project'
+        # Declared here (not in the shared fixture) so the other tests keep their model
+        # list and its indexes.
+        $configPath = Join-Path $project 'opencode.json'
+        $raw = Read-OcJsonFile -Path $configPath
+        $raw.providers['mock'].models['mock-reasoning'] = @{ name = 'Mock Reasoning'; context = 32000; output = 4096; tools = $true; reasoning = $true }
+        Write-OcTextFile -Path $configPath -Text (ConvertTo-OcJson -InputObject $raw -Pretty)
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+        $stdout = Join-Path $env:OPENCODE_PS_HOME 'reasoning-stdout.txt'
+        $stderr = Join-Path $env:OPENCODE_PS_HOME 'reasoning-stderr.txt'
+        $entry = Join-Path $root 'True_Opencode_Powershell_Terminal.ps1'
+        $process = Start-Process -FilePath 'powershell' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $entry,
+            '-Run', 'say hi',
+            '-Project', $project,
+            '-Model', 'mock/mock-reasoning',
+            '-Yes', '-NoColor'
+        ) -WorkingDirectory $project -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+
+        $errorText = ''
+        if (Test-Path -LiteralPath $stderr) { $errorText = [System.IO.File]::ReadAllText($stderr) }
+        Assert-Equal 0 $process.ExitCode ("run failed: " + $errorText)
+
+        # The provider only streams the thinking, so the session has to keep it or the
+        # export could never show it again.
+        $sessionDir = Join-Path (Get-OcProjectDataDir -ProjectRoot $project) 'sessions'
+        $files = @(Get-ChildItem -LiteralPath $sessionDir -Filter *.json -ErrorAction SilentlyContinue)
+        Assert-True ($files.Count -ge 1) 'expected a saved session'
+        $session = Open-OcSessionFile -Path (@($files | Sort-Object LastWriteTime -Descending)[0].FullName)
+        $assistant = @($session.messages | Where-Object { $_.role -eq 'assistant' })[-1]
+        Assert-Match 'Let me think' ([string]$assistant.reasoning)
+        Assert-Match 'Answer ready' ([string]$assistant.content)
+
+        $markdown = Get-OcSessionExportMarkdown -Session $session
+        Assert-Match 'Thinking' $markdown
+        Assert-Match 'Let me think' $markdown
+        Assert-Match 'Answer ready' $markdown
+
+        $path = Export-OcSessionMarkdown -Session $session -Path (Join-Path $project 'thinking-export.md')
+        Assert-True (Test-Path -LiteralPath $path)
+        Assert-Match 'Let me think' ([System.IO.File]::ReadAllText($path))
+    }
+
     Run-Test 'agent: status console mode prints readable lines instead of JSON' {
     $script:OcStatusPhase = ''
     Set-OcConsoleEventMode -Mode 'status'
@@ -3223,7 +3344,7 @@ Run-Test 'agent: -Json emits JSONL events' {
         $inputFile = Join-Path $env:OPENCODE_PS_HOME 'repl-input.txt'
         $stdout = Join-Path $env:OPENCODE_PS_HOME 'repl-stdout.txt'
         $stderr = Join-Path $env:OPENCODE_PS_HOME 'repl-stderr.txt'
-        [System.IO.File]::WriteAllText($inputFile, "/status`n/exit`n", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($inputFile, "/status`n/export`n/exit`n", (New-Object System.Text.UTF8Encoding($false)))
 
         $oldNoReadline = $env:OPENCODE_PS_NO_PSREADLINE
         $env:OPENCODE_PS_NO_PSREADLINE = '1'
@@ -3249,6 +3370,13 @@ Run-Test 'agent: -Json emits JSONL events' {
         Assert-Equal 0 $exitCode ("repl failed: " + $errorText)
         Assert-Match 'Status' $text
         Assert-Match 'mock/mock-tools' $text
+
+        # /export writes the transcript into the workspace, not into the data directory.
+        $exported = @(Get-ChildItem -LiteralPath $project -Filter 'session-*.md' -ErrorAction SilentlyContinue)
+        Assert-Equal 1 $exported.Count 'expected exactly one session markdown inside the workspace'
+        Assert-Match 'session-' $text
+        $markdown = [System.IO.File]::ReadAllText($exported[0].FullName)
+        Assert-Match 'no messages in this session yet' $markdown
     }
 }
 finally {

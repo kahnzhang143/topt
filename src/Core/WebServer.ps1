@@ -576,26 +576,30 @@ function Get-OcWebExport {
     $session = $script:Session
     if (-not $session) { return @{ ok = $false; error = 'No session is active.' } }
 
-    $lines = @()
-    $lines += '# ' + [string]$session.title
-    $lines += ''
-    $lines += 'Model: ' + [string]$session.model
-    $lines += 'Session: ' + [string]$session.id
-    $lines += ''
-    foreach ($message in @($session.messages)) {
-        if ([string]$message.role -eq 'system') { continue }
-        $lines += '## ' + [string]$message.role
-        $lines += ''
-        if ($message.content) { $lines += [string]$message.content }
-        if ($message.tool_calls) {
-            $lines += ''
-            $lines += '```json'
-            $lines += (ConvertTo-OcJson -InputObject $message.tool_calls -Pretty)
-            $lines += '```'
-        }
-        $lines += ''
+    # The file is written into the workspace (not the data directory) so the next
+    # session can read it back in; the notice tells the page where it landed.
+    try {
+        $path = Export-OcSessionMarkdown -Session $session
     }
-    return @{ ok = $true; kind = 'markdown'; title = [string]$session.title; markdown = ($lines -join "`n") }
+    catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    }
+
+    $relative = $path
+    try {
+        if (Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot)) { $relative = ConvertTo-OcRelativePath -Path $path }
+    }
+    catch { }
+
+    $notice = @('### Exported', '', '`' + $relative + '`', '', 'Start a new session in this workspace and ask it to read that file to continue where this one stopped.') -join "`n"
+    return @{
+        ok       = $true
+        kind     = 'markdown'
+        title    = [string]$session.title
+        path     = $relative
+        fullPath = $path
+        markdown = $notice
+    }
 }
 
 function Invoke-OcWebCommand {

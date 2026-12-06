@@ -673,26 +673,11 @@ Describe what this project does and where the important code lives.
             $result.Handled = $true
         }
         '/export' {
+            # The transcript goes into the workspace itself, so the next session can
+            # simply read it back in (thinking, replies and tool results included).
             try {
-                $exportDir = Join-Path (Get-OcDataDir) 'exports'
-                if (-not (Test-Path -LiteralPath $exportDir)) { New-Item -ItemType Directory -Force -Path $exportDir | Out-Null }
-                $path = Join-Path $exportDir ($script:Session.id + '.md')
-                $lines = @("# " + $script:Session.title, '', "Model: $($script:Session.model)", "Session: $($script:Session.id)", '')
-                foreach ($message in @($script:Session.messages)) {
-                    if ($message.role -eq 'system') { continue }
-                    $lines += "## $($message.role)"
-                    $lines += ''
-                    if ($message.content) { $lines += [string]$message.content }
-                    if ($message.tool_calls) {
-                        $lines += ''
-                        $lines += '```json'
-                        $lines += (ConvertTo-OcJson -InputObject $message.tool_calls -Pretty)
-                        $lines += '```'
-                    }
-                    $lines += ''
-                }
-                Write-OcTextFile -Path $path -Text ($lines -join [Environment]::NewLine)
-                Write-OcSuccess "Exported to $path"
+                $path = Export-OcSessionMarkdown
+                Write-OcSuccess (Get-OcText 'Exported to {0}' @($path))
             }
             catch {
                 Write-OcError $_.Exception.Message

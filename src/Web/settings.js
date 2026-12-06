@@ -445,7 +445,7 @@ export function createSettings(options) {
     exportBtn.addEventListener("click", function () {
       postJson("/api/command", { name: "export", args: "" }).then(function (result) {
         services.showNotice(result.markdown || "", "info");
-        services.toast(t("toast.exported"), "success");
+        services.toast(t("toast.exported", result.path || ""), "success");
       }).catch(function (err) { services.toast(err.message || t("toast.requestFailed"), "error"); });
     });
   }
