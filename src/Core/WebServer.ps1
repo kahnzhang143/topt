@@ -116,36 +116,85 @@ function Get-OcWebLanguageExplicit {
     }
 }
 
+function Get-OcWebAllowedHosts {
+    # Loopback is always allowed. Anything else (a machine name, a LAN address) has to
+    # be opted into through ui.webAllowedHosts, because only loopback requests are
+    # guaranteed to come from this machine - the whole point of the origin checks.
+    param($State = $null)
+
+    $hosts = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @('127.0.0.1', 'localhost', '::1')) { [void]$hosts.Add($name) }
+
+    $configured = ''
+    try { $configured = [string](Get-OcConfig).ui.webAllowedHosts } catch { }
+    foreach ($item in @($configured -split ',')) {
+        $value = ([string]$item).Trim().ToLowerInvariant()
+        if ($value) { [void]$hosts.Add($value) }
+    }
+    return $hosts
+}
+
+function Get-OcWebHostName {
+    # 'example.com:7788' -> 'example.com', '[::1]:7788' -> '::1', '[::1]' -> '::1'.
+    param([string]$Value)
+
+    $text = ([string]$Value).Trim().ToLowerInvariant()
+    if (-not $text) { return '' }
+    if ($text.StartsWith('[')) {
+        $end = $text.IndexOf(']')
+        if ($end -gt 0) { return $text.Substring(1, $end - 1) }
+        return $text.TrimStart('[').TrimEnd(']')
+    }
+    return ($text -split ':')[0]
+}
+
 function Test-OcWebLocalRequest {
-    # Only requests that come from the local page are served. A malicious site can
+    # Returns '' when the request may be served, otherwise the reason it was refused.
+    # Only requests that really come from this machine are served: a malicious page can
     # otherwise drive this loopback API (CSRF / DNS rebinding) and, with
     # /api/workspace/switch plus auto-approval, turn that into code execution.
-    param($Context, [int]$Port)
+    param($Context, [int]$Port, $State = $null)
 
     $request = $null
     if ($Context) { $request = $Context.Request }
-    if ($null -eq $request) { return $true }
+    if ($null -eq $request) { return '' }
 
-    $allowedHosts = @("127.0.0.1:$Port", "localhost:$Port", "[::1]:$Port")
+    $hosts = @(Get-OcWebAllowedHosts -State $State)
+
     $hostHeader = ''
     try { $hostHeader = [string]$request.Headers['Host'] } catch { }
-    if ($hostHeader -and ($allowedHosts -notcontains $hostHeader.Trim().ToLowerInvariant())) { return $false }
+    if ($hostHeader) {
+        # The port is not part of the decision: the same loopback server can be reached
+        # through a port forward, and a configured name may carry a port or not.
+        $hostName = Get-OcWebHostName -Value $hostHeader
+        if ($hosts -notcontains $hostName) {
+            return ("host '" + $hostHeader + "' is not allowed; open http://127.0.0.1:" + $Port + "/ instead, or add the name to ui.webAllowedHosts")
+        }
+    }
 
     $origin = ''
     try { $origin = [string]$request.Headers['Origin'] } catch { }
     if ($origin) {
-        $allowedOrigins = @("http://127.0.0.1:$Port", "http://localhost:$Port", "http://[::1]:$Port")
-        if ($allowedOrigins -notcontains $origin.Trim().TrimEnd('/').ToLowerInvariant()) { return $false }
+        $uri = $null
+        try { $uri = [System.Uri]$origin.Trim() } catch { }
+        if ($null -eq $uri) { return ("origin '" + $origin + "' is not a valid URL") }
+        if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') { return ("origin '" + $origin + "' must be http or https") }
+        $originHost = Get-OcWebHostName -Value $uri.Host
+        if ($hosts -notcontains $originHost) { return ("origin '" + $origin + "' is not allowed") }
     }
 
     $site = ''
     try { $site = [string]$request.Headers['Sec-Fetch-Site'] } catch { }
     if ($site) {
         $siteValue = $site.Trim().ToLowerInvariant()
-        if ($siteValue -ne 'same-origin' -and $siteValue -ne 'none') { return $false }
+        # same-site covers localhost <-> 127.0.0.1 style navigation; cross-site is what a
+        # foreign page produces and is never served.
+        if ($siteValue -ne 'same-origin' -and $siteValue -ne 'same-site' -and $siteValue -ne 'none') {
+            return ("a " + $siteValue + " request is not allowed")
+        }
     }
 
-    # A state changing call from a page always carries a JSON body; a simple request
+    # A state changing call from the page always carries a JSON body; a simple request
     # with another content type is exactly what a CSRF attempt would look like.
     $method = ''
     try { $method = [string]$request.HttpMethod } catch { }
@@ -153,10 +202,12 @@ function Test-OcWebLocalRequest {
         $contentType = ''
         try { $contentType = [string]$request.ContentType } catch { }
         if (-not $contentType) { try { $contentType = [string]$request.Headers['Content-Type'] } catch { } }
-        if ($contentType -and $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) { return $false }
+        if ($contentType -and $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) {
+            return ("POST needs application/json, got '" + $contentType + "'")
+        }
     }
 
-    return $true
+    return ''
 }
 
 function Publish-OcWebEvent {
@@ -981,8 +1032,10 @@ function Start-OcWebSse {
 function Invoke-OcWebRequest {
     param($Context, $State)
 
-    if (-not (Test-OcWebLocalRequest -Context $Context -Port ([int]$State.Port))) {
-        Send-OcWebResponse -Context $Context -StatusCode 403 -ContentType 'text/plain; charset=utf-8' -Body 'forbidden: this API only accepts requests from the local page'
+    $rejection = Test-OcWebLocalRequest -Context $Context -Port ([int]$State.Port) -State $State
+    if ($rejection) {
+        Write-OcLog -Level 'WARN' -Message ("web request refused: " + $rejection + " (" + [string]$Context.Request.Url.AbsolutePath + ")")
+        Send-OcWebResponse -Context $Context -StatusCode 403 -ContentType 'text/plain; charset=utf-8' -Body ('forbidden: ' + $rejection)
         return
     }
 

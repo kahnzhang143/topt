@@ -102,6 +102,9 @@ function Get-OcDefaultConfig {
             banner       = $true
             expandDetails = $false
             webPermissionPrompt = $false
+            # Extra host names the web UI may be reached through (comma separated).
+            # Loopback addresses are always allowed; anything else has to be opted in.
+            webAllowedHosts = ''
         }
         options      = @{
             maxSteps            = 40
@@ -1122,6 +1125,7 @@ function Get-OcTunableOptionSchema {
         @{ key = 'showThinking'; path = @('ui', 'showThinking'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'expandDetails'; path = @('ui', 'expandDetails'); group = 'interface'; type = 'bool'; default = $false },
         @{ key = 'webPermissionPrompt'; path = @('ui', 'webPermissionPrompt'); group = 'interface'; type = 'bool'; default = $false },
+        @{ key = 'webAllowedHosts'; path = @('ui', 'webAllowedHosts'); group = 'interface'; type = 'string'; default = '' },
         @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
 
         @{ key = 'memoryEnabled'; path = @('memory', 'enabled'); group = 'memory'; type = 'bool'; default = $true },

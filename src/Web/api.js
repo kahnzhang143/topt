@@ -2,8 +2,14 @@
 
 async function parseError(response) {
   let payload = null;
+  let text = "";
   try { payload = await response.json(); } catch (err) { payload = null; }
-  const message = payload && (payload.error || payload.message);
+  if (!payload) {
+    // A plain text body (for example the origin check explaining itself) is far more
+    // useful than a bare status code.
+    try { text = (await response.text()).trim(); } catch (err) { text = ""; }
+  }
+  const message = (payload && (payload.error || payload.message)) || text;
   return new Error(message || ("HTTP " + response.status));
 }
 

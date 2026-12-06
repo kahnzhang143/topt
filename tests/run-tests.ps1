@@ -1660,37 +1660,57 @@ Run-Test 'options: the web permission prompt is exposed' {
 }
 
 Run-Test 'web: only local page requests are served' {
+    $project = New-OcTestProject 'web-origin-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
     $port = 7788
+
     $allowed = @{
         HttpMethod  = 'POST'
         ContentType = 'application/json'
         Headers     = @{ Host = '127.0.0.1:7788'; Origin = 'http://127.0.0.1:7788'; 'Sec-Fetch-Site' = 'same-origin' }
     }
-    Assert-True (Test-OcWebLocalRequest -Context @{ Request = $allowed } -Port $port) 'a same origin request must be served'
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = $allowed } -Port $port)) 'a same origin request must be served'
 
     # A navigation (no Origin, no Sec-Fetch) is still local traffic.
-    $plain = @{ HttpMethod = 'GET'; Headers = @{ Host = 'localhost:7788' } }
-    Assert-True (Test-OcWebLocalRequest -Context @{ Request = $plain } -Port $port)
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = @{ HttpMethod = 'GET'; Headers = @{ Host = 'localhost:7788' } } } -Port $port))
 
-    Assert-False (Test-OcWebLocalRequest -Context @{ Request = @{ HttpMethod = 'POST'; Headers = @{ Host = 'evil.example.com' } } } -Port $port) 'a forged Host must be refused'
+    # The port is not part of the decision: a loopback server behind a port forward works.
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = @{ HttpMethod = 'GET'; Headers = @{ Host = '127.0.0.1:9999' } } } -Port $port))
+
+    # same-site covers localhost <-> 127.0.0.1 style traffic.
+    $sameSite = @{
+        HttpMethod  = 'POST'
+        ContentType = 'application/json'
+        Headers     = @{ Host = '127.0.0.1:7788'; Origin = 'http://localhost:7788'; 'Sec-Fetch-Site' = 'same-site' }
+    }
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = $sameSite } -Port $port))
+
+    Assert-Match 'not allowed' ([string](Test-OcWebLocalRequest -Context @{ Request = @{ HttpMethod = 'POST'; Headers = @{ Host = 'evil.example.com' } } } -Port $port)) 'a forged Host must be refused'
     $crossOrigin = @{
         HttpMethod  = 'POST'
         ContentType = 'application/json'
         Headers     = @{ Host = '127.0.0.1:7788'; Origin = 'http://evil.example.com' }
     }
-    Assert-False (Test-OcWebLocalRequest -Context @{ Request = $crossOrigin } -Port $port) 'a foreign Origin must be refused'
+    Assert-Match 'origin' ([string](Test-OcWebLocalRequest -Context @{ Request = $crossOrigin } -Port $port)) 'a foreign Origin must be refused'
     $crossSite = @{
         HttpMethod  = 'POST'
         ContentType = 'application/json'
         Headers     = @{ Host = '127.0.0.1:7788'; 'Sec-Fetch-Site' = 'cross-site' }
     }
-    Assert-False (Test-OcWebLocalRequest -Context @{ Request = $crossSite } -Port $port) 'a cross site fetch must be refused'
-    $formPost = @{
+    Assert-Match 'cross-site' ([string](Test-OcWebLocalRequest -Context @{ Request = $crossSite } -Port $port)) 'a cross site fetch must be refused'
+    $formPost = @{ HttpMethod = 'POST'; ContentType = 'text/plain'; Headers = @{ Host = '127.0.0.1:7788' } }
+    Assert-Match 'application/json' ([string](Test-OcWebLocalRequest -Context @{ Request = $formPost } -Port $port)) 'a simple form POST must be refused'
+
+    # A machine name has to be opted into, then its requests are served.
+    (Get-OcConfig).ui.webAllowedHosts = 'desktop-abc'
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = @{ HttpMethod = 'GET'; Headers = @{ Host = 'desktop-abc:7788' } } } -Port $port))
+    $namedOrigin = @{
         HttpMethod  = 'POST'
-        ContentType = 'text/plain'
-        Headers     = @{ Host = '127.0.0.1:7788' }
+        ContentType = 'application/json'
+        Headers     = @{ Host = 'desktop-abc:7788'; Origin = 'http://desktop-abc:7788'; 'Sec-Fetch-Site' = 'same-origin' }
     }
-    Assert-False (Test-OcWebLocalRequest -Context @{ Request = $formPost } -Port $port) 'a simple form POST must be refused'
+    Assert-Equal '' ([string](Test-OcWebLocalRequest -Context @{ Request = $namedOrigin } -Port $port))
+    (Get-OcConfig).ui.webAllowedHosts = ''
 
     # And the entry point has to use it, or the checks mean nothing.
     $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw

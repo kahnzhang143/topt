@@ -445,6 +445,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 搜索 | `search.apiKey` | 空 | Brave / Bing 密钥（界面里不回显，留空表示不修改；明文存用户配置，也可用环境变量） |
 | 界面 | `ui.expandDetails` | false | 思考过程与工具卡片（bash 等）默认展开；false = 默认折叠 |
 | 界面 | `ui.webPermissionPrompt` | false | Web 端改为弹卡片确认权限（关闭 = 等同 `-Yes` 自动批准） |
+| 界面 | `ui.webAllowedHosts` | 空 | 允许通过哪些主机名访问 Web 端（逗号分隔；回环地址始终允许，用于机器名 / 局域网访问） |
 | 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
 | 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
 | 记忆 | `memory.autoExtract` | false | 提示模型主动保存持久事实（提示词级） |
@@ -777,7 +778,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 只读场景建议 `-ReadOnly`
 - 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`，以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth` 都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
 - 指令文件（`instructions`）只读取**项目内**或**用户数据目录**里的文件，且不会读取敏感文件（`Get-OcInstructionsContext` 会跳过并记日志），避免仓库用相对路径把 `~/.ssh/id_rsa` 之类塞进 System Prompt
-- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`，拒绝 `Sec-Fetch-Site: cross-site`，并拒绝非 `application/json` 的 POST；伪造来源一律 403（已用 curl 对真实服务验证：伪造 Host / 外部 Origin / cross-site 全部 403，同源请求照常工作）
+- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`、`Sec-Fetch-Site`，并拒绝非 `application/json` 的 POST。**回环地址不区分端口**（`127.0.0.1` / `localhost` / `::1` 都放行），所以端口转发、`localhost` 与 `127.0.0.1` 混用都不会误伤；外来 `Host` / `Origin` 或 `cross-site` 一律 403，并在响应体里写明原因（浏览器会直接把这句显示出来）。需要从机器名或局域网地址访问时，把它们加进 `ui.webAllowedHosts`（逗号分隔，例如 `desktop-abc,192.168.1.9`）
 - Web 端默认自动批准（等同 `-Yes`）；需要逐个确认时打开 `ui.webPermissionPrompt`
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
 - 高级选项里的 `search.apiKey` 同样走 DPAPI（留空不修改；`{env:VAR}` 占位符保持原样以便从环境变量解析），不会回显给浏览器
@@ -882,6 +883,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 修复 | 浮点选项解析随当前区域，十进制逗号区域下 `0.85` 解析失败；改用 InvariantCulture |
 | 修复 | 记忆检索的“近期加分”无条件叠加，任何查询都会把无关的新记忆注入；现在只对有关键词命中者计近期分 |
 | 测试 | 新增“所有 `.ps1` 必须能被当前引擎解析”，防止再引入 PS 7 专有语法（如 `` `e ``）回归 |
+| 修复 | 来源校验的第一个版本把**端口**也算进了 `Host` / `Origin` 的比较：一旦服务端记录的端口与实际访问端口不一致（例如加载到的是中间状态的进程），**所有请求**都会被 403，表现为对话里一条 “HTTP 403” 加状态栏一直“连接中”。现在回环地址不区分端口、`same-site` 也放行，403 响应体带上具体原因，前端也会把这句话显示出来（`parseError` 不再只显示状态码） |
 
 ## 与 opencode 的关系
 
