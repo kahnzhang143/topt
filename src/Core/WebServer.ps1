@@ -116,6 +116,66 @@ function Get-OcWebLanguageExplicit {
     }
 }
 
+function Publish-OcWebEvent {
+    # Fan out to every connected SSE client. With no client attached the event is
+    # dropped on purpose: the browser refetches state (and history) when it connects.
+    param($State, $Event)
+
+    $clients = $State.Clients
+    if ($null -eq $clients) { return }
+    foreach ($clientId in @($clients.Keys)) {
+        $queue = $null
+        if ($clients.TryGetValue($clientId, [ref]$queue) -and $null -ne $queue) {
+            try { $queue.Enqueue($Event) } catch { }
+        }
+    }
+}
+
+function Clear-OcWebRunspaces {
+    # Dispose finished runspaces. Fire-and-forget BeginInvoke used to leak one
+    # runspace (and its thread) per request.
+    param($State)
+
+    $lock = $State.PendingLock
+    [System.Threading.Monitor]::Enter($lock)
+    try {
+        $list = $State.Pending
+        for ($index = $list.Count - 1; $index -ge 0; $index--) {
+            $entry = $list[$index]
+            $stateName = [string]$entry.PowerShell.InvocationStateInfo.State
+            if ($stateName -eq 'Completed' -or $stateName -eq 'Failed' -or $stateName -eq 'Stopped') {
+                try { [void]$entry.PowerShell.EndInvoke($entry.Handle) } catch { }
+                try { $entry.PowerShell.Dispose() } catch { }
+                $list.RemoveAt($index)
+            }
+        }
+        if ($null -ne $State.TurnPowerShell) {
+            $turnState = [string]$State.TurnPowerShell.InvocationStateInfo.State
+            if ($turnState -eq 'Completed' -or $turnState -eq 'Failed' -or $turnState -eq 'Stopped') {
+                try { [void]$State.TurnPowerShell.EndInvoke($State.TurnHandle) } catch { }
+                try { $State.TurnPowerShell.Dispose() } catch { }
+                $State.TurnPowerShell = $null
+                $State.TurnHandle = $null
+            }
+        }
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($lock)
+    }
+}
+
+function Add-OcWebRunspace {
+    param($State, $PowerShell, $Handle)
+
+    [System.Threading.Monitor]::Enter($State.PendingLock)
+    try {
+        [void]$State.Pending.Add(@{ PowerShell = $PowerShell; Handle = $Handle })
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($State.PendingLock)
+    }
+}
+
 function Get-OcWebState {
     param($State)
 
@@ -408,7 +468,7 @@ function Invoke-OcWebCommand {
             $script:Session.messages = $messages
             Save-OcSession
             $after = @($script:Session.messages).Count
-            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
             return @{ ok = $true; kind = 'notice'; markdown = ("Compacted the conversation ($before -> $after messages)."); data = @{ before = $before; after = $after } }
         }
         'todo' {
@@ -423,7 +483,7 @@ function Invoke-OcWebCommand {
                         'completed' { $mark = '[x]' }
                         'cancelled' { $mark = '[-]' }
                     }
-                    $md += ('- ' + $mark + ' ' + [string]$todo.title)
+                    $md += ('- ' + $mark + ' ' + [string]$todo.content)
                 }
             }
             return @{ ok = $true; kind = 'todo'; markdown = ($md -join "`n"); data = @{ todos = $todos } }
@@ -464,9 +524,9 @@ Describe what this project does and where the important code lives.
 }
 
 function New-OcWebQuestionHandler {
-    param($State, $Queue)
+    param($State)
 
-    # This runspace has no console, so a question is announced on the event queue and
+    # This runspace has no console, so a question is announced to every client and
     # the handler blocks until POST /api/question fills in the answer.
     return {
         param($Request)
@@ -474,7 +534,7 @@ function New-OcWebQuestionHandler {
         $id = [string]$Request.id
         $State.Questions[$id] = @{ status = 'pending'; questions = $Request.questions; answers = $null }
         $State.Question = @{ id = $id; questions = $Request.questions }
-        $Queue.Enqueue(@{ type = 'question'; id = $id; questions = $Request.questions; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'question'; id = $id; questions = $Request.questions; at = (Get-OcNowIso) }
 
         $timeout = 600
         try { $timeout = [int](Get-OcConfig).options.questionTimeout } catch { $timeout = 600 }
@@ -486,19 +546,19 @@ function New-OcWebQuestionHandler {
             if ($entry.status -eq 'answered') {
                 $State.Questions.Remove($id)
                 $State.Question = $null
-                $Queue.Enqueue(@{ type = 'question_done'; id = $id; at = (Get-OcNowIso) })
+                Publish-OcWebEvent -State $State -Event @{ type = 'question_done'; id = $id; at = (Get-OcNowIso) }
                 return $entry.answers
             }
             if ($entry.status -eq 'cancelled') {
                 $State.Questions.Remove($id)
                 $State.Question = $null
-                $Queue.Enqueue(@{ type = 'question_done'; id = $id; cancelled = $true; at = (Get-OcNowIso) })
+                Publish-OcWebEvent -State $State -Event @{ type = 'question_done'; id = $id; cancelled = $true; at = (Get-OcNowIso) }
                 return $null
             }
             if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
                 $State.Questions.Remove($id)
                 $State.Question = $null
-                $Queue.Enqueue(@{ type = 'question_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) })
+                Publish-OcWebEvent -State $State -Event @{ type = 'question_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) }
                 return $null
             }
             Start-Sleep -Milliseconds 100
@@ -514,7 +574,6 @@ function Start-OcWebTurn {
     $projectRoot = [string]$State.Project
     $sessionId = [string]$State.SessionId
     $readOnly = [bool]$State.ReadOnly
-    $queue = $State.Events
     $agentName = [string]$State.AgentName
     if (-not $agentName) { $agentName = 'build' }
 
@@ -522,15 +581,15 @@ function Start-OcWebTurn {
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $Queue, $ReadOnly, $State, $AgentName, $Attachments)
+            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $ReadOnly, $State, $AgentName, $Attachments)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
             Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
             [void](Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName })
             $script:CurrentAgent = $AgentName
-            Set-OcEventSink -Sink ({ param($event) $Queue.Enqueue($event) }.GetNewClosure())
-            Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State -Queue $Queue)
+            Set-OcEventSink -Sink ({ param($event) Publish-OcWebEvent -State $State -Event $event }.GetNewClosure())
+            Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State)
             # The browser owns the rich view; keep the console to one readable status line.
             Set-OcConsoleEventMode -Mode 'status'
 
@@ -545,7 +604,7 @@ function Start-OcWebTurn {
                 Write-OcJsonEvent -Type 'done'
                 $State.Busy = $false
             }
-        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($queue).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments)
+        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments)
 
     $State.TurnPowerShell = $powerShell
     $State.TurnHandle = $powerShell.BeginInvoke()
@@ -563,6 +622,12 @@ function Start-OcWebSse {
     $writer = New-Object System.IO.StreamWriter($response.OutputStream, (New-Object System.Text.UTF8Encoding($false)))
     $writer.AutoFlush = $true
 
+    # Each connection drains its own queue so two tabs (or a reconnect) never steal
+    # each other's events.
+    $clientId = [Guid]::NewGuid().ToString('N')
+    $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $State.Clients[$clientId] = $queue
+
     try {
         $writer.WriteLine('retry: 1000')
         $writer.WriteLine('')
@@ -571,10 +636,11 @@ function Start-OcWebSse {
         $writer.WriteLine('')
         $pingAt = (Get-Date).AddSeconds(15)
         $deadline = (Get-Date).AddHours(4)
+        $sweepAt = (Get-Date).AddSeconds(20)
 
         while ((Get-Date) -lt $deadline) {
             $event = $null
-            if ($State.Events.TryDequeue([ref]$event)) {
+            if ($queue.TryDequeue([ref]$event)) {
                 $json = ConvertTo-OcJson -InputObject $event
                 $writer.WriteLine('data: ' + $json)
                 $writer.WriteLine('')
@@ -583,6 +649,11 @@ function Start-OcWebSse {
             }
 
             Start-Sleep -Milliseconds 50
+
+            if ((Get-Date) -gt $sweepAt) {
+                Clear-OcWebRunspaces -State $State
+                $sweepAt = (Get-Date).AddSeconds(20)
+            }
 
             if ((Get-Date) -gt $pingAt) {
                 $writer.WriteLine(': ping')
@@ -595,6 +666,7 @@ function Start-OcWebSse {
         # Client disconnected.
     }
     finally {
+        try { $removed = $null; [void]$State.Clients.TryRemove($clientId, [ref]$removed) } catch { }
         try { $writer.Dispose() } catch { }
         try { $response.Close() } catch { }
     }
@@ -676,41 +748,54 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/chat') {
-        if ($State.Busy) {
-            Send-OcWebJson -Context $Context -Object @{ error = 'busy' } -StatusCode 409
-            return
-        }
-
-        $body = Read-OcWebJsonBody -Context $Context
-        $text = [string]$body.text
-
-        $attachments = @()
-        foreach ($image in @($body.images)) {
-            if ($null -eq $image) { continue }
-            $data = [string]$image.data
-            if (-not $data) { continue }
-            $mediaType = [string]$image.mediaType
-            if ($data -match '^data:(?<mime>[^;]+);base64,(?<payload>[\s\S]*)$') {
-                $data = $Matches['payload']
-                if (-not $mediaType) { $mediaType = $Matches['mime'] }
+        # Requests run in separate runspaces, so the busy check and the start must be
+        # atomic or two simultaneous messages both begin a turn on the same session.
+        $lockTaken = $false
+        try {
+            [System.Threading.Monitor]::TryEnter($State.BusyLock, 0, [ref]$lockTaken) | Out-Null
+            if (-not $lockTaken) {
+                Send-OcWebJson -Context $Context -Object @{ error = 'busy' } -StatusCode 409
+                return
             }
-            if (-not $mediaType) { $mediaType = 'image/png' }
-            $attachments += @{
-                type      = 'image'
-                mediaType = $mediaType
-                data      = $data
-                name      = [string]$image.name
+            if ($State.Busy) {
+                Send-OcWebJson -Context $Context -Object @{ error = 'busy' } -StatusCode 409
+                return
             }
-        }
 
-        if ([string]::IsNullOrWhiteSpace($text) -and $attachments.Count -eq 0) {
-            Send-OcWebJson -Context $Context -Object @{ error = 'text is required' } -StatusCode 400
-            return
-        }
+            $body = Read-OcWebJsonBody -Context $Context
+            $text = [string]$body.text
 
-        Start-OcWebTurn -State $State -Text $text -Attachments $attachments
-        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
-        Send-OcWebJson -Context $Context -Object @{ ok = $true }
+            $attachments = @()
+            foreach ($image in @($body.images)) {
+                if ($null -eq $image) { continue }
+                $data = [string]$image.data
+                if (-not $data) { continue }
+                $mediaType = [string]$image.mediaType
+                if ($data -match '^data:(?<mime>[^;]+);base64,(?<payload>[\s\S]*)$') {
+                    $data = $Matches['payload']
+                    if (-not $mediaType) { $mediaType = $Matches['mime'] }
+                }
+                if (-not $mediaType) { $mediaType = 'image/png' }
+                $attachments += @{
+                    type      = 'image'
+                    mediaType = $mediaType
+                    data      = $data
+                    name      = [string]$image.name
+                }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($text) -and $attachments.Count -eq 0) {
+                Send-OcWebJson -Context $Context -Object @{ error = 'text is required' } -StatusCode 400
+                return
+            }
+
+            Start-OcWebTurn -State $State -Text $text -Attachments $attachments
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+            Send-OcWebJson -Context $Context -Object @{ ok = $true }
+        }
+        finally {
+            if ($lockTaken) { [System.Threading.Monitor]::Exit($State.BusyLock) }
+        }
         return
     }
 
@@ -768,8 +853,8 @@ function Invoke-OcWebRequest {
             }
         }
         $State.Question = $null
-        $State.Events.Enqueue(@{ type = 'cancelled'; at = (Get-OcNowIso) })
-        $State.Events.Enqueue(@{ type = 'done'; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso) }
+        Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso) }
         $State.Busy = $false
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return
@@ -781,7 +866,7 @@ function Invoke-OcWebRequest {
         Set-OcSession -Session $session -Path $sessionPath
         Save-OcSession
         $State.SessionId = $session.id
-        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
         Send-OcWebJson -Context $Context -Object @{ ok = $true; id = $session.id }
         return
     }
@@ -798,7 +883,7 @@ function Invoke-OcWebRequest {
         $State.SessionId = $session.id
         $State.AgentName = $session.agent
 
-        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
         Send-OcWebJson -Context $Context -Object @{
             ok    = $true
             id    = $session.id
@@ -848,7 +933,7 @@ function Invoke-OcWebRequest {
             $data.updatedAt = Get-OcNowIso
             Write-OcTextFile -Path $file -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
             if ($script:Session -and ([string]$script:Session.id).StartsWith($id)) { $script:Session.title = $title }
-            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
             Send-OcWebJson -Context $Context -Object @{ ok = $true; id = [string]$data.id; title = $title }
         }
         catch {
@@ -875,7 +960,7 @@ function Invoke-OcWebRequest {
                 Save-OcSession
                 $State.SessionId = $session.id
             }
-            $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
             Send-OcWebJson -Context $Context -Object @{ ok = $true }
         }
         catch {
@@ -1007,7 +1092,7 @@ function Invoke-OcWebRequest {
         $config = Get-OcConfig
         $config.ui.theme = $theme
         [void](Save-OcUserConfig -Patch @{ ui = @{ theme = $theme } })
-        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
         Send-OcWebJson -Context $Context -Object @{ ok = $true; theme = $theme }
         return
     }
@@ -1053,7 +1138,7 @@ function Invoke-OcWebRequest {
             return
         }
 
-        $State.Events.Enqueue(@{ type = 'state'; at = (Get-OcNowIso) })
+        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
         Send-OcWebJson -Context $Context -Object @{
             ok        = $true
             applied   = $applied
@@ -1171,8 +1256,12 @@ function Start-OcWebServer {
         SessionId      = $(if ($session) { $session.id } else { $null })
         AgentName      = $script:CurrentAgent
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
-        Events         = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        # One queue per SSE connection; Publish-OcWebEvent fans events out to them.
+        Clients        = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
         Busy           = $false
+        BusyLock       = New-Object object
+        PendingLock    = New-Object object
+        Pending        = New-Object System.Collections.ArrayList
         TurnPowerShell = $null
         TurnHandle     = $null
         Mcp            = @()
@@ -1204,6 +1293,9 @@ function Start-OcWebServer {
 
     try {
         while ($listener.IsListening) {
+            # Reclaim runspaces of finished requests/turns before taking the next one.
+            Clear-OcWebRunspaces -State $state
+
             $context = $null
             try {
                 $context = $listener.GetContext()
@@ -1238,7 +1330,8 @@ function Start-OcWebServer {
                         catch { }
                     }
                 }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot)
-            [void]$powerShell.BeginInvoke()
+            $handle = $powerShell.BeginInvoke()
+            Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle
         }
     }
     finally {

@@ -29,7 +29,13 @@ function ConvertFrom-OcSkillFrontmatter {
                         $meta[$key] = $value
                     }
                 }
-                $body = ($lines[($end + 1)..($lines.Count - 1)] -join "`n").Trim()
+                # Guard the upper bound: when the frontmatter is the whole file,
+                # $end + 1 == $lines.Count and a descending range would index out
+                # of bounds and pick the closing --- back up as the body.
+                $body = ''
+                if ($end + 1 -lt $lines.Count) {
+                    $body = ($lines[($end + 1)..($lines.Count - 1)] -join "`n").Trim()
+                }
             }
         }
     }

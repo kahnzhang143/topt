@@ -469,6 +469,9 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 - `read` / `grep` / `glob` / `list` / `lint` / `task` / `skill` / `memory` / `todo` / `question`：允许
 - `edit` / `write` / `bash` / `webfetch` / `websearch`：询问
 - 项目外路径：询问
+- 敏感文件（`security.sensitivePatterns`，默认含 `.env`、`*.pem`、`*_key`、`id_rsa` 等）：额外再询问
+
+> 敏感文件规则是**附加**限制，不会替换工具本身的动作：因此 `-ReadOnly`（以及 `plan` / `review` 这类只读 agent）对敏感文件的写入依然会被拒绝，而不是因为匹配到敏感模式就放行。
 
 配置示例：
 

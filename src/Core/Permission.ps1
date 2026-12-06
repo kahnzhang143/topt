@@ -70,7 +70,6 @@ function Get-OcPermissionDecision {
         [string]$Action,
         [string]$Resource = '*'
     )
-
     $actionKey = $Action.ToLowerInvariant()
     if (-not $Resource) { $Resource = '*' }
 
@@ -199,22 +198,48 @@ function Get-OcPermissionPreview {
     return $lines
 }
 
+function Get-OcStricterPermissionDecision {
+    # deny beats ask beats allow, so an extra restriction can only tighten a decision.
+    param([string]$A, [string]$B)
+
+    $rank = @{ deny = 0; ask = 1; allow = 2 }
+    $rankA = 2
+    $rankB = 2
+    if ($rank.ContainsKey($A)) { $rankA = [int]$rank[$A] }
+    if ($rank.ContainsKey($B)) { $rankB = [int]$rank[$B] }
+    if ($rankA -le $rankB) { return $A }
+    return $B
+}
+
 function Request-OcToolPermission {
     param(
         [string]$Action,
         [string]$Resource = '*',
         [string]$ToolName = '',
         $Arguments = @{},
-        [switch]$ForceAsk
+        [switch]$ForceAsk,
+        [string]$SensitiveResource = ''
     )
 
     $decision = Get-OcPermissionDecision -Action $Action -Resource $Resource
+    # A sensitive path is an *additional* restriction: the tool's own action still
+    # decides read-only mode and the agent rules (plan/review deny edit), and the
+    # sensitive rule is then applied on top so it can only tighten the result.
+    if ($SensitiveResource) {
+        $sensitiveDecision = Get-OcPermissionDecision -Action 'sensitive' -Resource $SensitiveResource
+        $decision = Get-OcStricterPermissionDecision -A $decision -B $sensitiveDecision
+    }
     if (-not $ForceAsk) {
         if ($decision -eq 'allow') {
             return @{ Allowed = $true; Resource = $Resource; EditedCommand = $null }
         }
         if ($decision -eq 'deny') {
-            Write-OcError "Permission denied: $Action $Resource"
+            if ($SensitiveResource) {
+                Write-OcError "Permission denied: $Action $Resource (sensitive: $SensitiveResource)"
+            }
+            else {
+                Write-OcError "Permission denied: $Action $Resource"
+            }
             return @{ Allowed = $false; Resource = $Resource; EditedCommand = $null }
         }
     }

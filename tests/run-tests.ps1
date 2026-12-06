@@ -569,18 +569,20 @@ Run-Test 'web: question round trip over the event queue' {
         Project   = $project
         Questions = [hashtable]::Synchronized(@{})
         Question  = $null
+        Clients   = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
     }
     $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $state.Clients['test'] = $queue
 
     # Mirrors the turn runspace: the handler is created where it will be invoked.
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $State, $Queue, $Request)
+            param($ModuleRoot, $State, $Request)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
-            & (New-OcWebQuestionHandler -State $State -Queue $Queue) $Request
-        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument($queue).AddArgument(@{
+            & (New-OcWebQuestionHandler -State $State) $Request
+        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument(@{
             id        = 'q-test'
             questions = @(@{
                     header      = 'Scope'
@@ -630,17 +632,19 @@ Run-Test 'web: a cancelled question releases the turn' {
         Project   = $project
         Questions = [hashtable]::Synchronized(@{})
         Question  = $null
+        Clients   = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
     }
     $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $state.Clients['test'] = $queue
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $State, $Queue, $Request)
+            param($ModuleRoot, $State, $Request)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
-            & (New-OcWebQuestionHandler -State $State -Queue $Queue) $Request
-        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument($queue).AddArgument(@{
+            & (New-OcWebQuestionHandler -State $State) $Request
+        }).AddArgument($script:ModuleRoot).AddArgument($state).AddArgument(@{
             id        = 'q-cancel'
             questions = @(@{ header = ''; question = 'Pick'; options = @(); multiple = $false; allowCustom = $true })
         })
@@ -1239,6 +1243,144 @@ Run-Test 'security: sensitive file requires permission' {
     $result = Invoke-OcTool -Name 'read' -Arguments @{ path = '.env' }
     Assert-Match 'Permission denied' ([string]$result)
     $script:PermissionOptions.NonInteractive = $false
+}
+
+Run-Test 'security: sensitive path cannot be written in read-only or by a read-only agent' {
+    $project = New-OcTestProject 'sensitive-write-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Write-OcTextFile -Path (Join-Path $project '.env') -Text 'SECRET=1'
+    $script:PermissionAlways = @{}
+    Initialize-OcTools
+
+    # Baseline: an auto-approving writable session may touch it (sensitive is 'ask').
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $result = [string](Invoke-OcTool -Name 'write' -Arguments @{ path = '.env'; content = 'SECRET=2' })
+    Assert-False ($result -match 'Permission denied') 'a writable session with -Yes may write a sensitive file'
+
+    # -ReadOnly must still deny, even though the sensitive rule is only 'ask'.
+    Write-OcTextFile -Path (Join-Path $project '.env') -Text 'SECRET=1'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $true; NonInteractive = $true }
+    $result = [string](Invoke-OcTool -Name 'write' -Arguments @{ path = '.env'; content = 'SECRET=2' })
+    Assert-Match 'Permission denied' $result
+    Assert-Equal 'SECRET=1' (Read-OcTextFile -Path (Join-Path $project '.env')).Text
+
+    # The plan agent denies edit/write, and that must hold for sensitive paths too.
+    $script:CurrentAgent = 'plan'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $result = [string](Invoke-OcTool -Name 'write' -Arguments @{ path = '.env'; content = 'SECRET=3' })
+    Assert-Match 'Permission denied' $result
+    Assert-Equal 'SECRET=1' (Read-OcTextFile -Path (Join-Path $project '.env')).Text
+
+    # A normal file is unaffected by the sensitive machinery.
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $result = [string](Invoke-OcTool -Name 'write' -Arguments @{ path = 'notes.txt'; content = 'hi' })
+    Assert-False ($result -match 'Permission denied')
+    Assert-Equal 'hi' (Read-OcTextFile -Path (Join-Path $project 'notes.txt')).Text
+}
+
+Run-Test 'skill: frontmatter-only file has an empty body' {
+    # Regression: a descending range used to fold the closing --- back in as the body.
+    $only = ConvertFrom-OcSkillFrontmatter -Text "---`nname: x`ndescription: y`n---"
+    Assert-Equal '' ([string]$only.body)
+    Assert-Equal 'x' ([string]$only.meta.name)
+
+    $withBody = ConvertFrom-OcSkillFrontmatter -Text "---`nname: x`n---`n`nThe body.`n"
+    Assert-Match 'The body\.' ([string]$withBody.body)
+    Assert-False ([string]$withBody.body -match '---') 'the closing fence must not leak into the body'
+}
+
+Run-Test 'web: /todo renders the content field' {
+    $project = New-OcTestProject 'web-todo-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+    $session.todos = @(
+        @{ content = 'write the parser'; status = 'in_progress' },
+        @{ content = 'add tests'; status = 'pending' }
+    )
+
+    $state = @{ Project = $project }
+    $result = Invoke-OcWebCommand -State $state -Name 'todo' -Arguments ''
+    $markdown = [string]$result.markdown
+    Assert-Match 'write the parser' $markdown
+    Assert-Match '\[~\]' $markdown
+    Assert-Match 'add tests' $markdown
+    Assert-False ($markdown -match '- \[ \] $') 'todos must not render as blank lines'
+}
+
+Run-Test 'web: events fan out to every client and are dropped with no client' {
+    $clientA = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $clientB = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    $state = @{ Clients = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]' }
+
+    # No client: must not throw, and there is nothing to deliver to.
+    Publish-OcWebEvent -State $state -Event @{ type = 'text'; text = 'dropped' }
+
+    $state.Clients['a'] = $clientA
+    $state.Clients['b'] = $clientB
+    Publish-OcWebEvent -State $state -Event @{ type = 'text'; text = 'hello' }
+
+    # Both clients must see the event (previously one shared queue would split them).
+    $fromA = $null
+    $fromB = $null
+    Assert-True $clientA.TryDequeue([ref]$fromA)
+    Assert-True $clientB.TryDequeue([ref]$fromB)
+    Assert-Equal 'hello' ([string]$fromA.text)
+    Assert-Equal 'hello' ([string]$fromB.text)
+
+    # A disconnected client stops receiving.
+    $removed = $null
+    [void]$state.Clients.TryRemove('a', [ref]$removed)
+    Publish-OcWebEvent -State $state -Event @{ type = 'text'; text = 'second' }
+    $again = $null
+    Assert-False $clientA.TryDequeue([ref]$again) 'a removed client must not receive events'
+    Assert-True $clientB.TryDequeue([ref]$again)
+    Assert-Equal 'second' ([string]$again.text)
+}
+
+Run-Test 'web: finished runspaces are disposed instead of leaked' {
+    $state = @{
+        Pending        = New-Object System.Collections.ArrayList
+        PendingLock    = New-Object object
+        TurnPowerShell = $null
+        TurnHandle     = $null
+    }
+
+    # A finished request runspace and a finished turn runspace.
+    $request = [powershell]::Create()
+    [void]$request.AddScript({ 1 + 1 })
+    $requestHandle = $request.BeginInvoke()
+    Add-OcWebRunspace -State $state -PowerShell $request -Handle $requestHandle
+    Assert-Equal 1 $state.Pending.Count
+
+    $turn = [powershell]::Create()
+    [void]$turn.AddScript({ 2 + 2 })
+    $state.TurnPowerShell = $turn
+    $state.TurnHandle = $turn.BeginInvoke()
+
+    # Give both pipelines a moment to finish.
+    for ($attempt = 0; $attempt -lt 50; $attempt++) {
+        if ([string]$request.InvocationStateInfo.State -ne 'Running' -and [string]$turn.InvocationStateInfo.State -ne 'Running') { break }
+        Start-Sleep -Milliseconds 100
+    }
+
+    Clear-OcWebRunspaces -State $state
+    Assert-Equal 0 $state.Pending.Count 'finished request runspaces must be reclaimed'
+    Assert-True ($null -eq $state.TurnPowerShell) 'a finished turn runspace must be reclaimed'
+
+    # A still-running runspace is left alone.
+    $running = [powershell]::Create()
+    [void]$running.AddScript({ Start-Sleep -Seconds 5 })
+    $runningHandle = $running.BeginInvoke()
+    Add-OcWebRunspace -State $state -PowerShell $running -Handle $runningHandle
+    Clear-OcWebRunspaces -State $state
+    Assert-Equal 1 $state.Pending.Count 'a running runspace must not be disposed'
+    try { $running.Stop() } catch { }
+    try { [void]$running.EndInvoke($runningHandle) } catch { }
+    try { $running.Dispose() } catch { }
 }
 
 Run-Test 'output: large output saved to file' {

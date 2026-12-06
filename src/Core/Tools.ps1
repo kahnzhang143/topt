@@ -110,12 +110,12 @@ function Invoke-OcTool {
         $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
     }
 
+    $sensitiveResource = ''
     if ($argsHash.ContainsKey('path') -and $argsHash.path) {
         try {
             $candidatePath = Resolve-OcPath -Path ([string]$argsHash.path) -Base (Get-OcProjectRoot)
             if (Test-OcSensitivePath -Path $candidatePath) {
-                $action = 'sensitive'
-                $resource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
             }
         }
         catch { }
@@ -127,8 +127,7 @@ function Invoke-OcTool {
             try {
                 $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
                 if (Test-OcSensitivePath -Path $candidatePath) {
-                    $action = 'sensitive'
-                    $resource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                    $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
                     break
                 }
             }
@@ -137,7 +136,7 @@ function Invoke-OcTool {
     }
 
     if (-not $SkipPermission) {
-        $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash
+        $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash -SensitiveResource $sensitiveResource
         if (-not $permission.Allowed) {
             return "Permission denied by user for tool '$Name'."
         }
