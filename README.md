@@ -748,6 +748,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 只读工具（read / grep / glob / list / lint）可并行执行，其余工具仍串行；有插件或 `-Json` 时全部串行
 - 不做自动 git commit；`/commit` 默认要你确认，`-Yes` 时自动确认并提交
 - 插件、MCP server 都是受信任代码，默认只自动加载全局插件
+- CLI `/theme` 只切换当前会话，不写入配置；要长期生效请改 `ui.theme` 或在 Web 端「设置 → 通用」切换
 
 ## 安全
 
@@ -757,6 +758,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
+- 敏感文件规则是**附加**限制：`-ReadOnly` 与 `plan` / `review` 只读 agent 对敏感文件的写入依然会被拒绝（不会因为命中敏感模式就被放行）
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - 不要把密钥写进项目里的 `opencode.json`
@@ -773,6 +775,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | PSReadLine 补全/斜杠提示不生效 | 确认使用控制台宿主，且没有设置 `$env:OPENCODE_PS_NO_PSREADLINE=1`；该变量会禁用 PSReadLine |
 | MCP 启动失败 | 检查 command 是否在 PATH、`/mcp restart <name>`、`-DebugLog` 查看日志 |
 | 想看日志 | `.\True_Opencode_Powershell_Terminal.ps1 -DebugLog`，日志在 `%USERPROFILE%\.topt\logs\` |
+
+## 修复记录
+
+全项目代码审查（2026-12-06）确认并修复的缺陷：
+
+| 严重度 | 问题 | 修复 |
+|---|---|---|
+| 高 | 敏感文件路径会**覆盖**工具权限动作，导致 `-ReadOnly` 与 `plan` / `review` 只读 agent 仍可写 `.env`、`*.pem`、`id_rsa` | 敏感规则改为附加限制，与工具自身动作取更严者（deny > ask > allow） |
+| 中 | Web 端 `/todo` 读取不存在的 `todo.title`，列表为空 | 改用 `todo.content` |
+| 中 | Web 端每个请求的 PowerShell 运行空间从不释放 | 请求/回合/SSE 运行空间在结束后统一回收（`Clear-OcWebRunspaces`） |
+| 中 | 所有 Web 客户端共用一个 SSE 队列，事件会被抢或丢失；无客户端时队列无界增长 | 每连接独立队列 + 扇出发布；无客户端时丢弃事件 |
+| 中 | `/api/chat` 的忙检查与启动非原子，两个并发请求可能同时开始一个回合 | 加锁使检查与启动原子化 |
+| 低 | Skill/自定义命令的 frontmatter 只有 frontmatter 时，降序区间会把结尾 `---` 当作正文 | 加边界判断，正文为空字符串 |
+
+另有两条经核实为**有意设计**，非缺陷：CLI `/theme` 不持久化（见「已知限制」）；`ConvertTo-OcRelativePath` 的前缀比较不带分隔符（快照路径必在项目内，不可达）。
 
 ## 与 opencode 的关系
 
