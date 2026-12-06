@@ -1388,13 +1388,14 @@ Run-Test 'options: tunable schema validates and persists' {
 
     $schema = @(Get-OcTunableOptionSchema)
     Assert-True ($schema.Count -ge 10) 'expected the tunable schema to be populated'
-    foreach ($key in @('maxSteps', 'maxToolOutput', 'maxToolOutputLines', 'maxReadLines', 'showThinking', 'memoryAutoInject')) {
+    foreach ($key in @('maxSteps', 'maxToolOutput', 'maxToolOutputLines', 'maxToolOutputCeiling', 'maxReadLines', 'showThinking', 'memoryAutoInject')) {
         Assert-Equal 1 @($schema | Where-Object { $_.key -eq $key }).Count
     }
 
     $values = Get-OcTunableOptionValues
     Assert-Equal 40 ([int]($values['maxSteps']))
     Assert-Equal 2000 ([int]($values['maxReadLines']))
+    Assert-Equal 100000 ([int]($values['maxToolOutputCeiling']))
 
     Assert-True (Set-OcTunableOption -Key 'maxSteps' -Value 12).ok
     Assert-Equal 12 ([int]((Get-OcConfig).options.maxSteps))
@@ -1412,6 +1413,14 @@ Run-Test 'options: tunable schema validates and persists' {
     Assert-False (Set-OcTunableOption -Key 'nope' -Value 1).ok
     Assert-False (Set-OcTunableOption -Key 'maxSteps' -Value 'abc').ok
 
+    # The hard ceiling is editable but cannot be disabled, so 0 is rejected.
+    Assert-True (Set-OcTunableOption -Key 'maxToolOutputCeiling' -Value 120000).ok
+    Assert-Equal 120000 ([int]((Get-OcConfig).options.maxToolOutputCeiling))
+    $disabled = Set-OcTunableOption -Key 'maxToolOutputCeiling' -Value 0
+    Assert-False $disabled.ok
+    Assert-Match 'at least 1' ([string]$disabled.error)
+    Assert-Equal 120000 ([int]((Get-OcConfig).options.maxToolOutputCeiling))
+
     # Changes are written to the (isolated) user config.
     $saved = Read-OcJsonFile -Path (Get-OcUserConfigPath)
     Assert-Equal 12 ([int]$saved.options.maxSteps)
@@ -1419,8 +1428,10 @@ Run-Test 'options: tunable schema validates and persists' {
     # Restore, because this config is shared by the rest of the suite.
     [void](Set-OcTunableOption -Key 'maxSteps' -Value 40)
     [void](Set-OcTunableOption -Key 'maxToolOutputLines' -Value 2000)
+    [void](Set-OcTunableOption -Key 'maxToolOutputCeiling' -Value 100000)
     [void](Set-OcTunableOption -Key 'showThinking' -Value $true)
     Assert-Equal 40 ([int]((Get-OcConfig).options.maxSteps))
+    Assert-Equal 100000 ([int]((Get-OcConfig).options.maxToolOutputCeiling))
 }
 
 Run-Test 'commands: custom markdown slash command' {

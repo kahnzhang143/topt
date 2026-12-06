@@ -905,6 +905,7 @@ function Get-OcTunableOptionSchema {
 
         @{ key = 'maxToolOutput'; path = @('options', 'maxToolOutput'); group = 'output'; type = 'int'; min = 0; max = 100000000; step = 1000; default = 50000 },
         @{ key = 'maxToolOutputLines'; path = @('options', 'maxToolOutputLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
+        @{ key = 'maxToolOutputCeiling'; path = @('options', 'maxToolOutputCeiling'); group = 'output'; type = 'int'; min = 1; max = 100000000; step = 1000; default = 100000 },
         @{ key = 'maxReadLines'; path = @('options', 'maxReadLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },
         @{ key = 'undo'; path = @('options', 'undo'); group = 'output'; type = 'bool'; default = $true },
         @{ key = 'autoLint'; path = @('options', 'autoLint'); group = 'output'; type = 'bool'; default = $true },
