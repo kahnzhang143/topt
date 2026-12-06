@@ -128,10 +128,25 @@ function Get-OcWebAllowedHosts {
     $configured = ''
     try { $configured = [string](Get-OcConfig).ui.webAllowedHosts } catch { }
     foreach ($item in @($configured -split ',')) {
-        $value = ([string]$item).Trim().ToLowerInvariant()
+        # Accept what a user would actually type: 'mybox:7788', 'http://mybox/' or
+        # 'mybox'. The comparison strips the port, so a stored port would never match.
+        $value = Get-OcWebAllowedHostValue -Value ([string]$item)
         if ($value) { [void]$hosts.Add($value) }
     }
     return $hosts
+}
+
+function Get-OcWebAllowedHostValue {
+    # 'http://MyBox:7788/path' -> 'mybox', '[::1]:7788' -> '::1'.
+    param([string]$Value)
+
+    $text = ([string]$Value).Trim()
+    if (-not $text) { return '' }
+    $schemeEnd = $text.IndexOf('://')
+    if ($schemeEnd -gt 0) { $text = $text.Substring($schemeEnd + 3) }
+    $slash = $text.IndexOf('/')
+    if ($slash -ge 0) { $text = $text.Substring(0, $slash) }
+    return (Get-OcWebHostName -Value $text)
 }
 
 function Get-OcWebHostName {
@@ -573,32 +588,65 @@ function Get-OcWebStatus {
 }
 
 function Get-OcWebExport {
+    param([string]$Arguments = '', $State = $null)
+
     $session = $script:Session
     if (-not $session) { return @{ ok = $false; error = 'No session is active.' } }
 
-    # The file is written into the workspace (not the data directory) so the next
-    # session can read it back in; the notice tells the page where it landed.
+    $readOnly = $false
+    if ($State) { $readOnly = [bool]$State.ReadOnly }
+
+    $path = ''
+    if ($Arguments) {
+        $candidate = $Arguments.Trim().Trim('"', "'")
+        if ($candidate) {
+            if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path (Get-OcProjectRoot) $candidate }
+            try { $candidate = [System.IO.Path]::GetFullPath($candidate) } catch { $candidate = '' }
+            # A browser triggered write stays inside the workspace.
+            if (-not $candidate -or -not (Test-OcPathWithin -Path $candidate -Root (Get-OcProjectRoot))) {
+                return @{ ok = $false; error = 'The export path has to be inside the workspace.' }
+            }
+            $path = $candidate
+        }
+    }
+
+    # No path means the workspace, unless the session is read-only.
     try {
-        $path = Export-OcSessionMarkdown -Session $session
+        $path = Export-OcSessionMarkdown -Session $session -Path $path -ReadOnly:$readOnly
     }
     catch {
         return @{ ok = $false; error = $_.Exception.Message }
     }
 
+    $inWorkspace = $true
+    try { $inWorkspace = Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot) } catch { $inWorkspace = $false }
     $relative = $path
-    try {
-        if (Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot)) { $relative = ConvertTo-OcRelativePath -Path $path }
+    if ($inWorkspace) {
+        try { $relative = ConvertTo-OcRelativePath -Path $path } catch { $relative = $path }
     }
-    catch { }
 
-    $notice = @('### Exported', '', '`' + $relative + '`', '', 'Start a new session in this workspace and ask it to read that file to continue where this one stopped.') -join "`n"
+    $notice = New-Object System.Collections.Generic.List[string]
+    $notice.Add('### Exported')
+    $notice.Add('')
+    $notice.Add('`' + $relative + '`')
+    $notice.Add('')
+    $notice.Add('Start a new session in this workspace and ask it to read that file to continue where this one stopped.')
+    if (-not $inWorkspace) {
+        $notice.Add('')
+        $notice.Add('The session is read-only, so the file went to the data directory instead of the workspace.')
+    }
+    else {
+        $notice.Add('')
+        $notice.Add('`/commit` runs `git add -A`, so it would include this file; add it to `.gitignore` if you do not want that.')
+    }
+
     return @{
         ok       = $true
         kind     = 'markdown'
         title    = [string]$session.title
         path     = $relative
         fullPath = $path
-        markdown = $notice
+        markdown = ($notice -join "`n")
     }
 }
 
@@ -745,7 +793,7 @@ function Invoke-OcWebCommand {
                 data     = @{ current = [string]$State.Project; items = $items }
             }
         }
-        'export' { return (Get-OcWebExport) }
+        'export' { return (Get-OcWebExport -Arguments $Arguments -State $State) }
         'init' {
             $path = Join-Path (Get-OcProjectRoot) 'AGENTS.md'
             if (Test-Path -LiteralPath $path) {

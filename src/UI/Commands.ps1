@@ -675,9 +675,29 @@ Describe what this project does and where the important code lives.
         '/export' {
             # The transcript goes into the workspace itself, so the next session can
             # simply read it back in (thinking, replies and tool results included).
+            # /export <path> picks another file; a read-only session stays out of the
+            # workspace and writes into the data directory instead.
             try {
-                $path = Export-OcSessionMarkdown
+                $exportPath = ''
+                if ($arguments) {
+                    $exportPath = $arguments.Trim().Trim('"', "'")
+                    if ($exportPath -and -not [System.IO.Path]::IsPathRooted($exportPath)) {
+                        $exportPath = Join-Path (Get-OcProjectRoot) $exportPath
+                    }
+                    if ($exportPath) { $exportPath = [System.IO.Path]::GetFullPath($exportPath) }
+                }
+                $readOnly = $false
+                if ($script:PermissionOptions) { $readOnly = [bool]$script:PermissionOptions.ReadOnly }
+                $path = Export-OcSessionMarkdown -Path $exportPath -ReadOnly:$readOnly
                 Write-OcSuccess (Get-OcText 'Exported to {0}' @($path))
+                $inWorkspace = $true
+                try { $inWorkspace = Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot) } catch { $inWorkspace = $false }
+                if (-not $inWorkspace) {
+                    Write-OcInfo (Get-OcText 'The session is read-only, so the export went to the data directory instead of the workspace.')
+                }
+                elseif (-not $readOnly) {
+                    Write-OcInfo (Get-OcText '/commit runs git add -A, so it would include this file; add it to .gitignore if you do not want that.')
+                }
             }
             catch {
                 Write-OcError $_.Exception.Message

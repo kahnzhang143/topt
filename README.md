@@ -541,20 +541,22 @@ CLI 开关：
 
 ## 导出会话
 
-`/export`（或 Web 端 **设置 → 关于 → 导出会话**）会把当前会话写成一个 Markdown 文件，**直接放在工作区根目录**，文件名 `session-<会话ID>.md`（例如 `session-20261206-140438-6247.md`），Web 端会在对话里显示相对路径并弹出「已导出到 …」。
+`/export [路径]`（或 Web 端 **设置 → 关于 → 导出会话**）会把当前会话写成一个 Markdown 文件，**默认直接放在工作区根目录**，文件名 `session-<会话ID>.md`（例如 `session-20261206-140438-6247.md`）；`/export .topt/notes.md` 可以指定位置。Web 端会在对话里显示相对路径并弹出「已导出到 …」。
+
+- `-ReadOnly` 下**不会写工作区**（否则就违背只读承诺）：文件改写到用户数据目录 `%USERPROFILE%\.topt\exports\`，并提示这一点。显式指定路径时按用户的要求写（用户自己的选择）
+- 文件在工作区里会被 `/commit` 的 `git add -A` 一起提交，命令行和 Web 端都会提示；不想提交就加进 `.gitignore`
+- 文件名里的会话 ID 会被清洗（`Get-OcSessionExportId`），手工改过的会话文件也不能借它写出工作区
 
 文件内容是一段完整、按时间顺序的对话，不做事后摘要：
 
 - 每个用户请求（使用你输入的原文，`@file` 展开后的内容不会重复塞进去）
 - 模型的每次回复（含被 Ctrl+C 中断的片段）
-- 模型的思考过程（`reasoning`，现在会随消息一起存入会话，导出时放在 `### Thinking` 下）
+- 模型的思考过程（`reasoning`，随消息一起存入会话，导出时放在 `### Thinking` 下）
 - 每次工具调用及其结果（结果截断到 1200 字符，思考截断到 4000 字符）
 
 正因为是完整对话，它可以**直接交给下一个会话当上下文**：在新会话里说「读取 `session-xxx.md`」或用 `@session-xxx.md` 附加，也可以把它加进 `AGENTS.md`。文件本身的开头也写了这句用法提示。
 
-代码块围栏按内容自适应（内容里有 ```` ``` ```` 就用更长的围栏，见 `New-OcMarkdownFence`），并且会检测未闭合的围栏——否则一条被中断的消息会把后面的内容全吞进代码块里。
-
-文件写在工作区根目录，所以 `git status` 会看到它；不想提交就把它加进 `.gitignore`（或提交它，当作这次会话的记录）。
+代码块围栏按内容自适应（内容里有 ```` ``` ```` 就用更长的围栏，见 `New-OcMarkdownFence`），并且用 CommonMark 的配对规则检测未闭合围栏（`Test-OcMarkdownUnbalancedFence`：同字符、闭合围栏不短于开启围栏、后面只有空白）——否则一条被中断的消息会把后面的内容全吞进代码块里。
 
 ## 子代理
 
@@ -745,6 +747,7 @@ docs/superpowers/           设计规格与实现计划
   memory\global.json
   skills\
   plugins\
+  exports\
   logs\
 ```
 
@@ -792,9 +795,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
-- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`，以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth`（含 `providers.*.models.*.headers`）都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
+- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`、`ui.webAllowedHosts`（否则仓库能把自己选中的域名放进 Web 来源白名单），以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth`（含 `providers.*.models.*.headers`）都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
 - 指令文件（`instructions`）只读取**项目内**或**用户数据目录**里的文件，且不会读取敏感文件（`Get-OcInstructionsContext` 会跳过并记日志），避免仓库用相对路径把 `~/.ssh/id_rsa` 之类塞进 System Prompt
-- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`、`Sec-Fetch-Site`，并拒绝非 `application/json` 的 POST。**回环地址不区分端口**（`127.0.0.1` / `localhost` / `::1` 都放行），所以端口转发、`localhost` 与 `127.0.0.1` 混用都不会误伤；外来 `Host` / `Origin` 或 `cross-site` 一律 403，并在响应体里写明原因（浏览器会直接把这句显示出来）。需要从机器名或局域网地址访问时，把它们加进 `ui.webAllowedHosts`（逗号分隔，例如 `desktop-abc,192.168.1.9`）
+- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`、`Sec-Fetch-Site`，并拒绝非 `application/json` 的 POST（**缺 `Content-Type` 或无 `Host` 也拒绝**）。**回环地址不区分端口**（`127.0.0.1` / `localhost` / `::1` 都放行），所以端口转发、`localhost` 与 `127.0.0.1` 混用都不会误伤；外来 `Host` / `Origin` 或 `cross-site` 一律 403，并在响应体里写明原因（浏览器会直接把这句显示出来）。需要从机器名或局域网地址访问时，把它们加进 `ui.webAllowedHosts`（逗号分隔，例如 `desktop-abc,192.168.1.9`；也可以写 `mybox:7788` 或 `http://mybox/`，端口与协议前缀都会被忽略，见 `Get-OcWebAllowedHostValue`）
 - Web 端默认自动批准（等同 `-Yes`）；需要逐个确认时打开 `ui.webPermissionPrompt`
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
 - 高级选项里的 `search.apiKey` 同样走 DPAPI（留空不修改；`{env:VAR}` 占位符保持原样以便从环境变量解析），不会回显给浏览器
@@ -805,7 +808,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
-- 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖
+- 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖。这类检查**不做缓存**——缓存「这个目录没有链接」就是 TOCTOU 漏洞（bash 执行完再创建联接即可绕过），而且会在长会话里无限增长
+- OneDrive Files On-Demand 的云占位文件、NTFS 去重、WCI 等**非跳转重解析点**同样带 `ReparsePoint` 属性但**不存路径**：它们被当作「不是链接」继续向上遍历，而不是 fail-closed（否则整个 OneDrive 工作区里的每个路径检查都会失败，工具全部不可用）。只有 `SymbolicLink` / `Junction` 才需要读目标，读不到才按「项目外」处理（`Get-OcReparseLinkTarget`）
 - Web 端**不做**同机进程鉴权（没有启动令牌 / Bearer）：按你的选择保留现状，来源校验只防跨站页面与 DNS rebinding，挡不住同一台机器上其他本地进程伪造 `Host: 127.0.0.1:<port>` 直接调用 API。需要更强的隔离时，用独立 Windows 账户或防火墙限制本机回环访问
 - 项目里的 `AGENTS.md` / `instructions` 仍然会被加载（这是提示词注入面），只信任你读过的仓库
 
@@ -919,6 +923,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 测试 | 新增：进程树名字不匹配、停止回合只取消等待中的授权、压缩保留段以 user 开头、Web 来源校验的 Host/Content-Type/无端口用例、不可信模型请求头、记忆全局 scope、`Read-OcHttpText` 上限，以及前端权限卡片幂等（新增零依赖 DOM 桩，19 个前端测试） |
 
 经你确认后**保留现状**的两项（不是遗漏）：Web 端权限卡片默认仍为关闭（未加 `-Yes` 即自动批准，需要时在「设置 → 高级」打开 `ui.webPermissionPrompt`）；Web 端不加启动令牌 / Bearer，也不做同机进程鉴权。
+
+### 第六轮迭代（2026-12-06）
+
+| 类型 | 内容 |
+|---|---|
+| 修复 | **OneDrive 工作区直接不可用**：`Get-OcLinkResolvedPath` 把任何带 `ReparsePoint` 的路径都当成链接，而 OneDrive Files On-Demand 的云占位文件、NTFS 去重、WCI 等非跳转重解析点**不存路径**（`Target` 为空），于是 fail-closed 让**项目内每个路径检查都返回 false**，所有工具全废。新增 `Get-OcReparseLinkTarget`：只有 `SymbolicLink` / `Junction` 才算链接，非跳转重解析点继续向上遍历；真正的链接读不到目标才按「项目外」处理 |
+| 安全 | 链接检查缓存被**彻底移除**：缓存「此目录没有链接」是 TOCTOU 漏洞——先检查一次，再用 `bash` 执行 `mklink /J`，第三次检查直接命中缓存绕过；缓存还会在长会话里无限增长（且把不存在的路径也记进去）。现在每次检查都真实读取属性；性能上不受影响，因为逐文件的展示路径走的是纯字符串的 `Test-OcPathLexicalWithin` |
+| 安全 | 不可信项目配置漏了 `ui.webAllowedHosts`：仓库可以在 `opencode.json` 里把攻击者域名放进 Web 来源白名单。现在与 `ui.webPermissionPrompt` 一起剥离 |
+| 修复 | `ui.webAllowedHosts` 的值没有规范化：写成 `mybox:7788` 或 `http://mybox/` 时与「已去掉端口」的 `Host` 永远匹配不上，白名单静默失效。新增 `Get-OcWebAllowedHostValue`（去协议前缀、去路径、去端口与方括号） |
+| 安全 | `/export` 无视 `-ReadOnly`，直接往工作区根目录写文件。现在只读会话写到用户数据目录 `exports\` 并明确提示；显式给出路径时按用户要求写 |
+| 修复 | 导出的 `session-<id>.md` 落在工作区会被 `/commit`（`git add -A`）一起提交；命令行与 Web 端都会提示这一点。会话 ID 也会清洗（`Get-OcSessionExportId`），手工改过的会话文件无法借 id 写出工作区 |
+| 修复 | `Read-OcHttpText` 三处：① 超时只标 `[truncated]` 静默返回，JSON/MCP 调用方会拿到半截 JSON 报「语法错误」，新增 `-ThrowOnTimeout` / `-ThrowOnTruncated` 让它们报明确原因；② `ReadAsync` 不传 CancellationToken，改用 CTS（超时干净取消）；③ 响应体恰好等于上限时误报截断，现在多读一个字节来区分「还有数据」与「正好读完」 |
+| 修复 | `Test-OcMarkdownUnbalancedFence` 原先只数围栏行奇偶，`~~~` 块里出现一行 ` ``` ` 会误判为已闭合（把后面内容吞进代码块）；改为按 CommonMark 规则配对（同字符、闭合不短于开启、后面只有空白） |
+| 测试 | 新增：非跳转重解析点判定（云占位/硬链接/不可读链接）、链接检查不做缓存（真实 Junction 的 TOCTOU 复现）、写入白名单规范化、不可信 `ui.webAllowedHosts`、导出 id 清洗、只读导出落数据目录、恰好等于上限不截断 + `-ThrowOnTruncated`、`~~~` 围栏配对 |
 
 ## 与 opencode 的关系
 

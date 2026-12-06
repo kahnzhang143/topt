@@ -133,17 +133,24 @@ function Read-OcHttpText {
     # Reads a response body with a hard byte cap and a read deadline. ReadAsStringAsync
     # offers neither, so a hostile or runaway server could otherwise exhaust memory or
     # hold the turn open forever.
+    #
+    # A truncated body is useless to a JSON caller (the parse error hides the real
+    # cause), so those pass -ThrowOnTimeout and -ThrowOnTruncated. The body is read one
+    # byte past the cap to tell "the response is exactly MaxBytes" from "there is more".
     param(
         $Response,
         [int]$MaxBytes = 2097152,
-        [int]$TimeoutSeconds = 60
+        [int]$TimeoutSeconds = 60,
+        [switch]$ThrowOnTimeout,
+        [switch]$ThrowOnTruncated
     )
 
-    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+    $limit = [Math]::Max(1, $MaxBytes)
     $stream = $null
     $memory = New-Object System.IO.MemoryStream
-    $remaining = [Math]::Max(1, $MaxBytes)
+    $cancellation = New-Object System.Threading.CancellationTokenSource
     $truncated = $false
+    $timedOut = $false
 
     $encoding = [System.Text.Encoding]::UTF8
     try {
@@ -153,30 +160,53 @@ function Read-OcHttpText {
     catch { $encoding = [System.Text.Encoding]::UTF8 }
 
     try {
+        try { $cancellation.CancelAfter([Math]::Max(1, $TimeoutSeconds) * 1000) } catch { }
         $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        while ($remaining -gt 0) {
-            $size = [Math]::Min(65536, $remaining)
+
+        while ($true) {
+            $size = [Math]::Min(65536, ($limit + 1) - [int]$memory.Length)
+            if ($size -le 0) { $truncated = $true; break }
             $buffer = New-Object byte[] $size
-            $readTask = $stream.ReadAsync($buffer, 0, $size)
-            $left = ($deadline - (Get-Date)).TotalMilliseconds
-            if ($left -le 0 -or -not $readTask.Wait([int][Math]::Max(1, $left))) {
+            $count = 0
+            try {
+                # The token makes the pending read cancel itself on the deadline instead
+                # of being abandoned when the stream is disposed.
+                $count = $stream.ReadAsync($buffer, 0, $size, $cancellation.Token).GetAwaiter().GetResult()
+            }
+            catch {
+                if ($cancellation.IsCancellationRequested) { $timedOut = $true; break }
+                throw
+            }
+            if ($count -le 0) { break }
+
+            $room = $limit - [int]$memory.Length
+            if ($count -gt $room) {
+                # Only the extra byte(s) beyond the cap arrived: there is more data.
+                if ($room -gt 0) { $memory.Write($buffer, 0, $room) }
                 $truncated = $true
                 break
             }
-            $count = $readTask.GetAwaiter().GetResult()
-            if ($count -le 0) { break }
             $memory.Write($buffer, 0, $count)
-            $remaining -= $count
         }
-        if ($remaining -le 0) { $truncated = $true }
     }
     finally {
+        try { $cancellation.Dispose() } catch { }
         if ($stream) { $stream.Dispose() }
     }
 
-    $text = ''
-    try { $text = $encoding.GetString($memory.ToArray()) } catch { $text = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()) }
+    $bytes = $memory.ToArray()
     $memory.Dispose()
+    $text = ''
+    try { $text = $encoding.GetString($bytes) } catch { $text = [System.Text.Encoding]::UTF8.GetString($bytes) }
+
+    if ($timedOut) {
+        if ($ThrowOnTimeout) { throw ("Reading the response body timed out after " + $TimeoutSeconds + " seconds.") }
+        $truncated = $true
+    }
+    if ($truncated -and $ThrowOnTruncated -and -not $timedOut) {
+        throw ("The response body is larger than the " + $limit + " byte limit.")
+    }
+
     return @{ Text = $text; Truncated = $truncated }
 }
 
@@ -342,7 +372,7 @@ function Invoke-OcRestJson {
     $result = Invoke-OcHttp -Method $Method -Url $Url -Headers $Headers -Body $bodyText -HeaderTimeout $HeaderTimeout
     $response = $result.Response
     try {
-        $text = (Read-OcHttpText -Response $response -MaxBytes 8388608 -TimeoutSeconds 120).Text
+        $text = (Read-OcHttpText -Response $response -MaxBytes 8388608 -TimeoutSeconds 120 -ThrowOnTimeout -ThrowOnTruncated).Text
     }
     finally {
         $response.Dispose()

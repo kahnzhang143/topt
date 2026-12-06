@@ -251,13 +251,36 @@ function New-OcMarkdownFence {
 function Test-OcMarkdownUnbalancedFence {
     # True when the text leaves a code block open: everything the export writes next
     # would land inside that block, so such a message gets fenced instead.
+    #
+    # Pairing follows the CommonMark rules (same fence character, closing run at least
+    # as long as the opener, nothing but whitespace after it). Counting fence lines
+    # instead would misjudge a ~~~ block that contains a ``` line.
     param([string]$Text)
 
-    $count = 0
+    $openChar = ''
+    $openLength = 0
     foreach ($line in @([string]$Text -split "`n")) {
-        if ($line -match '^\s*(`{3,}|~{3,})') { $count++ }
+        $trimmed = $line.TrimStart()
+        if (-not $trimmed) { continue }
+        if ($line.Length - $trimmed.Length -gt 3) { continue }
+        $char = $trimmed[0]
+        if ($char -ne '`' -and $char -ne '~') { continue }
+        $run = 0
+        while ($run -lt $trimmed.Length -and $trimmed[$run] -eq $char) { $run++ }
+        if ($run -lt 3) { continue }
+        $rest = $trimmed.Substring($run).Trim()
+
+        if (-not $openChar) {
+            $openChar = $char
+            $openLength = $run
+            continue
+        }
+        if ($char -eq $openChar -and $run -ge $openLength -and -not $rest) {
+            $openChar = ''
+            $openLength = 0
+        }
     }
-    return (($count % 2) -ne 0)
+    return ($openChar -ne '')
 }
 
 function Get-OcSessionExportPath {
@@ -270,8 +293,18 @@ function Get-OcSessionExportPath {
         $session = $script:Session
         if ($session) { $Id = [string]$session.id }
     }
-    $name = 'session-' + $Id + '.md'
+    $name = 'session-' + (Get-OcSessionExportId -Id $Id) + '.md'
     return (Join-Path $ProjectRoot $name)
+}
+
+function Get-OcSessionExportId {
+    # The id comes out of a session file, so it is sanitized: a hand edited (or hostile)
+    # id must not be able to walk out of the workspace.
+    param([string]$Id)
+
+    $safe = ([string]$Id -replace '[^A-Za-z0-9._-]', '_').Trim('.')
+    if (-not $safe) { $safe = 'session' }
+    return $safe
 }
 
 function Get-OcSessionExportMarkdown {
@@ -408,14 +441,24 @@ function Get-OcSessionExportMarkdown {
 }
 
 function Export-OcSessionMarkdown {
-    # Writes the session document into the workspace and returns the path.
-    param($Session, [string]$Path = '')
+    # Writes the session document and returns the path.
+    # -Path is honoured as given (the user asked for that file). Otherwise the export
+    # goes into the workspace, except in a read-only session: -ReadOnly promises that
+    # nothing is written there, so the data directory is used instead.
+    param($Session, [string]$Path = '', [switch]$ReadOnly)
 
     $session = $Session
     if ($null -eq $session) { $session = $script:Session }
     if ($null -eq $session) { throw 'No session is active.' }
 
-    if (-not $Path) { $Path = Get-OcSessionExportPath -Id ([string]$session.id) }
+    if (-not $Path) {
+        if ($ReadOnly) {
+            $Path = Join-Path (Join-Path (Get-OcDataDir) 'exports') ('session-' + (Get-OcSessionExportId -Id ([string]$session.id)) + '.md')
+        }
+        else {
+            $Path = Get-OcSessionExportPath -Id ([string]$session.id)
+        }
+    }
     $markdown = Get-OcSessionExportMarkdown -Session $session
     $directory = Split-Path -Parent $Path
     if ($directory -and -not (Test-Path -LiteralPath $directory)) {

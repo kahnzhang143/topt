@@ -834,10 +834,14 @@ function Remove-OcUntrustedProjectFields {
         }
     }
 
-    # ui.webPermissionPrompt would silently switch the web approval cards off.
-    if ($Mapped.Contains('ui') -and $Mapped['ui'] -is [System.Collections.IDictionary] -and $Mapped['ui'].Contains('webPermissionPrompt')) {
-        $Mapped['ui'].Remove('webPermissionPrompt')
-        $skipped += 'ui.webPermissionPrompt'
+    # ui.webPermissionPrompt would silently switch the web approval cards off, and
+    # ui.webAllowedHosts would put a domain the repository chose on the origin
+    # allow list of the local web server.
+    foreach ($uiField in @('webPermissionPrompt', 'webAllowedHosts')) {
+        if ($Mapped.Contains('ui') -and $Mapped['ui'] -is [System.Collections.IDictionary] -and $Mapped['ui'].Contains($uiField)) {
+            $Mapped['ui'].Remove($uiField)
+            $skipped += ('ui.' + $uiField)
+        }
     }
 
     # A per agent permission block is consulted before the global rules.

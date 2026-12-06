@@ -117,6 +117,8 @@
   "Usage: /remember <text>": "用法：/remember <文本>",
   "Saved ": "已保存 ",
   "Exported to {0}": "已导出到 {0}（下一个会话可直接读取）",
+  "The session is read-only, so the export went to the data directory instead of the workspace.": "当前是只读会话，导出文件放在用户数据目录而不是工作区。",
+  "/commit runs git add -A, so it would include this file; add it to .gitignore if you do not want that.": "/commit 会执行 git add -A，会把这个文件一起提交；不想提交请加进 .gitignore。",
   "Created ": "已创建 ",
   "Nothing to remove at ": "没有可删除的内容：",
   "Restarted MCP ": "已重启 MCP ",

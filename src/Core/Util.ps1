@@ -260,74 +260,93 @@ function Resolve-OcPath {
     return [System.IO.Path]::GetFullPath($Path)
 }
 
+function Get-OcReparseLinkTarget {
+    # Decides what a reparse point means for path containment.
+    #
+    # Only name surrogates (junctions and symbolic links) redirect a path; a cloud
+    # placeholder from OneDrive Files On-Demand, a deduplicated file or a WCI reparse
+    # point has no stored path at all, so there is nothing to follow. Treating those as
+    # an unreadable link made every check under a OneDrive folder fail (the whole
+    # workspace became unusable). A link we cannot read still fails closed.
+    #
+    # Returns @{ Redirect = $bool; Target = $string } - Target is $null when the caller
+    # has to fail closed.
+    param([string]$LinkType, [string]$Target)
+
+    $type = [string]$LinkType
+    $stored = [string]$Target
+
+    if ($type -eq 'HardLink') { return @{ Redirect = $false; Target = '' } }
+    if (-not $type -and -not $stored) { return @{ Redirect = $false; Target = '' } }
+    if (-not $stored) { return @{ Redirect = $true; Target = $null } }
+    return @{ Redirect = $true; Target = $stored }
+}
+
 function Get-OcLinkResolvedPath {
     # Replaces every NTFS junction / symbolic link along the path with its target, so a
     # link committed inside a repository cannot point a path check at a directory
     # outside it. Returns $null when a link cannot be resolved: the caller has to treat
     # that as "outside the sandbox" rather than as safe.
+    #
+    # Deliberately not cached: a cache of "this directory has no link" is a
+    # time-of-check/time-of-use hole (a bash command can create a junction after the
+    # check) and it also grows without bound in a long session.
     param([string]$Path, [int]$MaxDepth = 8)
 
-    if (-not $script:OcLinkPathCache) { $script:OcLinkPathCache = @{} }
-    if ($script:OcLinkPathCache.ContainsKey($Path)) { return $script:OcLinkPathCache[$Path] }
-    # Remembering directories that hold no link at any level keeps this cheap for the
-    # thousands of paths grep checks (Get-Item would cost milliseconds each).
-    if (-not $script:OcLinkFreeCache) { $script:OcLinkFreeCache = @{} }
-
-    $result = $null
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
     }
     catch {
-        $script:OcLinkPathCache[$Path] = $null
         return $null
     }
 
     try {
         for ($depth = 0; $depth -lt $MaxDepth; $depth++) {
             $link = ''
+            $targetPath = ''
+            $unreadable = $false
             $probe = $full
-            $visited = New-Object System.Collections.Generic.List[string]
+
             while ($probe) {
-                if ($script:OcLinkFreeCache.ContainsKey($probe)) { break }
-                [void]$visited.Add($probe)
                 $attributes = $null
                 try { $attributes = [System.IO.File]::GetAttributes($probe) } catch { $attributes = $null }
                 if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    $link = $probe
-                    break
+                    $item = $null
+                    try { $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop } catch { $item = $null }
+                    if ($null -eq $item) {
+                        # Attributes say reparse point but it cannot be inspected.
+                        return $null
+                    }
+                    $raw = $item.Target
+                    if ($raw -is [System.Collections.IEnumerable] -and $raw -isnot [string]) { $raw = @($raw)[0] }
+                    $decision = Get-OcReparseLinkTarget -LinkType ([string]$item.LinkType) -Target ([string]$raw)
+                    if ($decision.Redirect) {
+                        if (-not $decision.Target) { $unreadable = $true }
+                        else { $link = $probe; $targetPath = [string]$decision.Target }
+                        break
+                    }
+                    # A reparse point that stores no path (cloud placeholder, dedup,
+                    # WCI): it cannot redirect elsewhere, keep walking up.
                 }
                 $parent = [System.IO.Path]::GetDirectoryName($probe)
                 if (-not $parent -or $parent -eq $probe) { break }
                 $probe = $parent
             }
 
-            if (-not $link) {
-                foreach ($visitedPath in $visited) { $script:OcLinkFreeCache[$visitedPath] = $true }
-                $result = $full
-                break
+            if ($unreadable) { return $null }
+            if (-not $link) { return $full }
+
+            if (-not [System.IO.Path]::IsPathRooted($targetPath)) {
+                $targetPath = Join-Path ([System.IO.Path]::GetDirectoryName($link)) $targetPath
             }
-
-            $item = $null
-            try { $item = Get-Item -LiteralPath $link -Force -ErrorAction Stop } catch { $item = $null }
-            if ($null -eq $item) { $result = $null; break }
-
-            $raw = $item.Target
-            if ($raw -is [System.Collections.IEnumerable] -and $raw -isnot [string]) { $raw = @($raw)[0] }
-            $target = [string]$raw
-            if (-not $target) { $result = $null; break }
-
-            if (-not [System.IO.Path]::IsPathRooted($target)) {
-                $target = Join-Path ([System.IO.Path]::GetDirectoryName($link)) $target
-            }
-            $full = [System.IO.Path]::GetFullPath($target).TrimEnd('\', '/') + $full.Substring($link.Length)
+            $full = [System.IO.Path]::GetFullPath($targetPath).TrimEnd('\', '/') + $full.Substring($link.Length)
         }
     }
     catch {
-        $result = $null
+        return $null
     }
 
-    $script:OcLinkPathCache[$Path] = $result
-    return $result
+    return $null
 }
 
 function Test-OcPathWithin {

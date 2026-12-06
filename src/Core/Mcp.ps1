@@ -165,7 +165,7 @@ function Send-OcMcpHttpRequest {
             return Read-OcMcpSseResult -Response $response -RequestId ([int]$requestId) -Server $Server
         }
 
-        $text = [string](Read-OcHttpText -Response $response -MaxBytes 4194304 -TimeoutSeconds 60).Text
+        $text = [string](Read-OcHttpText -Response $response -MaxBytes 4194304 -TimeoutSeconds 60 -ThrowOnTimeout -ThrowOnTruncated).Text
         if ([string]::IsNullOrWhiteSpace($text)) {
             throw "MCP '$($Server.Name)' $Method returned an empty response."
         }
