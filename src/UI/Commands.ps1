@@ -149,7 +149,7 @@ function Invoke-OcGitCommand {
 
     if (-not (Test-OcCommand -Name 'git')) { throw 'git is not installed or not on PATH.' }
     $root = Get-OcProjectRoot
-    $lines = @(& git -C $root @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    $lines = Invoke-OcNativeCapture -FilePath 'git' -Arguments (@('-C', $root) + @($Arguments))
     $exitCode = $LASTEXITCODE
     return @{
         exitCode = $exitCode

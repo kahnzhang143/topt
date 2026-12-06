@@ -69,6 +69,7 @@ topt -Web -WebPort 8080   # 换端口
 | 工具调用 | 每个工具一张可折叠卡片，**默认收起**，点开看细节；用调用 id 精确配对，`edit` / `write` / `patch` 显示彩色 diff，其余显示输出，均可复制；执行失败会自动展开 |
 | 活动指示 | 顶栏显示当前阶段（等待响应 / 生成中 / 正在调用某工具）与**已用秒数**，运行中的工具卡片同步计时，长时间等待不会看起来像卡死 |
 | 提问 | 模型调用 `question` 时弹出选择卡片，点选项或自行输入后回车提交；页面刷新会自动恢复未答的卡片 |
+| 权限 | 默认自动批准（等同 `-Yes`）；打开「高级 → Web 端弹卡片确认」后，每个需要授权的动作弹卡片：允许一次 / 本会话始终允许 / 拒绝，`bash` 还可顺手改命令；页面刷新同样会恢复未答的卡片 |
 | 用量 | 每个回合显示模型、上下文占用、tokens、缓存命中与耗时，顶栏显示上下文占用 |
 | 会话 | 侧栏搜索、重命名、删除；切换会话会重放历史（含工具调用） |
 | 命令 | 输入 `/` 弹出命令面板：`/diff` `/undo` `/compact` `/todo` `/status` `/export` `/init` `/theme` `/language` `/models` `/workspace` `/mcp restart` 等；只能命令行跑的（`/review` `/commit`）会明确提示 |
@@ -86,6 +87,7 @@ GET  /api/stream             SSE 事件流（连接即推送 ready 快照与状�
 POST /api/chat               发送消息 {"text": "...", "images": [{"mediaType","data","name"}]}
 POST /api/cancel             取消当前回合
 POST /api/question           回答待决提问 {"id", "answers": [{"selected": [0], "text": ""}]}，或 {"id", "cancelled": true}
+POST /api/permission         回答待决授权 {"id", "decision": "allow|always|deny", "command"}
 GET  /api/commands           斜杠命令与工具名列表
 POST /api/command            执行命令 {"name": "/diff", "args": ""}
 GET  /api/files?query=       项目文件补全
@@ -183,6 +185,8 @@ topt -Project C:\path\to\新项目
 5. `-Config <path>`
 6. 环境变量（`OPENCODE_PS_MODEL`）
 7. CLI 参数（`-Model`、`-Agent`）
+
+第 3、4 层是项目级配置：其中的 `plugins`、`mcp`、`permission(s)` 与 `providers.*` 的密钥/地址字段默认被忽略，直到用 `topt -TrustProject` 信任过该工作区（见「安全」）。
 
 最小自定义服务商示例：
 
@@ -440,6 +444,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 搜索 | `search.baseURL` | 空 | SearxNG 地址，仅 `provider=searxng` 时使用 |
 | 搜索 | `search.apiKey` | 空 | Brave / Bing 密钥（界面里不回显，留空表示不修改；明文存用户配置，也可用环境变量） |
 | 界面 | `ui.expandDetails` | false | 思考过程与工具卡片（bash 等）默认展开；false = 默认折叠 |
+| 界面 | `ui.webPermissionPrompt` | false | Web 端改为弹卡片确认权限（关闭 = 等同 `-Yes` 自动批准） |
 | 记忆 | `memory.enabled` | true | 启用记忆与自动注入 |
 | 记忆 | `memory.autoInject` | 5 | 每次自动注入的记忆条数 |
 | 记忆 | `memory.autoExtract` | false | 提示模型主动保存持久事实（提示词级） |
@@ -482,6 +487,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 - `edit` / `write` / `bash` / `webfetch` / `websearch`：询问
 - 项目外路径：询问
 - 敏感文件（`security.sensitivePatterns`，默认含 `.env`、`*.pem`、`*_key`、`id_rsa` 等）：额外再询问
+- `websearch` / `webfetch` 的输出同样受上面所有限制；`grep` 会**跳过**敏感文件并把跳过数量写在结果里，所以敏感内容不会经由搜索进入上下文
 
 > 敏感文件规则是**附加**限制，不会替换工具本身的动作：因此 `-ReadOnly`（以及 `plan` / `review` 这类只读 agent）对敏感文件的写入依然会被拒绝，而不是因为匹配到敏感模式就放行。
 
@@ -504,17 +510,19 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 }
 ```
 
-规则使用 PowerShell 通配符，**最长匹配优先**。确认时：
+规则使用 PowerShell 通配符，**最长匹配优先**（长度按数值比较，所以 `git push *` 一定盖过 `git *`）。确认时：
 
 - `y` 本次允许
 - `n` 拒绝
 - `a` 本会话始终允许该动作+资源
 - `e` 仅 `bash`：编辑命令后再执行
 
+Web 端默认与 `-Yes` 等价（自动批准，因为它只监听 `127.0.0.1`）。打开「设置 → 高级 → 界面 → Web 端弹卡片确认」（`ui.webPermissionPrompt`）后改为在对话里弹卡片：**允许一次 / 本会话始终允许 / 拒绝**，`bash` 还可以顺手改命令；卡片未作答期间模型会一直等（受 `options.questionTimeout` 限制，超时按拒绝处理）。
+
 CLI 开关：
 
 - `-Yes`：自动批准所有 `ask`（`deny` 仍然拒绝）
-- `-ReadOnly`：禁止 `edit` / `write` / `bash`
+- `-ReadOnly`：禁止 `edit` / `write` / `bash`，也禁止切换工作区
 
 `plan` agent 默认拒绝编辑；`explore` 子代理只拿到只读工具。
 
@@ -573,7 +581,8 @@ CLI 开关：
 - 工具名格式 `mcp__<server>__<tool>`
 - MCP 工具默认需要权限确认
 - 启动失败只警告，不阻塞主流程
-- `/mcp restart <name>` 重启
+- `/mcp restart <name>` 重启（结果同步返回，失败会直接报错，不会先提示成功）
+- Web 端每个回合在**自己的运行空间**里启动一份 MCP server（否则 Web 对话看不到任何 MCP 工具），回合结束即停止；极端情况下被取消的回合由服务端回收这些子进程
 
 老式 HTTP+SSE（`GET /sse` 取 endpoint 的旧协议）不支持，请把 `url` 指向服务端的 streamable HTTP 端点（常见为 `/mcp`）。
 
@@ -766,14 +775,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 - 默认对编辑、命令、外部路径要求确认
 - 只读场景建议 `-ReadOnly`
-- 不要在不信任的仓库中自动加载项目插件；本项目默认不加载
+- 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、以及 `providers.*` 的 `baseURL` / `apiKey` / `headers` 会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
+- Web 端只接受来自本机页面的请求：校验 `Host`、`Origin`，并拒绝 `Sec-Fetch-Site: cross-site`，因此恶意网页无法借 CSRF / DNS rebinding 调用本地 API（`/api/workspace/switch`、`/api/chat` 都受影响）
+- Web 端默认自动批准（等同 `-Yes`）；需要逐个确认时打开 `ui.webPermissionPrompt`
 - `/connect` 默认用 Windows DPAPI 加密 API key；同一 Windows 用户可解密，能防止顺手查看和配置同步泄露，但不能防同一用户下的恶意程序
+- 高级选项里的 `search.apiKey` 同样走 DPAPI（留空不修改；`{env:VAR}` 占位符保持原样以便从环境变量解析），不会回显给浏览器
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
 - 敏感文件规则是**附加**限制：`-ReadOnly` 与 `plan` / `review` 只读 agent 对敏感文件的写入依然会被拒绝（不会因为命中敏感模式就被放行）
+- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；否则退回串行并正常询问
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
-- 不要把密钥写进项目里的 `opencode.json`
+- `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`
+- 项目里的 `AGENTS.md` / `instructions` 仍然会被加载（这是提示词注入面），只信任你读过的仓库
 
 ## 故障排查
 
@@ -817,6 +831,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 修复 | Web 监听循环阻塞在 accept，入队的服务端命令要等下一个请求才生效（表现为「切了工作区但界面还是旧的」）；改为 250ms 分片等待，命令立即执行 |
 | 修复 | 会话文件被删除（或传入的会话 id 失效）后 Web 端每个请求都返回 500；现在警告并回退为新建会话 |
 | 修复 | Web 端 500 响应没有响应体，前端只看到「HTTP 500」；现在返回 JSON 错误信息 |
+
+### 第三轮迭代（2026-12-06）
+
+逐条复核上一轮审查报告后确认并修复（误报的项目见本节末尾）：
+
+| 类型 | 内容 |
+|---|---|
+| 安全 | 权限规则的“最长匹配”用字符串比较长度（`[string]$pattern.Length`），导致 `"5"` 大于 `"10"`：`git *` 会盖过 `git push *`。改为数值比较，并加回归测试 |
+| 安全 | 并行只读工具只检查普通动作，不看敏感文件/项目外路径，且子运行空间强制 `Yes=$true; ReadOnly=$false`：`read .env`、`read C:\Windows\...` 可在无人值守下执行。改为“敏感路径 + 项目外路径一律不并行”，并让子运行空间沿用真实权限状态 |
+| 安全 | `grep` 会把 `.env`、`secrets.*` 的内容直接送进上下文（绕开敏感文件检查）。现在会跳过敏感文件并在结果里标注跳过数量 |
+| 安全 | 项目 `opencode.json` 里的 `plugins` / `mcp` / `permission(s)` / `providers.*` 密钥与地址会被直接执行或生效（克隆不信任仓库即等于跑它的代码）。现在默认忽略并告警，确认后用 `topt -TrustProject` 信任该工作区（记在 `trusted.json`） |
+| 安全 | Web 端没有来源校验：任意恶意网页都能 CSRF 调用本地 API（含 `/api/workspace/switch`，叠加自动批准 = 0-click 执行）。现在校验 `Host` / `Origin` 并拒绝 `Sec-Fetch-Site: cross-site` |
+| 安全 | `search.apiKey` 明文写进 `config.json`。改为与 provider key 相同的 DPAPI 加密（`{env:VAR}` 占位符保持原样），浏览器端仍只回 `secretSet` |
+| 新增 | Web 端可选**权限确认卡片**（`ui.webPermissionPrompt`）：允许一次 / 本会话始终允许 / 拒绝，`bash` 可改命令；`/api/permission` + `permission`/`permission_done` 事件，刷新后卡片恢复 |
+| 修复 | Web `/workspace`：编号与展示不一致（当前工作区被前置后 `switch 1` 打到 `[4]`）、整段参数被小写化导致路径变小写、`StartsWith('new')` 无分隔符判定（`/workspace newsletter` 会建出 `sletter` 目录）、不剥引号、相对路径按进程启动目录而非当前工作区解析、`-ReadOnly` 下仍可建目录、对话进行中可切换工作区 |
+| 修复 | Web 端会话文件被删后**每个请求**都新建并保存一个空会话（写回 `$State.SessionId` 后每个被删会话只补一个），且 CLI `-Session` 输错不再报错（改为显式 `FallbackToNew`，仅 Web 使用） |
+| 修复 | 增量 Markdown 渲染：每帧重建已稳定的 head DOM（破坏选中/复制、重置代码块按钮）、闭合围栏判定过宽（```` ```js ```` 会被当成闭合，把代码块从中间切开）、松散列表在空行处被切开（流式时两个列表都从 1 开始）、连续空行拼出多余换行。now 只在 head 增长时 `insertAdjacentHTML` 追加，并让边界判定顾及松散列表与未成形的列表标记 |
+| 修复 | Web 对话其实**看不到任何 MCP 工具**（MCP 在主监听运行空间，回合在独立运行空间）。回合现在启动自己的 MCP server 并在结束时停止，被取消的回合由服务端回收子进程 |
+| 修复 | `/api/mcp/restart` 先返回 `queued: true` 再异步执行，前端于是先弹“已重启”；改为同步等待真实结果（失败直接返回错误），`/api/workspace/switch` 同样同步 |
+| 修复 | Web 端切工作区后对话内容不刷新（标题/侧栏变了、正文还是旧项目）。`/api/state` 的 project+session 身份变化时会重新加载当前会话 |
+| 修复 | PS 5.1 下 `git`/`databricks` 的 stderr 会让 `2>&1` 抛 RemoteException（git 的普通警告就能让工具失败）。新增 `Invoke-OcNativeCapture` 在调用期间放宽 `$ErrorActionPreference`，退出码照常返回 |
+| 修复 | `Render.ps1` 用 `` `e `` 拼 ANSI 正则，PS 5.1 不展开 `` `e ``（得到字符 `e`），颜色剥不掉。改用 `[char]27` |
+| 修复 | Databricks 模型发现的 CLI 回退路径对普通数组调用 `.ToArray()`，必然抛异常；改用 `ConvertTo-OcArray`（同时兼顾泛型 `List`——`@()` 对泛型 List 反而会抛） |
+| 修复 | Web `@` 文件补全面板永远打不开（只在面板已打开时才显示结果）；命令面板过滤后 `size` 未更新，方向键/回车会越界；`snake_case` 标识符被误判为斜体 |
+
+复核后判定为**误报**的项：`options.temperature` / `ui.animations` 已经在上一轮删除（本轮复查确认无引用）；`WaitAny(@($accept.AsyncWaitHandle))` 并非泄漏（Task 的 AsyncWaitHandle 按需创建、随 Task 释放），但仍按建议改为 `Task.Wait(ms)` 以减少句柄分配；“Grep 未过滤敏感文件”以外的并行/子代理绕过链已在本轮修复，子代理 `task`/`tasks` 走的是与主流程相同的权限入口。
 
 ## 与 opencode 的关系
 

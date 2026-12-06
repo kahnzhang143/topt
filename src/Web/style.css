@@ -474,6 +474,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 .question-option-desc { color: var(--muted); font-size: 12.5px; }
 .question-input { font-size: 13px; }
 .question-actions { display: flex; gap: 8px; align-items: center; }
+.permission-preview { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 12px; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
 .question-note { color: var(--muted); font-size: 12.5px; }
 
 .turn-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 11.5px; color: var(--dim); }

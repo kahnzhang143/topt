@@ -509,16 +509,35 @@ function Stop-OcMcpServers {
     }
 }
 
+function Get-OcMcpProcessIds {
+    # Live MCP child processes started in this runspace. The web turn runspace hands
+    # these to the server runspace, which reaps anything left by an aborted turn.
+    $result = @()
+    foreach ($name in @($script:McpServers.Keys)) {
+        $server = $script:McpServers[$name]
+        if (-not $server.Process) { continue }
+        try {
+            if (-not $server.Process.HasExited) {
+                $result += @{ name = [string]$server.Process.ProcessName; id = [int]$server.Process.Id }
+            }
+        }
+        catch { }
+    }
+    return $result
+}
+
 function Initialize-OcMcpServers {
+    param([switch]$Quiet)
+
     $config = Get-OcConfig
     if (-not $config.mcp) { return }
     foreach ($name in @($config.mcp.Keys)) {
         $serverConfig = $config.mcp[$name]
         if ($serverConfig.enabled -eq $false) { continue }
         try {
-            Write-OcInfo "Connecting MCP server: $name"
+            if (-not $Quiet) { Write-OcInfo "Connecting MCP server: $name" }
             [void](Start-OcMcpServer -Name $name -Config $serverConfig)
-            Write-OcSuccess "MCP ${name}: $($script:McpServers[$name].Tools.Count) tool(s)"
+            if (-not $Quiet) { Write-OcSuccess "MCP ${name}: $($script:McpServers[$name].Tools.Count) tool(s)" }
         }
         catch {
             Write-OcWarning "MCP $name failed: $($_.Exception.Message)"

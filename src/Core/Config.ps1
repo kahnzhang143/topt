@@ -101,6 +101,7 @@ function Get-OcDefaultConfig {
             showThinking = $true
             banner       = $true
             expandDetails = $false
+            webPermissionPrompt = $false
         }
         options      = @{
             maxSteps            = 40
@@ -662,6 +663,78 @@ function Get-OcConfigFiles {
     return $files.ToArray()
 }
 
+function Get-OcTrustedProjectsPath {
+    return (Join-Path (Get-OcDataDir) 'trusted.json')
+}
+
+function Get-OcTrustedProjects {
+    $path = Get-OcTrustedProjectsPath
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    try {
+        $raw = Read-OcJsonFile -Path $path
+    }
+    catch {
+        return @()
+    }
+    $list = @()
+    foreach ($item in @($raw)) {
+        if (-not $item) { continue }
+        $list += [string]$item
+    }
+    return $list
+}
+
+function Test-OcProjectTrusted {
+    param([string]$ProjectRoot)
+
+    if (-not $ProjectRoot) { return $false }
+    $full = [System.IO.Path]::GetFullPath($ProjectRoot)
+    foreach ($item in @(Get-OcTrustedProjects)) {
+        if (-not $item) { continue }
+        try {
+            if ([string]::Equals([System.IO.Path]::GetFullPath($item), $full, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        catch { }
+    }
+    return $false
+}
+
+function Add-OcTrustedProject {
+    param([string]$ProjectRoot)
+
+    if (-not $ProjectRoot) { return $false }
+    $full = [System.IO.Path]::GetFullPath($ProjectRoot)
+    if (Test-OcProjectTrusted -ProjectRoot $full) { return $true }
+    $list = @(Get-OcTrustedProjects)
+    $list += $full
+    $json = (ConvertTo-OcJson -InputObject $list -Pretty) + [Environment]::NewLine
+    Write-OcTextFile -Path (Get-OcTrustedProjectsPath) -Text $json
+    Write-OcLog -Level 'INFO' -Message "trusted project $full"
+    return $true
+}
+
+function Get-OcConfigFileLevel {
+    # Free text is the user's own choice (the data directory files, or -Config).
+    # Anything inside the project is 'project' level: a cloned repository must not be
+    # able to execute code just by shipping a config file.
+    param([string]$Path, [string]$ProjectRoot, [string]$Explicit)
+
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $userDir = Get-OcDataDir
+        foreach ($name in @('config.jsonc', 'config.json')) {
+            $candidate = [System.IO.Path]::GetFullPath((Join-Path $userDir $name))
+            if ([string]::Equals($candidate, $full, [System.StringComparison]::OrdinalIgnoreCase)) { return 'user' }
+        }
+        if ($Explicit) {
+            $explicitFull = [System.IO.Path]::GetFullPath((Resolve-OcPath -Path $Explicit -Base $ProjectRoot))
+            if ([string]::Equals($explicitFull, $full, [System.StringComparison]::OrdinalIgnoreCase)) { return 'user' }
+        }
+    }
+    catch { }
+    return 'project'
+}
+
 function Import-OcOpenCodeConfig {
     param($Raw)
 
@@ -739,6 +812,47 @@ function Import-OcOpenCodeConfig {
     return $mapped
 }
 
+function Remove-OcUntrustedProjectFields {
+    # Fields that run code or move credentials are only applied once the workspace is
+    # trusted: plugins and MCP servers are external processes, permission rules decide
+    # what runs, and a provider baseURL/apiKey decides where requests and keys go.
+    param($Mapped)
+
+    $skipped = @()
+    if ($null -eq $Mapped -or $Mapped -isnot [System.Collections.IDictionary]) { return $skipped }
+
+    foreach ($key in @('plugins', 'mcp', 'permission', 'permissions')) {
+        if ($Mapped.Contains($key)) {
+            $Mapped.Remove($key)
+            $skipped += $key
+        }
+    }
+
+    if ($Mapped.Contains('providers') -and $Mapped['providers'] -is [System.Collections.IDictionary]) {
+        foreach ($providerId in @($Mapped['providers'].Keys)) {
+            $definition = $Mapped['providers'][$providerId]
+            if ($null -eq $definition) { continue }
+            foreach ($field in @('baseURL', 'apiKey', 'apiKeyEnv', 'headers')) {
+                if ($definition -is [System.Collections.IDictionary]) {
+                    if ($definition.Contains($field)) {
+                        $definition.Remove($field)
+                        $skipped += ("providers.{0}.{1}" -f $providerId, $field)
+                    }
+                }
+                else {
+                    $property = $definition.PSObject.Properties[$field]
+                    if ($null -ne $property) {
+                        $property.Value = $null
+                        $skipped += ("providers.{0}.{1}" -f $providerId, $field)
+                    }
+                }
+            }
+        }
+    }
+
+    return $skipped
+}
+
 function Initialize-OcConfig {
     param($Options)
 
@@ -754,6 +868,10 @@ function Initialize-OcConfig {
     $config = Get-OcDefaultConfig
     $config.projectRoot = $projectRoot
 
+    # Trusting is explicit and remembered per project path.
+    if ($Options.TrustProject) { [void](Add-OcTrustedProject -ProjectRoot $projectRoot) }
+    $trusted = Test-OcProjectTrusted -ProjectRoot $projectRoot
+
     $files = Get-OcConfigFiles -ProjectRoot $projectRoot -Explicit $Options.Config
     foreach ($file in $files) {
         try {
@@ -764,6 +882,13 @@ function Initialize-OcConfig {
         }
         if ($null -eq $raw) { continue }
         $mapped = Import-OcOpenCodeConfig -Raw $raw
+        if (-not $trusted -and (Get-OcConfigFileLevel -Path $file -ProjectRoot $projectRoot -Explicit $Options.Config) -eq 'project') {
+            $skipped = Remove-OcUntrustedProjectFields -Mapped $mapped
+            if (@($skipped).Count -gt 0) {
+                Write-OcWarning (Get-OcText 'Ignored {0} from the project config: this workspace is not trusted yet. Review it, then start with -TrustProject to allow them.' @(($skipped -join ', ')))
+                Write-OcLogOnce -Key ("project-config-untrusted:" + $projectRoot) -Message ("ignored untrusted project config fields in " + $file + ": " + ($skipped -join ', '))
+            }
+        }
         $config = Merge-OcConfig -Base $config -Overlay $mapped
         $config.configFiles += $file
         Write-OcLog -Level 'INFO' -Message "loaded config $file"
@@ -814,6 +939,7 @@ function Initialize-OcConfig {
 
     $config.ui.theme = if ($config.ui.theme) { [string]$config.ui.theme } else { 'dark' }
     $config.ui.expandDetails = ConvertTo-OcBool -Value $config.ui.expandDetails -Default $false
+    $config.ui.webPermissionPrompt = ConvertTo-OcBool -Value $config.ui.webPermissionPrompt -Default $false
     $config.options.maxSteps = [int]$config.options.maxSteps
     $config.options.requestTimeout = [int]$config.options.requestTimeout
     $config.options.chunkTimeout = [int]$config.options.chunkTimeout
@@ -975,6 +1101,7 @@ function Get-OcTunableOptionSchema {
         @{ key = 'showUsage'; path = @('ui', 'showUsage'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'showThinking'; path = @('ui', 'showThinking'); group = 'interface'; type = 'bool'; default = $true },
         @{ key = 'expandDetails'; path = @('ui', 'expandDetails'); group = 'interface'; type = 'bool'; default = $false },
+        @{ key = 'webPermissionPrompt'; path = @('ui', 'webPermissionPrompt'); group = 'interface'; type = 'bool'; default = $false },
         @{ key = 'banner'; path = @('ui', 'banner'); group = 'interface'; type = 'bool'; default = $true },
 
         @{ key = 'memoryEnabled'; path = @('memory', 'enabled'); group = 'memory'; type = 'bool'; default = $true },
@@ -1048,9 +1175,18 @@ function Set-OcTunableOption {
         }
         $coerced = $text
     }
-    elseif ($entry.type -eq 'string' -or $entry.type -eq 'secret') {
+    elseif ($entry.type -eq 'string') {
         $text = ([string]$Value).Trim()
         if ($text) { $coerced = $text } else { $coerced = $null }
+    }
+    elseif ($entry.type -eq 'secret') {
+        # Secrets are DPAPI protected like the provider keys, so a user config file
+        # (or one synced between machines) does not expose the key. A {env:VAR}
+        # template stays raw, because it resolves through the environment instead.
+        $text = ([string]$Value).Trim()
+        if (-not $text) { $coerced = $null }
+        elseif ($text.StartsWith('{env:')) { $coerced = $text }
+        else { $coerced = Protect-OcSecret -PlainText $text }
     }
     elseif ($entry.type -eq 'int') {
         $number = 0

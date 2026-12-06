@@ -144,7 +144,9 @@ function renderInline(text) {
   });
   src = src.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   src = src.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-  src = src.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
+  // Underscore emphasis needs a word boundary: snake_case_identifiers must stay
+  // literal, while _snake_case_ at a boundary is still emphasis.
+  src = src.replace(/(^|[^_\w])_([^_\n]+)_(?=[^_\w]|$)/g, "$1<em>$2</em>");
   src = src.replace(/~~([^~]+)~~/g, "<del>$1</del>");
 
   src = src.replace(/\u0001S(\d+)\u0001/g, function (match, index) {
@@ -210,19 +212,53 @@ export function stableBoundary(text) {
   let split = 0;
   let fence = null;
 
+  // A line that could still become a list item while the answer streams: "2", "2.",
+  // "-" and so on. A boundary after a list item is not committed while the next line
+  // is still undecidable, because renderMarkdown merges a loose list into one <ol>.
+  const isListStart = function (line) {
+    return LIST_RE.test(line) || /^\s*(?:\d+|[-*+])(?:[.)])?\s*$/.test(line);
+  };
+
+  const previousNonBlank = function (index) {
+    for (let k = index - 1; k >= 0; k--) {
+      if (lines[k].trim() !== "") { return lines[k]; }
+    }
+    return null;
+  };
+  const nextNonBlank = function (index) {
+    for (let k = index + 1; k < lines.length; k++) {
+      if (lines[k].trim() !== "") { return lines[k]; }
+    }
+    return null;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    // A closing fence may only be followed by spaces: "```js" inside a block is
+    // content, so treating it as a close would split the block in half.
+    const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    const closer = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
     if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length) { fence = null; }
+      if (closer && closer[1][0] === fence[0] && closer[1].length >= fence.length) { fence = null; }
     }
-    else if (marker) {
-      fence = marker[1];
+    else if (opener) {
+      fence = opener[1];
     }
 
     const isLast = (i === lines.length - 1);
     if (!fence && !isLast && line.trim() === "" && offset + line.length + 1 < source.length) {
-      split = offset + line.length + 1;
+      // renderMarkdown merges a blank-line separated list into one <ol>, so a blank
+      // line after a list item is only a block boundary once the next content is
+      // known to be something else. Holding it in the tail while the answer streams
+      // avoids showing two numbered lists that both start at 1.
+      const before = previousNonBlank(i);
+      if (before !== null && LIST_RE.test(before)) {
+        const after = nextNonBlank(i);
+        if (after !== null && !isListStart(after)) { split = offset + line.length + 1; }
+      }
+      else {
+        split = offset + line.length + 1;
+      }
     }
     offset += line.length + 1;
   }
@@ -236,13 +272,17 @@ export function stableBoundary(text) {
 // full render of the whole text (which the JS tests assert).
 export function renderMarkdownIncremental(previous, text) {
   const state = previous || { headHtml: "", headLength: 0 };
-  const split = stableBoundary(text);
+  // The head is append only: a boundary that moved backwards (a blank line that later
+  // turned out to continue a list) must not make the tail re-render committed content.
+  const split = Math.max(state.headLength, stableBoundary(text));
 
   let headHtml = state.headHtml;
   let headLength = state.headLength;
   if (split > headLength) {
     const chunk = renderMarkdown(text.slice(headLength, split));
-    headHtml = headHtml ? (headHtml + "\n" + chunk) : chunk;
+    // Only join when there is something to join: an empty chunk used to append a
+    // stray newline, which broke the byte-identical guarantee for blank lines.
+    if (chunk) { headHtml = headHtml ? (headHtml + "\n" + chunk) : chunk; }
     headLength = split;
   }
 

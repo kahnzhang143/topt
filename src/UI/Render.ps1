@@ -55,7 +55,10 @@ function Format-OcCodeLine {
     if (-not (Test-OcAnsiEnabled)) { return $Line }
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
 
-    $clean = $Line -replace "`e\[[0-9;]*m", ''
+    $esc = [char]27
+    # Build the ANSI pattern from the escape character: PowerShell 5.1 does not
+    # expand `e, so a literal "`e[0m" never matched a real colour sequence there.
+    $clean = $Line -replace "$esc\[[0-9;]*m", ''
     $pattern = '(?<comment>#.*$|//.*$|--.*$)|(?<string>"(?:[^"\\]|\\.)*"|''(?:[^'']|'''')*'')|(?<number>\b\d+(?:\.\d+)?\b)'
 
     $result = [regex]::Replace($clean, $pattern, {

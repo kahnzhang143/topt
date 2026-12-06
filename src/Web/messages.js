@@ -4,6 +4,7 @@ import { iconMarkup, toolIconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
 import { copyText } from "./api.js";
 import { createQuestionCard } from "./question.js";
+import { createPermissionCard } from "./permission.js";
 
 function formatTokens(value) {
   const n = Number(value) || 0;
@@ -212,7 +213,7 @@ export function createTranscript(options) {
     container.appendChild(turn);
     autoScroll(true);
 
-    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], questions: [], usage: null };
+    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], questions: [], permissions: [], usage: null };
     return current;
   }
 
@@ -241,9 +242,20 @@ export function createTranscript(options) {
   }
 
   function applyTextBlock(block) {
-    const result = renderMarkdownIncremental(block.head, block.text);
+    const previous = block.head;
+    const result = renderMarkdownIncremental(previous, block.text);
+    if (result.headHtml && result.headHtml !== previous.headHtml) {
+      // The head only ever grows, so append just the new part instead of rebuilding
+      // the whole subtree: a full innerHTML write on every frame would break text
+      // selection and reset the copy buttons of the already rendered code blocks.
+      if (previous.headHtml && result.headHtml.startsWith(previous.headHtml)) {
+        block.headEl.insertAdjacentHTML("beforeend", result.headHtml.slice(previous.headHtml.length));
+      }
+      else {
+        block.headEl.innerHTML = result.headHtml;
+      }
+    }
     block.head = { headHtml: result.headHtml, headLength: result.headLength };
-    block.headEl.innerHTML = result.headHtml;
     block.tailEl.innerHTML = result.tailHtml;
   }
 
@@ -381,6 +393,34 @@ export function createTranscript(options) {
     if (!current || !current.questions) { return false; }
     const target = String(id);
     return current.questions.some(function (card) { return card.id === target; });
+  }
+
+  function addPermission(spec) {
+    const turn = ensureTurn();
+    turn.textBlock = null;
+    // A repeated id means the same round came back (reconnect or retry); keep the newest card.
+    resolvePermission(spec.id, { allowed: false });
+    const card = createPermissionCard(spec, {
+      onError: function (err) { showError(err && err.message ? err.message : String(err)); }
+    });
+    turn.permissions.push(card);
+    turn.body.insertBefore(card.el, turn.foot);
+    autoScroll(true);
+    return card;
+  }
+
+  function resolvePermission(id, info) {
+    if (!current || !current.permissions) { return; }
+    current.permissions.slice().forEach(function (card) {
+      if (id && card.id !== String(id)) { return; }
+      card.resolve(info);
+    });
+  }
+
+  function hasPermission(id) {
+    if (!current || !current.permissions) { return false; }
+    const target = String(id);
+    return current.permissions.some(function (card) { return card.id === target; });
   }
 
   function takePending(id, name) {
@@ -581,6 +621,9 @@ export function createTranscript(options) {
     resolveQuestion: resolveQuestion,
     clearQuestions: clearQuestions,
     hasQuestion: hasQuestion,
+    addPermission: addPermission,
+    resolvePermission: resolvePermission,
+    hasPermission: hasPermission,
     showError: showError,
     showNotice: showNotice,
     setUsage: setUsage,

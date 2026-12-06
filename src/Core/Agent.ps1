@@ -912,10 +912,19 @@ function Get-OcParallelToolResults {
             return @{}
         }
 
-        # Permission is settled before any worker starts, so no prompt can appear mid-batch.
+        # Permission is settled before any worker starts, so no prompt can appear
+        # mid-batch. Anything that could need one (a sensitive path, or a path outside
+        # the project) is left to the normal sequential path instead of being run
+        # unattended here.
         $actionKey = Get-OcToolPermissionAction -ToolName $toolName -Arguments $arguments
         $resource = Get-OcToolPermissionResource -ToolName $toolName -Arguments $arguments
-        if ((Get-OcPermissionDecision -Action $actionKey -Resource $resource) -ne 'allow') { return @{} }
+        $sensitive = Get-OcToolSensitiveResource -ToolName $toolName -Arguments $arguments
+        if (-not (Test-OcToolArgumentsInProject -Arguments $arguments)) { return @{} }
+        $decision = Get-OcPermissionDecision -Action $actionKey -Resource $resource
+        if ($sensitive) {
+            $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action $actionKey -Resource $sensitive)
+        }
+        if ($decision -ne 'allow') { return @{} }
 
         $items += @{ id = [string]$call.id; name = $toolName; arguments = $arguments }
     }
@@ -925,18 +934,29 @@ function Get-OcParallelToolResults {
     $projectRoot = Get-OcProjectRoot
 
     $jobs = @()
+    $parentOptions = $script:PermissionOptions
+    $readOnly = $false
+    $autoYes = $false
+    $nonInteractive = $true
+    if ($parentOptions) {
+        $readOnly = [bool]$parentOptions.ReadOnly
+        $autoYes = [bool]$parentOptions.Yes
+        $nonInteractive = [bool]$parentOptions.NonInteractive
+    }
     try {
         foreach ($item in $items) {
             $powerShell = [powershell]::Create()
             [void]$powerShell.AddScript({
-                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments)
+                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive)
                     Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                     [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $AgentName })
-                    Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+                    # Keep the parent's real permission state: forcing Yes/ReadOnly=$false
+                    # here used to turn an unattended batch into an unfiltered one.
+                    Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                     $script:CurrentAgent = $AgentName
                     Initialize-OcTools
                     return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
-                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments)
+                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive)
             $handle = $powerShell.BeginInvoke()
             $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
         }

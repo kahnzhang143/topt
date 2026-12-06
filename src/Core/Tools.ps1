@@ -75,6 +75,66 @@ function Get-OcToolDefinitions {
     return $definitions
 }
 
+function Get-OcToolSensitiveResource {
+    # Returns the (project relative) path of a sensitive file the call touches, or
+    # '' when nothing matches the sensitive patterns. Callers use it to tighten the
+    # permission decision: a sensitive read must not be treated as a plain read.
+    param([string]$ToolName, $Arguments)
+
+    $sensitiveResource = ''
+    if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $sensitiveResource }
+
+    if ($Arguments.Contains('path') -and $Arguments['path']) {
+        try {
+            $candidatePath = Resolve-OcPath -Path ([string]$Arguments['path']) -Base (Get-OcProjectRoot)
+            if (Test-OcSensitivePath -Path $candidatePath) {
+                $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+            }
+        }
+        catch { }
+    }
+
+    if ($ToolName -eq 'patch' -and $Arguments.Contains('edits')) {
+        foreach ($edit in @($Arguments['edits'])) {
+            if ($null -eq $edit -or -not $edit.path) { continue }
+            try {
+                $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
+                if (Test-OcSensitivePath -Path $candidatePath) {
+                    $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                    break
+                }
+            }
+            catch { }
+        }
+    }
+
+    return $sensitiveResource
+}
+
+function Test-OcToolArgumentsInProject {
+    # True when every path argument of a call resolves inside the project (or the
+    # tool defaults to the project root). Batches of unattended read-only tools may
+    # only run when this holds: nothing outside the project can be touched.
+    param($Arguments)
+
+    if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $true }
+
+    $projectRoot = Get-OcProjectRoot
+    foreach ($key in @('path', 'filePath', 'file', 'directory', 'cwd', 'workdir')) {
+        if (-not $Arguments.Contains($key)) { continue }
+        $value = [string]$Arguments[$key]
+        if (-not $value) { continue }
+        try {
+            $resolved = Resolve-OcPath -Path $value -Base $projectRoot
+        }
+        catch {
+            return $false
+        }
+        if (-not (Test-OcPathWithin -Path $resolved -Root $projectRoot)) { return $false }
+    }
+    return $true
+}
+
 function Invoke-OcTool {
     param(
         [string]$Name,
@@ -110,30 +170,7 @@ function Invoke-OcTool {
         $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
     }
 
-    $sensitiveResource = ''
-    if ($argsHash.ContainsKey('path') -and $argsHash.path) {
-        try {
-            $candidatePath = Resolve-OcPath -Path ([string]$argsHash.path) -Base (Get-OcProjectRoot)
-            if (Test-OcSensitivePath -Path $candidatePath) {
-                $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
-            }
-        }
-        catch { }
-    }
-
-    if ($Name -eq 'patch' -and $argsHash.ContainsKey('edits')) {
-        foreach ($edit in @($argsHash.edits)) {
-            if ($null -eq $edit -or -not $edit.path) { continue }
-            try {
-                $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
-                if (Test-OcSensitivePath -Path $candidatePath) {
-                    $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
-                    break
-                }
-            }
-            catch { }
-        }
-    }
+    $sensitiveResource = Get-OcToolSensitiveResource -ToolName $Name -Arguments $argsHash
 
     if (-not $SkipPermission) {
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash -SensitiveResource $sensitiveResource
@@ -741,6 +778,20 @@ function Convert-OcHtmlToText {
     return $text.Trim()
 }
 
+function Test-OcGrepSensitivePath {
+    # Cached sensitive-path test so a scan over hundreds of files reads the config
+    # once. grep output lands in the model context, so sensitive files must not be
+    # a way around the sensitive-path permission check.
+    param([string]$Path, $Cache)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    $key = $Path.ToLowerInvariant()
+    if ($Cache.ContainsKey($key)) { return [bool]$Cache[$key] }
+    $flag = [bool](Test-OcSensitivePath -Path $Path)
+    $Cache[$key] = $flag
+    return $flag
+}
+
 function Invoke-OcGrepTool {
     param($Arguments)
 
@@ -763,6 +814,8 @@ function Invoke-OcGrepTool {
     if ($Arguments.include) { $include = [string]$Arguments.include }
 
     $rg = Get-Command -Name 'rg' -ErrorAction SilentlyContinue
+    $sensitiveSkip = 0
+    $sensitiveCache = @{}
     if ($rg) {
         $rgArguments = @('--line-number', '--no-heading', '--color', 'never', '--max-columns', '500', '--max-columns-preview')
         if ($literal) { $rgArguments += '-F' }
@@ -777,13 +830,16 @@ function Invoke-OcGrepTool {
             $lines = New-Object System.Collections.Generic.List[string]
             foreach ($line in $output) {
                 if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
+                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache) { $sensitiveSkip++; continue }
                     $relative = Format-OcPath -Path $Matches['path'] -Root $projectRoot
                     [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
                     if ($lines.Count -ge $limit) { break }
                 }
             }
-            if ($lines.Count -eq 0) { return '(no matches)' }
-            return ($lines -join "`n")
+            $note = ''
+            if ($sensitiveSkip -gt 0) { $note = "`n[$sensitiveSkip sensitive file(s) skipped]" }
+            if ($lines.Count -eq 0) { return ('(no matches)' + $note) }
+            return (($lines -join "`n") + $note)
         }
     }
 
@@ -793,6 +849,7 @@ function Invoke-OcGrepTool {
         $relative = Format-OcPath -Path $file.FullName -Root $projectRoot
         if ($include -and -not (($file.Name -like $include) -or ($relative -like $include))) { continue }
         if (Test-OcBinaryFile -Path $file.FullName) { continue }
+        if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache) { $sensitiveSkip++; continue }
         $foundMatches = @(Select-String -LiteralPath $file.FullName -Pattern $pattern -SimpleMatch:$literal -CaseSensitive:$caseSensitive -ErrorAction SilentlyContinue)
         foreach ($match in $foundMatches) {
             [void]$results.Add("$relative`:$($match.LineNumber): $($match.Line.Trim())")
@@ -801,8 +858,10 @@ function Invoke-OcGrepTool {
         if ($results.Count -ge $limit) { break }
     }
 
-    if ($results.Count -eq 0) { return '(no matches)' }
-    return ($results -join "`n")
+    $note = ''
+    if ($sensitiveSkip -gt 0) { $note = "`n[$sensitiveSkip sensitive file(s) skipped]" }
+    if ($results.Count -eq 0) { return ('(no matches)' + $note) }
+    return (($results -join "`n") + $note)
 }
 
 function Invoke-OcPowerShellCommand {
@@ -925,7 +984,7 @@ function Get-OcSearchApiKey {
     param($Search)
 
     $value = $null
-    if ($Search -and $Search.apiKey) { $value = [string]$Search.apiKey }
+    if ($Search -and $Search.apiKey) { $value = Unprotect-OcSecret -Value ([string]$Search.apiKey) }
     if (-not $value) {
         foreach ($name in @('OPENCODE_PS_SEARCH_API_KEY', 'BRAVE_API_KEY', 'BING_API_KEY')) {
             $envValue = [Environment]::GetEnvironmentVariable($name)
@@ -1585,7 +1644,7 @@ function Invoke-OcGitTool {
         }
     }
 
-    $output = @(& git -C $root @gitArguments 2>&1 | ForEach-Object { [string]$_ })
+    $output = Invoke-OcNativeCapture -FilePath 'git' -Arguments (@('-C', $root) + @($gitArguments))
     $exitCode = $LASTEXITCODE
     $text = ($output -join "`n").Trim()
     if (-not $text) { $text = '(no output)' }

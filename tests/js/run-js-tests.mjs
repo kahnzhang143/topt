@@ -119,6 +119,44 @@ test("stableBoundary: incremental rendering matches the full render", () => {
   for (const doc of docs) { checkSplit(doc); }
 });
 
+test("stableBoundary: a line that only starts with a fence does not close it", () => {
+  // "```js" inside a block is content: treating it as a close split the block, and
+  // the head part then had an unterminated fence that rendered as plain text.
+  const text = "before\n\n```\n```js\n\ncode\n```\n\nafter";
+  const split = markdown.stableBoundary(text);
+  assert(split === 0 || split > text.indexOf("code"), "the fenced body must stay on one side of the boundary");
+  checkSplit(text);
+});
+
+test("stableBoundary: a blank line between list items is not a boundary", () => {
+  // The list is one block: committing the blank line while the answer still streams
+  // showed two lists (both numbered from 1) until the turn ended.
+  assertEqual(0, markdown.stableBoundary("1. first\n\n"), "the blank line must wait for the next line");
+  assert(markdown.stableBoundary("1. first\n\nend") > 0, "the boundary appears once the next line is known");
+
+  const doc = "1. first\n\n2. second\n\nend";
+  let state = null;
+  let headLength = 0;
+  for (let i = 1; i <= doc.length; i++) {
+    state = markdown.renderMarkdownIncremental(state, doc.slice(0, i));
+    assert(state.headLength >= headLength, "the committed head must never shrink");
+    headLength = state.headLength;
+    assertEqual(markdown.renderMarkdown(doc.slice(0, i)), state.html, "prefix " + i + " must match the full render");
+  }
+  assertEqual(markdown.renderMarkdown(doc), markdown.renderMarkdownIncremental(null, doc).html, "the final render must match");
+});
+
+test("stableBoundary: repeated blank lines keep the byte-identical guarantee", () => {
+  checkSplit("a\n\n\nb");
+  checkSplit("paragraph\n\n\n\n```js\nconst x = 1;\n```\n\n\n\nlast");
+});
+
+test("markdown: intraword underscores are not emphasis", () => {
+  const html = markdown.renderMarkdown("call read_file_name and a_b_c");
+  assert(html.indexOf("<em>") < 0, "snake_case identifiers must stay literal");
+  assertMatch("<em>snake</em>", markdown.renderMarkdown("_snake_ case"));
+});
+
 test("stableBoundary: chunk by chunk growth equals the full render", () => {
   const doc = "Intro line\n\n```js\nconst value = 42;\n```\n\nClosing remark\n";
   for (let i = 1; i <= doc.length; i++) {

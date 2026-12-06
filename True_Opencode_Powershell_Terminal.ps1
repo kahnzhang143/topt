@@ -21,6 +21,7 @@ param(
     [string]$Agent,
     [string]$Config,
     [string]$Project,
+    [switch]$TrustProject,
     [switch]$Yes,
     [switch]$ReadOnly,
     [switch]$Json,
@@ -59,6 +60,8 @@ Options:
   -Agent plan           Start in plan (read-only) mode
   -Project <path>       Work on another directory
   -Config <path>        Load an extra config file
+  -TrustProject         Trust this project: allow its opencode.json to define
+                        plugins, MCP servers, permission rules and credentials
   -Yes                  Auto-approve tool permissions
   -ReadOnly             Deny all writes and shell commands
   -Json                 Emit JSONL events in -Run mode
@@ -116,6 +119,7 @@ $options = @{
     Agent     = $Agent
     Config    = $Config
     Project   = $Project
+    TrustProject = [bool]$TrustProject
     Yes       = [bool]$Yes
     ReadOnly  = [bool]$ReadOnly
     Json      = [bool]$Json

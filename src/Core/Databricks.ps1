@@ -43,7 +43,7 @@ function Get-OcDatabricksToken {
         Write-OcLog -Level 'INFO' -Message "databricks auth token profile=$profileName"
         $output = @()
         try {
-            $output = @(& databricks @arguments 2>&1 | ForEach-Object { [string]$_ })
+            $output = Invoke-OcNativeCapture -FilePath 'databricks' -Arguments $arguments
         }
         catch {
             throw "Databricks CLI token command failed: $($_.Exception.Message). Run: databricks auth login --host $hostName --profile $profileName"
@@ -217,7 +217,9 @@ function Get-OcDatabricksModels {
         $models = Get-OcDatabricksModelsFromCli -Provider $Provider
     }
 
-    $result = $models.ToArray()
+    # The REST path yields a generic List and the CLI fallback a plain array, so
+    # convert through the helper instead of assuming one of them.
+    $result = ConvertTo-OcArray -Items $models
     $script:DatabricksModelCache[$cacheKey] = @{
         Time   = Get-Date
         Models = $result
@@ -232,7 +234,7 @@ function Get-OcDatabricksModelsFromCli {
     $profileName = [string]$Provider.profile
     if (-not $profileName) { $profileName = 'DEFAULT' }
     try {
-        $output = @(& databricks serving-endpoints list --profile $profileName --output json 2>&1 | ForEach-Object { [string]$_ })
+        $output = Invoke-OcNativeCapture -FilePath 'databricks' -Arguments @('serving-endpoints', 'list', '--profile', $profileName, '--output', 'json')
         $joined = ($output -join "`n")
         $match = [regex]::Match($joined, '\[[\s\S]*\]')
         if (-not $match.Success) { return @() }

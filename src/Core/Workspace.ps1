@@ -137,7 +137,14 @@ function Switch-OcWorkspace {
 
     if (-not $Path) { throw 'A workspace path is required.' }
 
-    $target = [System.IO.Path]::GetFullPath($Path)
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        $target = [System.IO.Path]::GetFullPath($Path)
+    }
+    else {
+        # A relative path is relative to the current workspace, not to the directory
+        # the process happens to have started in (the web server never changes it).
+        $target = [System.IO.Path]::GetFullPath((Join-Path (Get-OcProjectRoot) $Path))
+    }
     if (-not (Test-Path -LiteralPath $target)) {
         if (-not $Create) {
             throw "Workspace not found: $target. Use /workspace new <path> to create it."

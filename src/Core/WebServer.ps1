@@ -156,6 +156,18 @@ function Clear-OcWebRunspaces {
                 try { $State.TurnPowerShell.Dispose() } catch { }
                 $State.TurnPowerShell = $null
                 $State.TurnHandle = $null
+                # An aborted turn never runs its finally block, so any MCP child process
+                # it started is reaped here. The name is checked first: a recycled pid
+                # must not kill an unrelated process.
+                foreach ($entry in @($State.McpProcessIds)) {
+                    if (-not $entry -or -not $entry.id) { continue }
+                    try {
+                        $process = Get-Process -Id ([int]$entry.id) -ErrorAction Stop
+                        if ($process.ProcessName -eq [string]$entry.name) { Stop-Process -Id ([int]$entry.id) -Force }
+                    }
+                    catch { }
+                }
+                $State.McpProcessIds = @()
             }
         }
     }
@@ -192,14 +204,19 @@ function Get-OcWebWorkspaceItems {
         }
     }
     if (-not (@($items | Where-Object { $_.current }).Count)) {
-        $index++
         $items = @(@{
-                index   = $index
+                index   = 0
                 name    = (Split-Path -Leaf ([string]$State.Project))
                 path    = [string]$State.Project
                 current = $true
                 exists  = $true
             }) + $items
+    }
+
+    # Number by position, not by the index file: the current project is prepended
+    # when it is not saved yet, and "switch 1" has to select the entry shown as [1].
+    for ($position = 0; $position -lt $items.Count; $position++) {
+        $items[$position].index = $position + 1
     }
     return $items
 }
@@ -323,6 +340,7 @@ function Get-OcWebState {
         readOnly     = [bool]$State.ReadOnly
         busy         = [bool]$State.Busy
         question     = $State.Question
+        permission   = $State.Permission
         tools        = @(Get-OcToolNames).Count
         session      = $sessionInfo
         usage        = $usage
@@ -581,9 +599,23 @@ function Invoke-OcWebCommand {
         }
         'status' { return (Get-OcWebStatus -State $State) }
         'workspace' {
-            $action = ([string]$Arguments).Trim().ToLowerInvariant()
-            if ($action.StartsWith('switch')) {
-                $reference = $action.Substring(6).Trim()
+            # Split verb from argument instead of lowercasing the whole string: that
+            # lowercased the path too, and "new" without a separator matched
+            # "/workspace newsletter" and created a directory called "sletter".
+            $parts = @(([string]$Arguments).Trim() -split '\s+', 2)
+            $verb = ''
+            if ($parts.Count -ge 1) { $verb = $parts[0].ToLowerInvariant() }
+            $reference = ''
+            if ($parts.Count -ge 2) { $reference = $parts[1].Trim().Trim('"', "'") }
+
+            if ($verb -eq 'switch' -or $verb -eq 'new' -or $verb -match '^\d+$') {
+                if ($verb -match '^\d+$') { $reference = $verb; $verb = 'switch' }
+                if ($State.ReadOnly) {
+                    return @{ ok = $false; error = 'Workspace switching is not available in read-only mode.' }
+                }
+                if ($State.Busy) {
+                    return @{ ok = $false; error = 'The agent is working; switch the workspace when the turn finishes.' }
+                }
                 if (-not $reference) {
                     return @{ ok = $false; error = 'Usage: /workspace switch <number|path>' }
                 }
@@ -595,16 +627,12 @@ function Invoke-OcWebCommand {
                     }
                     $reference = [string]$items[$index].path
                 }
-                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $false })
-                return @{ ok = $true; kind = 'notice'; markdown = ('Switching workspace to `' + $reference + '`...') }
-            }
-            if ($action.StartsWith('new')) {
-                $reference = $action.Substring(3).Trim()
-                if (-not $reference) {
-                    return @{ ok = $false; error = 'Usage: /workspace new <path>' }
+                $create = ($verb -eq 'new')
+                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $create })
+                if ($create) {
+                    return @{ ok = $true; kind = 'notice'; markdown = ('Creating and switching to `' + $reference + '`...') }
                 }
-                $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $true })
-                return @{ ok = $true; kind = 'notice'; markdown = ('Creating and switching to `' + $reference + '`...') }
+                return @{ ok = $true; kind = 'notice'; markdown = ('Switching workspace to `' + $reference + '`...') }
             }
             $items = @(Get-OcWebWorkspaceItems -State $State)
             return @{
@@ -691,6 +719,84 @@ function New-OcWebQuestionHandler {
     }.GetNewClosure()
 }
 
+function Invoke-OcWebServerCommandSync {
+    # Queues an action for the server runspace and waits for its real outcome, so an
+    # HTTP response never claims success before the command has actually run.
+    param($State, $Command, [int]$TimeoutMs = 60000)
+
+    $signal = New-Object System.Threading.ManualResetEventSlim($false)
+    $slot = @{ ok = $false; error = ''; markdown = ''; Wait = $signal }
+    $Command.Result = $slot
+    $State.ServerCommands.Enqueue($Command)
+    $completed = $signal.Wait($TimeoutMs)
+    try { $signal.Dispose() } catch { }
+    if (-not $completed) {
+        return @{ ok = $false; error = ("Timed out after " + [int]($TimeoutMs / 1000) + "s waiting for the server to run the command.") }
+    }
+    return @{ ok = [bool]$slot.ok; error = [string]$slot.error; markdown = [string]$slot.markdown }
+}
+
+function New-OcWebPermissionHandler {
+    param($State)
+
+    # This runspace has no console: the card in the browser decides, and the handler
+    # blocks until POST /api/permission answers it.
+    return {
+        param($Request)
+
+        $id = [Guid]::NewGuid().ToString('N')
+        $State.Permissions[$id] = @{ status = 'pending'; decision = $null }
+        $preview = @()
+        foreach ($line in @($Request.preview | Select-Object -First 40)) {
+            if ($null -eq $line) { continue }
+            $text = ([string]$line.Text) -replace "\x1b\[[0-9;]*m", ''
+            if ($text) { $preview += $text }
+        }
+        $State.Permission = @{
+            id        = $id
+            action    = [string]$Request.action
+            resource  = [string]$Request.resource
+            tool      = [string]$Request.tool
+            sensitive = [string]$Request.sensitive
+            arguments = $Request.arguments
+            preview   = $preview
+        }
+        Publish-OcWebEvent -State $State -Event @{
+            type      = 'permission'
+            id        = $id
+            action    = [string]$Request.action
+            resource  = [string]$Request.resource
+            tool      = [string]$Request.tool
+            sensitive = [string]$Request.sensitive
+            arguments = $Request.arguments
+            preview   = $preview
+            at        = (Get-OcNowIso)
+        }
+
+        $timeout = 600
+        try { $timeout = [int](Get-OcConfig).options.questionTimeout } catch { $timeout = 600 }
+        $deadline = (Get-Date).AddSeconds($timeout)
+
+        while ($true) {
+            $entry = $State.Permissions[$id]
+            if ($null -eq $entry) { return @{ allowed = $false } }
+            if ($entry.status -eq 'answered') {
+                $State.Permissions.Remove($id)
+                $State.Permission = $null
+                Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; id = $id; at = (Get-OcNowIso) }
+                return $entry.decision
+            }
+            if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
+                $State.Permissions.Remove($id)
+                $State.Permission = $null
+                Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) }
+                return @{ allowed = $false }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }.GetNewClosure()
+}
+
 function Start-OcWebTurn {
     param($State, [string]$Text, $Attachments = $null)
 
@@ -710,13 +816,34 @@ function Start-OcWebTurn {
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
             [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
-            Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
-            [void](Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName })
+
+            $prompt = $false
+            try { $prompt = [bool](Get-OcConfig).ui.webPermissionPrompt } catch { $prompt = $false }
+            if ($prompt) {
+                # Cards instead of a blanket -Yes: an ask decision waits for the browser,
+                # so a tool can never run without the user seeing it first.
+                Set-OcPermissionHandler -Handler (New-OcWebPermissionHandler -State $State)
+                Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = $ReadOnly; NonInteractive = $true }
+            }
+            else {
+                Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
+            }
+
+            $session = Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName; FallbackToNew = $true }
+            if ($session -and [string]$session.id -ne [string]$State.SessionId) { $State.SessionId = [string]$session.id }
             $script:CurrentAgent = $AgentName
             Set-OcEventSink -Sink ({ param($event) Publish-OcWebEvent -State $State -Event $event }.GetNewClosure())
             Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State)
             # The browser owns the rich view; keep the console to one readable status line.
             Set-OcConsoleEventMode -Mode 'status'
+
+            # MCP servers live in this runspace's module scope. The server runspace has
+            # its own set, so without this a web turn would expose no MCP tool at all.
+            $config = Get-OcConfig
+            if ($config.mcp -and @($config.mcp.Keys).Count -gt 0) {
+                Initialize-OcMcpServers -Quiet
+                $State.McpProcessIds = @(Get-OcMcpProcessIds)
+            }
 
             try {
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
@@ -725,6 +852,10 @@ function Start-OcWebTurn {
                 Write-OcJsonEvent -Type 'error' -Data @{ message = [string]$_.Exception.Message }
             }
             finally {
+                # Stop the servers this turn started, and tell the server runspace that
+                # there is nothing left to reap.
+                try { Stop-OcMcpServers } catch { }
+                $State.McpProcessIds = @()
                 # Through the event channel so the console status line is emitted too.
                 Write-OcJsonEvent -Type 'done'
                 $State.Busy = $false
@@ -961,6 +1092,32 @@ function Invoke-OcWebRequest {
 
         # Answers first, then the status flip, so the waiting turn never reads a half answer.
         $entry.answers = $answers
+        $entry.status = 'answered'
+        Send-OcWebJson -Context $Context -Object @{ ok = $true }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/permission') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $id = [string]$body.id
+        if (-not $id -or -not $State.Permissions.ContainsKey($id)) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'unknown or expired permission request' } -StatusCode 404
+            return
+        }
+        $decisionText = ([string]$body.decision).Trim().ToLowerInvariant()
+        if ($decisionText -notin @('allow', 'always', 'deny')) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'decision must be allow, always or deny' } -StatusCode 400
+            return
+        }
+
+        $entry = $State.Permissions[$id]
+        # Write the decision before flipping the status, so the waiting turn never
+        # reads a half filled entry.
+        $entry.decision = @{
+            allowed       = ($decisionText -ne 'deny')
+            always        = ($decisionText -eq 'always')
+            editedCommand = $(if ($body.command) { [string]$body.command } else { $null })
+        }
         $entry.status = 'answered'
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return
@@ -1375,8 +1532,17 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/workspace/switch') {
+        if ($State.ReadOnly) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'Workspace switching is not available in read-only mode.' } -StatusCode 403
+            return
+        }
+        if ($State.Busy) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'busy' } -StatusCode 409
+            return
+        }
         $body = Read-OcWebJsonBody -Context $Context
         $reference = [string]$body.path
+        $reference = $reference.Trim().Trim('"', "'")
         if (-not $reference) {
             Send-OcWebJson -Context $Context -Object @{ error = 'path is required' } -StatusCode 400
             return
@@ -1392,8 +1558,12 @@ function Invoke-OcWebRequest {
             $reference = [string]$items[$index].path
         }
         $create = [bool]$body.create
-        $State.ServerCommands.Enqueue(@{ kind = 'workspace-switch'; path = $reference; create = $create })
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; queued = $true; path = $reference }
+        $result = Invoke-OcWebServerCommandSync -State $State -Command @{ kind = 'workspace-switch'; path = $reference; create = $create }
+        if (-not $result.ok) {
+            Send-OcWebJson -Context $Context -Object @{ error = $result.error } -StatusCode 400
+            return
+        }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; path = $reference; message = $result.markdown }
         return
     }
 
@@ -1405,8 +1575,12 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = ("Unknown MCP server '" + $name + "'.") } -StatusCode 400
             return
         }
-        $State.ServerCommands.Enqueue(@{ kind = 'mcp-restart'; name = $name })
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; queued = $true; name = $name }
+        $result = Invoke-OcWebServerCommandSync -State $State -Command @{ kind = 'mcp-restart'; name = $name }
+        if (-not $result.ok) {
+            Send-OcWebJson -Context $Context -Object @{ error = $result.error } -StatusCode 500
+            return
+        }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; name = $name; message = $result.markdown }
         return
     }
 
@@ -1424,6 +1598,13 @@ function Start-OcWebServer {
         SessionId      = $(if ($session) { $session.id } else { $null })
         AgentName      = $script:CurrentAgent
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
+        # A web turn runs in its own runspace, so it cannot see this runspace's MCP
+        # child processes. It records their ids here and they are reaped when the
+        # turn runspace goes away (a cancelled turn never runs its finally block).
+        McpProcessIds  = @()
+        # -Yes keeps its meaning in the web UI; without it, and with the permission
+        # prompt setting on, tools ask through a card instead (see ui.webPermissionPrompt).
+        Yes            = [bool]$script:PermissionOptions.Yes
         # One queue per SSE connection; Publish-OcWebEvent fans events out to them.
         Clients        = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
         # Actions that must run in the server runspace (MCP restart, workspace switch).
@@ -1431,6 +1612,7 @@ function Start-OcWebServer {
         Busy           = $false
         BusyLock       = New-Object object
         PendingLock    = New-Object object
+        SessionLock    = New-Object object
         Pending        = New-Object System.Collections.ArrayList
         TurnPowerShell = $null
         TurnHandle     = $null
@@ -1438,6 +1620,9 @@ function Start-OcWebServer {
         # Pending question rounds: the turn waits here until the browser answers.
         Questions      = [hashtable]::Synchronized(@{})
         Question       = $null
+        # Pending permission prompts (same shape, answered by POST /api/permission).
+        Permissions    = [hashtable]::Synchronized(@{})
+        Permission     = $null
     }
 
     # MCP servers live in this runspace; API workers get this snapshot.
@@ -1476,6 +1661,14 @@ function Start-OcWebServer {
             $serverCommand = $null
             while ($state.ServerCommands.TryDequeue([ref]$serverCommand)) {
                 $result = Invoke-OcWebServerCommand -State $state -Command $serverCommand
+                # An API worker can attach a slot and wait on it, so the HTTP response
+                # carries the real outcome instead of a queued acknowledgement.
+                if ($serverCommand.Result) {
+                    $serverCommand.Result.ok = [bool]$result.ok
+                    $serverCommand.Result.error = [string]$result.error
+                    $serverCommand.Result.markdown = [string]$result.markdown
+                    try { $serverCommand.Result.Wait.Set() } catch { }
+                }
                 if ($result.ok) {
                     Publish-OcWebEvent -State $state -Event @{ type = 'notice'; markdown = [string]$result.markdown; kind = 'info'; at = (Get-OcNowIso) }
                 }
@@ -1486,14 +1679,17 @@ function Start-OcWebServer {
             }
 
             $context = $null
-            $waitIndex = -1
+            # Wait in short slices: a Task.Wait does not allocate the lazily created
+            # kernel handle that AsyncWaitHandle would, and queued server commands
+            # still run within a quarter second.
+            $completed = $false
             try {
-                $waitIndex = [System.Threading.WaitHandle]::WaitAny([System.Threading.WaitHandle[]]@($accept.AsyncWaitHandle), $acceptWaitMs)
+                $completed = $accept.Wait($acceptWaitMs)
             }
             catch {
                 break
             }
-            if ($waitIndex -ne 0) { continue }
+            if (-not $completed) { continue }
             try {
                 $context = $accept.GetAwaiter().GetResult()
                 $accept = $listener.GetContextAsync()
@@ -1516,8 +1712,20 @@ function Start-OcWebServer {
                     try {
                         Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                         [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
-                        Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = [bool]$State.ReadOnly; NonInteractive = $true }
-                        [void](Initialize-OcSession -Options @{ Project = $State.Project; Session = $State.SessionId })
+                        Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = [bool]$State.ReadOnly; NonInteractive = $true }
+                        # A recorded session can be gone (deleted by another tab): fall back
+                        # to a new one here, and remember it so every request does not create
+                        # another blank session file.
+                        $session = Initialize-OcSession -Options @{ Project = $State.Project; Session = $State.SessionId; FallbackToNew = $true }
+                        if ($session -and [string]$session.id -ne [string]$State.SessionId) {
+                            [System.Threading.Monitor]::Enter($State.SessionLock)
+                            try {
+                                if ([string]$session.id -ne [string]$State.SessionId) { $State.SessionId = [string]$session.id }
+                            }
+                            finally {
+                                [System.Threading.Monitor]::Exit($State.SessionLock)
+                            }
+                        }
                         Invoke-OcWebRequest -Context $Context -State $State
                     }
                     catch {

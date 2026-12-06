@@ -73,7 +73,8 @@ const state = {
   busy: false,
   connected: false,
   snapshot: null,
-  lastUsage: null
+  lastUsage: null,
+  sessionIdentity: ""
 };
 
 hydrateIcons();
@@ -270,6 +271,12 @@ async function refreshState() {
   try {
     const info = await getJson("/api/state");
     state.snapshot = info;
+    // Switching workspace (or opening another session elsewhere) changes the identity
+    // of the conversation on screen; the transcript has to follow, or the new project
+    // name is shown next to the old project's turns.
+    const identity = String(info.project || "") + "|" + (info.session ? String(info.session.id) : "");
+    if (state.sessionIdentity && identity !== state.sessionIdentity) { loadCurrentSession(); }
+    state.sessionIdentity = identity;
     els.modelName.textContent = info.model || t("meta.none");
     els.modelName.title = info.model || "";
     els.agentName.textContent = info.agent || "—";
@@ -284,9 +291,13 @@ async function refreshState() {
     applyI18n(document);
     if (info.theme) { applyTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
-    // A reload during a pending question must bring the card back.
+    // A reload during a pending question must bring the card back, and the same
+    // holds for a permission card: the turn is blocked until it is answered.
     if (info.question && info.question.id && !transcript.hasQuestion(info.question.id)) {
       transcript.addQuestion(info.question);
+    }
+    if (info.permission && info.permission.id && !transcript.hasPermission(info.permission.id)) {
+      transcript.addPermission(info.permission);
     }
     if (info.usage) {
       renderUsageChip(info.usage.input, info.contextLimit, {
@@ -418,6 +429,14 @@ function handleEvent(event) {
       break;
     case "question_done":
       transcript.resolveQuestion(event.id, event);
+      setActivity(t("activity.thinking"));
+      break;
+    case "permission":
+      transcript.addPermission(event);
+      setActivity(t("permission.waiting"));
+      break;
+    case "permission_done":
+      transcript.resolvePermission(event.id, event);
       setActivity(t("activity.thinking"));
       break;
     case "usage":

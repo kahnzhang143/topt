@@ -7,6 +7,17 @@ $script:PermissionOptions = @{
     NonInteractive = $false
 }
 $script:CurrentAgent = 'build'
+$script:PermissionHandler = $null
+
+function Set-OcPermissionHandler {
+    <#
+        A host without a console (the web UI) installs a handler that asks the client
+        instead of the keyboard. It receives a request hashtable and returns
+        @{ allowed = $true/$false; always = $true/$false; editedCommand = $null/'...' }.
+    #>
+    param($Handler)
+    $script:PermissionHandler = $Handler
+}
 
 function Set-OcPermissionOptions {
     param($Options)
@@ -33,8 +44,11 @@ function Resolve-OcRuleDecision {
             if (Test-OcWildcard -Text $Resource -Pattern ([string]$pattern)) {
                 $value = $Rules[$pattern]
                 if ($value -is [System.Collections.IDictionary]) { continue }
-                if ([string]$pattern.Length -gt $bestLength) {
-                    $bestLength = [string]$pattern.Length
+                # Longest pattern wins, so the most specific rule decides. Compare
+                # numbers: a string comparison makes "5" beat "10" and lets a broad
+                # rule override a narrower one.
+                if ([int]$pattern.Length -gt $bestLength) {
+                    $bestLength = [int]$pattern.Length
                     $bestValue = ([string]$value).ToLowerInvariant()
                 }
             }
@@ -52,8 +66,8 @@ function Resolve-OcRuleDecision {
             }
             if ($rule.pattern -and $rule.action) {
                 if (Test-OcWildcard -Text $Resource -Pattern ([string]$rule.pattern)) {
-                    if ([string]$rule.pattern.Length -gt $bestLength) {
-                        $bestLength = [string]$rule.pattern.Length
+                    if ([int]$rule.pattern.Length -gt $bestLength) {
+                        $bestLength = [int]$rule.pattern.Length
                         $bestValue = ([string]$rule.action).ToLowerInvariant()
                     }
                 }
@@ -242,6 +256,31 @@ function Request-OcToolPermission {
             }
             return @{ Allowed = $false; Resource = $Resource; EditedCommand = $null }
         }
+    }
+
+    # A handler (web UI) replaces the keyboard prompt entirely; without one the
+    # console decides, and a non-interactive host refuses.
+    if ($script:PermissionHandler) {
+        $request = @{
+            action    = $Action
+            resource  = $Resource
+            tool      = $ToolName
+            arguments = $Arguments
+            sensitive = $SensitiveResource
+            preview   = @(Get-OcPermissionPreview -ToolName $ToolName -Arguments $Arguments)
+        }
+        $answer = & $script:PermissionHandler $request
+        if ($null -eq $answer -or -not $answer.allowed) {
+            return @{ Allowed = $false; Resource = $Resource; EditedCommand = $null }
+        }
+        if ($answer.always) {
+            $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
+            if ($script:Session) {
+                $script:Session.permissionAlways = $script:PermissionAlways
+                Save-OcSession
+            }
+        }
+        return @{ Allowed = $true; Resource = $Resource; EditedCommand = $answer.editedCommand }
     }
 
     $interactive = $true

@@ -409,6 +409,40 @@ function Write-OcLog {
     }
 }
 
+function ConvertTo-OcArray {
+    # Returns items as a plain array whatever the source is. Neither idiom works for
+    # every input: @() on a generic List throws "Argument types do not match" on both
+    # engines, while a plain array has no ToArray() method at all.
+    param($Items)
+
+    if ($null -eq $Items) { return @() }
+    if ($Items -is [object[]]) { return $Items }
+    try {
+        if ($Items.GetType().GetMethod('ToArray', [Type[]]@())) { return [object[]]$Items.ToArray() }
+    }
+    catch { }
+    $buffer = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $Items) { [void]$buffer.Add($item) }
+    return $buffer.ToArray()
+}
+
+function Invoke-OcNativeCapture {
+    # Runs a native command and returns stdout and stderr as strings. A native
+    # command's stderr becomes an error record, which aborts the whole call while
+    # $ErrorActionPreference is 'Stop' (a git warning is not a failed tool), so
+    # relax it for the duration and restore it afterwards.
+    param([string]$FilePath, [object[]]$Arguments)
+
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
 function Write-OcLogOnce {
     <#
         Log a message at most once per key and per process. Used for failures that

@@ -154,16 +154,22 @@ function Initialize-OcSession {
 
     if ($Options.Session) {
         # A session id can point at a file that was deleted (or renamed) since the
-        # caller recorded it - the web UI keeps the id in server state, so a deleted
-        # session must not make every later request fail.
+        # caller recorded it. Web server state keeps such an id, so a deleted session
+        # must not make every later request fail - but the CLI has to keep reporting a
+        # typo or an ambiguous prefix, so only callers that opt in get a new session.
+        $lookupError = $null
         try {
             $path = Find-OcSessionFile -ProjectRoot $projectRoot -IdPrefix ([string]$Options.Session)
         }
         catch {
+            $lookupError = [string]$_.Exception.Message
             $path = $null
         }
         if (-not $path) {
-            Write-OcLogOnce -Key ("session-missing:" + [string]$Options.Session) -Message ("session '" + [string]$Options.Session + "' was not found; starting a new one.")
+            if (-not $Options.FallbackToNew) {
+                throw $lookupError
+            }
+            Write-OcLogOnce -Key ("session-missing:" + [string]$Options.Session) -Message ("session '" + [string]$Options.Session + "' was not found; starting a new one: " + $lookupError)
             Write-OcWarning (Get-OcText 'Session {0} was not found; starting a new one.' @([string]$Options.Session))
         }
         else {

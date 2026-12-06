@@ -136,7 +136,12 @@ export function createComposer(options) {
       const payload = await getJson("/api/files?query=" + encodeURIComponent(query));
       if (requestId !== fileTimer) { return; }
       fileItems = payload.items || [];
-      if (palette.isOpen()) { showFilePalette(query); }
+      // Show the results whenever the caret is still in an @token. Waiting for
+      // palette.isOpen() meant the file panel never opened: typing "@" does not open
+      // a palette by itself.
+      const token = currentToken(input.value, input.selectionStart || 0);
+      if (!token || token.kind !== "file" || token.query !== query) { return; }
+      showFilePalette(query);
     } catch (err) { /* ignore */ }
   }
 
