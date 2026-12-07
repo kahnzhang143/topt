@@ -132,6 +132,10 @@ function Get-InstallBackupKeepReason {
     $markerPath = Join-Path $Directory $script:InstallMarkerName
     $expected = $null
     $manifestComplete = $true
+    # A manifest written before directories were recorded (no manifestComplete flag) has no
+    # directory entries: for those, directories are ignored in the comparison instead of
+    # being reported as content that is not part of the distribution.
+    $legacyManifest = $true
     if (Test-Path -LiteralPath $markerPath) {
         try {
             $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
@@ -139,7 +143,10 @@ function Get-InstallBackupKeepReason {
                 $expected = @{}
                 foreach ($key in $marker.manifest.PSObject.Properties.Name) { $expected[$key] = [string]$marker.manifest.$key }
             }
-            if ($null -ne $marker.manifestComplete) { $manifestComplete = [bool]$marker.manifestComplete }
+            if ($null -ne $marker.manifestComplete) {
+                $manifestComplete = [bool]$marker.manifestComplete
+                $legacyManifest = $false
+            }
         }
         catch {
             $expected = $null
@@ -172,6 +179,7 @@ function Get-InstallBackupKeepReason {
 
     $changed = New-Object System.Collections.Generic.List[string]
     foreach ($key in @($actual.Keys | Sort-Object)) {
+        if ($legacyManifest -and [string]$actual[$key] -eq 'directory') { continue }
         if (-not $expected.ContainsKey($key)) {
             if ($changed.Count -lt 3) { [void]$changed.Add($key) }
             elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }

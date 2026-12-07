@@ -1049,6 +1049,31 @@ Run-Test 'install: ownership and publish rules' {
     Assert-Equal 'directory' ([string]$markedScan.files['src']) 'directories are recorded'
     [System.IO.Directory]::CreateDirectory((Join-Path $marked 'my-empty-dir')) | Out-Null
     Assert-True (Test-InstallBackupHasUserContent -Directory $marked) 'a new empty directory keeps the backup'
+    Remove-Item -LiteralPath (Join-Path $marked 'my-empty-dir') -Recurse -Force
+
+    # A manifest written by an older version has no directory entries: those are ignored
+    # in the comparison (an upgrade of such an install must not report src/ as foreign
+    # content), while files are still compared recursively.
+    $legacy = Join-Path $work 'legacy'
+    New-Item -ItemType Directory -Force -Path (Join-Path $legacy 'src') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $legacy 'src\Util.ps1'), 'distribution file')
+    $legacyFiles = @{}
+    foreach ($key in @((Get-OcInstallManifest -Directory $legacy).files.Keys)) {
+        $legacyValue = [string](Get-OcInstallManifest -Directory $legacy).files[$key]
+        if ($legacyValue -ne 'directory') { $legacyFiles[$key] = $legacyValue }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $legacy '.topt-install.json'), (ConvertTo-OcJson -InputObject @{
+                product  = 'topt'
+                version  = 2
+                manifest = $legacyFiles
+            } -Pretty))
+    Assert-Equal '' (Get-InstallBackupKeepReason -Directory $legacy) 'a legacy manifest ignores directory entries'
+    [System.IO.File]::WriteAllText((Join-Path $legacy 'src\user.txt'), 'mine')
+    Assert-Match 'user.txt' (Get-InstallBackupKeepReason -Directory $legacy) 'files are compared for a legacy manifest too'
+    Remove-Item -LiteralPath (Join-Path $legacy 'src\user.txt') -Force
+    [System.IO.Directory]::CreateDirectory((Join-Path $legacy 'user-dir')) | Out-Null
+    Assert-Equal '' (Get-InstallBackupKeepReason -Directory $legacy) 'a legacy manifest cannot see an empty directory (documented gap)'
+    Remove-Item -LiteralPath (Join-Path $legacy 'user-dir') -Recurse -Force
 
     # The manifest itself has to exclude the marker (it is written after it is computed).
     $manifestKeys = @((Get-OcInstallManifest -Directory $marked).files.Keys)
