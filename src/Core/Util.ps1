@@ -276,6 +276,9 @@ function Get-OcReparseLinkTarget {
     $type = [string]$LinkType
     $stored = [string]$Target
 
+    # A hard link is another name for the same bytes and is not a reparse point at all,
+    # so this path is not reached for one. If it ever is (a target that is also a link),
+    # the name it is reached through is the only thing to check.
     if ($type -eq 'HardLink') { return @{ Redirect = $false; Target = '' } }
     if (-not $type -and -not $stored) { return @{ Redirect = $false; Target = '' } }
     if (-not $stored) { return @{ Redirect = $true; Target = $null } }
@@ -288,10 +291,12 @@ function Get-OcLinkResolvedPath {
     # outside it. Returns $null when a link cannot be resolved: the caller has to treat
     # that as "outside the sandbox" rather than as safe.
     #
-    # Deliberately not cached: a cache of "this directory has no link" is a
-    # time-of-check/time-of-use hole (a bash command can create a junction after the
-    # check) and it also grows without bound in a long session.
-    param([string]$Path, [int]$MaxDepth = 8)
+    # Deliberately not cached globally: a cache of "this directory has no link" is a
+    # time-of-check/time-of-use hole (a tool can create a junction after the check) and
+    # it grows without bound in a long session. -FreeCache lets a caller that walks a
+    # tree in one operation (grep, list) reuse the answer for the directories it already
+    # looked at; the dictionary is owned by that single call and thrown away with it.
+    param([string]$Path, [int]$MaxDepth = 8, $FreeCache = $null)
 
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
@@ -300,14 +305,23 @@ function Get-OcLinkResolvedPath {
         return $null
     }
 
+    $visited = New-Object System.Collections.Generic.List[string]
+
     try {
         for ($depth = 0; $depth -lt $MaxDepth; $depth++) {
             $link = ''
             $targetPath = ''
             $unreadable = $false
             $probe = $full
+            $visited.Clear()
 
             while ($probe) {
+                if ($FreeCache -and $FreeCache.ContainsKey($probe)) {
+                    # Already established (in this same call) that this directory and
+                    # everything under it holds no link.
+                    return $full
+                }
+                [void]$visited.Add($probe)
                 $attributes = $null
                 try { $attributes = [System.IO.File]::GetAttributes($probe) } catch { $attributes = $null }
                 if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -334,7 +348,12 @@ function Get-OcLinkResolvedPath {
             }
 
             if ($unreadable) { return $null }
-            if (-not $link) { return $full }
+            if (-not $link) {
+                if ($FreeCache) {
+                    foreach ($visitedPath in $visited) { $FreeCache[$visitedPath] = $true }
+                }
+                return $full
+            }
 
             if (-not [System.IO.Path]::IsPathRooted($targetPath)) {
                 $targetPath = Join-Path ([System.IO.Path]::GetDirectoryName($link)) $targetPath
@@ -671,6 +690,49 @@ function Write-OcTextFile {
         }
     }
     [System.IO.File]::WriteAllBytes($Path, $bytes)
+}
+
+function Write-OcTextFileAtomic {
+    # Writes the file through a temporary neighbour and then replaces the target, so a
+    # failure can never leave a half written file behind. Used by the multi-file patch
+    # commit step, where the set still is not a filesystem transaction but each single
+    # file is never truncated in place.
+    param(
+        [string]$Path,
+        [string]$Text,
+        $Encoding = $null,
+        [bool]$HasBom = $false
+    )
+
+    if ($null -eq $Encoding) { $Encoding = [System.Text.UTF8Encoding]::new($false) }
+
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not $directory) { $directory = '.' }
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
+
+    $tempName = [System.IO.Path]::GetFileName($Path) + '.topt-' + (Get-OcRandomId -Length 6) + '.tmp'
+    $tempPath = Join-Path $directory $tempName
+    $backupPath = Join-Path $directory ($tempName + '.bak')
+    try {
+        Write-OcTextFile -Path $tempPath -Text $Text -Encoding $Encoding -HasBom $HasBom
+
+        if (Test-Path -LiteralPath $Path) {
+            # Replace keeps the target intact until the new content is in place. The
+            # backup argument must be a real path: passing $null throws "path is not of
+            # a legal form" on Windows PowerShell.
+            [System.IO.File]::Replace($tempPath, $Path, $backupPath)
+        }
+        else {
+            [System.IO.File]::Move($tempPath, $Path)
+        }
+    }
+    finally {
+        foreach ($leftover in @($tempPath, $backupPath)) {
+            if (Test-Path -LiteralPath $leftover) {
+                try { Remove-Item -LiteralPath $leftover -Force } catch { }
+            }
+        }
+    }
 }
 
 function Test-OcBinaryFile {
@@ -1090,6 +1152,31 @@ function Unprotect-OcSecret {
 }
 
 function Test-OcSensitivePath {
+    # A sensitive file must be recognized even when it is reached through a link: a
+    # repository can commit a symlink or junction named notes.txt that points at .env,
+    # and matching only the visible name would let the content through. The raw path is
+    # tested first (cheap), then its link target. -FreeCache is for callers that walk a
+    # whole tree in one operation (see Get-OcLinkResolvedPath).
+    param([string]$Path, [switch]$FollowLinks, $FreeCache = $null)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+
+    if (Test-OcSensitiveName -Path $Path) { return $true }
+    if (-not $FollowLinks) { return $false }
+
+    $lexical = $null
+    try { $lexical = [System.IO.Path]::GetFullPath($Path) } catch { $lexical = $null }
+    $resolved = Get-OcLinkResolvedPath -Path $Path -FreeCache $FreeCache
+    if ($null -eq $resolved) {
+        # The link cannot be read: fail closed, the content cannot be trusted.
+        return $true
+    }
+    if ($lexical -and ($resolved -ieq $lexical)) { return $false }
+    return (Test-OcSensitiveName -Path $resolved)
+}
+
+function Test-OcSensitiveName {
+    # Pattern match on the given path only, without following links.
     param([string]$Path)
 
     if ([string]::IsNullOrEmpty($Path)) { return $false }
@@ -1105,7 +1192,12 @@ function Test-OcSensitivePath {
     }
     if ($patterns.Count -eq 0) { return $false }
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+    }
+    catch {
+        return $false
+    }
     $relative = (Get-OcRelativePath -BasePath (Get-OcProjectRoot) -TargetPath $fullPath).Replace('\', '/')
     $fileName = [System.IO.Path]::GetFileName($fullPath)
 

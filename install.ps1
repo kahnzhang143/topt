@@ -17,14 +17,88 @@
 .EXAMPLE
     .\install.ps1 -Uninstall
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'topt'),
     [switch]$AddToPath,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    # Overrides the safety checks around recursive removal. Only use it when the
+    # directory really is a topt install you want gone.
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+
+$installMarkerName = '.topt-install.json'
+
+function Get-NormalizedDirectory {
+    param([string]$Path)
+    if (-not $Path) { return '' }
+    try { return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return '' }
+}
+
+function Test-SafeInstallDir {
+    # A recursive delete or a copy over the source is destructive, so the target has to
+    # be an ordinary directory that is neither a drive root, a well known user directory
+    # nor the repository that is being installed from (or one of its parents).
+    param([string]$Directory, [string]$SourceRoot)
+
+    $dir = Get-NormalizedDirectory -Path $Directory
+    $source = Get-NormalizedDirectory -Path $SourceRoot
+    if (-not $dir) { return @{ Safe = $false; Reason = 'the install directory is empty' } }
+
+    $root = [System.IO.Path]::GetPathRoot($dir).TrimEnd('\', '/')
+    if ($dir -eq $root -or -not [System.IO.Path]::GetFileName($dir)) {
+        return @{ Safe = $false; Reason = 'a drive root cannot be an install directory' }
+    }
+
+    $protected = @()
+    foreach ($candidate in @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        $normalized = Get-NormalizedDirectory -Path $candidate
+        if ($normalized) { $protected += $normalized }
+    }
+    if ($protected -contains $dir) {
+        return @{ Safe = $false; Reason = ('the install directory is a well known user or system directory: ' + $dir) }
+    }
+
+    if ($source) {
+        if ($dir -eq $source) {
+            return @{ Safe = $false; Reason = 'the install directory is the repository itself; installing there would delete the sources' }
+        }
+        # A parent of the repository is just as destructive: removing it takes the repo.
+        if (($source + '\').StartsWith(($dir + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return @{ Safe = $false; Reason = ('the install directory contains the repository: ' + $dir) }
+        }
+    }
+    return @{ Safe = $true; Reason = '' }
+}
+
+function Test-InstallMarker {
+    # Only a directory we installed (or one the user explicitly forces) may be removed.
+    param([string]$Directory)
+
+    if (-not (Test-Path -LiteralPath $Directory)) { return $false }
+    $marker = Join-Path $Directory $installMarkerName
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    try {
+        $data = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+        return ([string]$data.product -eq 'topt')
+    }
+    catch {
+        return $false
+    }
+}
+
+function Remove-InstallDirectory {
+    param([string]$Directory, [string]$Reason = '')
+
+    if (-not (Test-Path -LiteralPath $Directory)) { return }
+    if ($Reason) { Write-InstallNote $Reason }
+    if ($PSCmdlet.ShouldProcess($Directory, 'Remove the topt install directory')) {
+        Remove-Item -LiteralPath $Directory -Recurse -Force
+        Write-InstallOk ('Removed ' + $Directory)
+    }
+}
 
 function Write-InstallStep {
     param([string]$Text)
@@ -79,9 +153,18 @@ if (-not (Test-Path -LiteralPath $entryPath)) {
 
 if ($Uninstall) {
     Write-InstallStep ('Uninstalling topt from ' + $InstallDir)
+    $safety = Test-SafeInstallDir -Directory $InstallDir -SourceRoot $PSScriptRoot
+    if (-not $safety.Safe) {
+        if (-not $Force) {
+            throw ('Refusing to uninstall: ' + $safety.Reason + '. Pass -Force if you are sure.')
+        }
+        Write-InstallNote ('Overriding the safety check with -Force: ' + $safety.Reason)
+    }
     if (Test-Path -LiteralPath $InstallDir) {
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
-        Write-InstallOk ('Removed ' + $InstallDir)
+        if (-not (Test-InstallMarker -Directory $InstallDir) -and -not $Force) {
+            throw ('Refusing to remove ' + $InstallDir + ': it has no topt install marker (' + $installMarkerName + '). Pass -Force to remove it anyway.')
+        }
+        Remove-InstallDirectory -Directory $InstallDir
     }
     else {
         Write-InstallNote ('Nothing to remove at ' + $InstallDir)
@@ -93,26 +176,78 @@ if ($Uninstall) {
 
 Write-InstallStep ('Installing topt to ' + $InstallDir)
 
+$safety = Test-SafeInstallDir -Directory $InstallDir -SourceRoot $PSScriptRoot
+if (-not $safety.Safe) {
+    throw ('Refusing to install: ' + $safety.Reason + '.')
+}
+
 # Remove a previous install that lived under a different name.
 $legacyInstallDir = Join-Path $env:LOCALAPPDATA 'OpenCode-PS'
-if ($legacyInstallDir -ne $InstallDir -and (Test-Path -LiteralPath $legacyInstallDir)) {
-    Remove-UserPath -Directory $legacyInstallDir
-    Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force
-    Write-InstallOk ('Removed legacy install ' + $legacyInstallDir)
+$legacyNormalized = Get-NormalizedDirectory -Path $legacyInstallDir
+if ($legacyNormalized -ne (Get-NormalizedDirectory -Path $InstallDir) -and (Test-Path -LiteralPath $legacyInstallDir)) {
+    $legacySafety = Test-SafeInstallDir -Directory $legacyInstallDir -SourceRoot $PSScriptRoot
+    if ($legacySafety.Safe) {
+        Remove-UserPath -Directory $legacyInstallDir
+        Remove-InstallDirectory -Directory $legacyInstallDir
+    }
+    else {
+        Write-InstallNote ('Kept legacy directory: ' + $legacySafety.Reason)
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $items = @($entryName, 'README.md', 'opencode.example.json', 'src')
-foreach ($item in $items) {
-    $sourceItem = Join-Path $sourceRoot $item
-    if (-not (Test-Path -LiteralPath $sourceItem)) { continue }
-    $targetItem = Join-Path $InstallDir $item
-    if (Test-Path -LiteralPath $targetItem) {
-        Remove-Item -LiteralPath $targetItem -Recurse -Force
+
+# Stage first, verify, then publish: the live install is only touched once the copy is
+# complete, so a failed copy cannot leave a half updated (unusable) directory behind.
+$stagingDir = Join-Path ([System.IO.Path]::GetDirectoryName((Get-NormalizedDirectory -Path $InstallDir))) ([System.IO.Path]::GetFileName((Get-NormalizedDirectory -Path $InstallDir)) + '-staging-' + (Get-Random))
+Write-InstallStep ('Staging into ' + $stagingDir)
+try {
+    New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+    foreach ($item in $items) {
+        $sourceItem = Join-Path $sourceRoot $item
+        if (-not (Test-Path -LiteralPath $sourceItem)) { continue }
+        Copy-Item -LiteralPath $sourceItem -Destination (Join-Path $stagingDir $item) -Recurse -Force
     }
-    Copy-Item -LiteralPath $sourceItem -Destination $targetItem -Recurse -Force
-    Write-InstallOk ('Copied ' + $item)
+
+    $stagedEntry = Join-Path $stagingDir $entryName
+    if (-not (Test-Path -LiteralPath $stagedEntry)) {
+        throw ('The staged copy is missing ' + $entryName + '.')
+    }
+    $parseErrors = $null
+    $parseTokens = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($stagedEntry, [ref]$parseTokens, [ref]$parseErrors)
+    if ($parseErrors -and @($parseErrors).Count -gt 0) {
+        throw ('The staged entry script has ' + @($parseErrors).Count + ' syntax error(s); nothing was installed.')
+    }
+    Write-InstallOk 'Staged copy verified'
+
+    foreach ($item in $items) {
+        $stagedItem = Join-Path $stagingDir $item
+        if (-not (Test-Path -LiteralPath $stagedItem)) { continue }
+        $targetItem = Join-Path $InstallDir $item
+        if (Test-Path -LiteralPath $targetItem) {
+            Remove-Item -LiteralPath $targetItem -Recurse -Force
+        }
+        Copy-Item -LiteralPath $stagedItem -Destination $targetItem -Recurse -Force
+        Write-InstallOk ('Copied ' + $item)
+    }
+
+    $markerPath = Join-Path $InstallDir $installMarkerName
+    $marker = @{
+        product     = 'topt'
+        version     = 1
+        sourceRoot  = (Get-NormalizedDirectory -Path $sourceRoot)
+        installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    } | ConvertTo-Json -Depth 5
+    Set-Content -LiteralPath $markerPath -Value $marker -Encoding UTF8 -Force
+    Write-InstallOk ('Wrote ' + $markerPath)
+}
+finally {
+    if (Test-Path -LiteralPath $stagingDir) {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Remove launchers written by older installs.

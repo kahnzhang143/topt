@@ -793,7 +793,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 ## 安全
 
-- 默认对编辑、命令、外部路径要求确认
+- 会话 "始终允许" 只是**在策略允许的前提下**跳过询问：一旦动作被显式 `deny`（`plan` / `review` agent、改严后的全局规则、`-ReadOnly`），deny 一律优先，旧的授权不会把它盖过去（`Get-OcPermissionDecision`）
+- `patch` 是**逐文件鉴权**的：每个目标文件都要过它自己的 `edit` 规则与敏感规则，任何一个被拒就整批拒绝且不写任何文件（`Get-OcToolExtraPermissionChecks`）
+- 敏感文件检查会**跟随链接**：项目里一个名为 `notes.txt` 的符号链接指向 `.env` 时，读它同样算敏感读取（`Test-OcSensitivePath -FollowLinks`）；解析不到目标时按敏感处理（fail closed）
+- 工具被拒时事件里 `ok=false`、`errorCode=PERMISSION_DENIED`（以前会被当成成功）
+- `patch` 写多个文件时先登记待回滚状态，并用「同目录临时文件 + 替换」写入（`Write-OcTextFileAtomic`），回滚失败会明确报出还剩哪些文件没恢复
+- `bash` 工具的**输出边跑边限长**：超限丢弃并标注，不再先把整段输出收进内存（`1..400000` 这类命令不会撑爆内存）；超时仍然生效。`-Config` 指定的配置文件会随 `Web` 回合、API worker、子代理与并行子任务一起传入它们各自的 runspace，不会退回到「重新发现配置」
 - 只读场景建议 `-ReadOnly`
 - 项目里的 `opencode.json` 默认**不能**执行代码：其中的 `plugins`、`mcp`、`permission` / `permissions` 规则、`agents.*.permission`、`security`（敏感文件表）、`search`（搜索后端与密钥）、`instructions`（可指向任意文件）、`ui.webPermissionPrompt`、`ui.webAllowedHosts`（否则仓库能把自己选中的域名放进 Web 来源白名单），以及 `providers.*` 的 `baseURL` / `host` / `apiKey` / `apiKeyEnv` / `tokenEnv` / `profile` / `headers` / `auth`（含 `providers.*.models.*.headers`）都会被忽略并打印警告。确认过内容后用 `topt -TrustProject` 启动一次即可信任该工作区（记录在 `%USERPROFILE%\.topt\trusted.json`），之后这些字段才会生效
 - 指令文件（`instructions`）只读取**项目内**或**用户数据目录**里的文件，且不会读取敏感文件（`Get-OcInstructionsContext` 会跳过并记日志），避免仓库用相对路径把 `~/.ssh/id_rsa` 之类塞进 System Prompt
@@ -810,6 +815,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
 - 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖。这类检查**不做缓存**——缓存「这个目录没有链接」就是 TOCTOU 漏洞（bash 执行完再创建联接即可绕过），而且会在长会话里无限增长
 - OneDrive Files On-Demand 的云占位文件、NTFS 去重、WCI 等**非跳转重解析点**同样带 `ReparsePoint` 属性但**不存路径**：它们被当作「不是链接」继续向上遍历，而不是 fail-closed（否则整个 OneDrive 工作区里的每个路径检查都会失败，工具全部不可用）。只有 `SymbolicLink` / `Junction` 才需要读目标，读不到才按「项目外」处理（`Get-OcReparseLinkTarget`）
+- **硬链接（HardLink）别名不解析**：它根本不是重解析点（`ReparsePoint` 属性都不带），要发现它就得对每个文件都调一次 `Get-Item`，代价远大于收益。所以「仓库里放一个硬链接把敏感文件改名」这种手法不在防护范围内（要挡住它请用文件系统 ACL 或禁止此类仓库）
+- `install.ps1` 有目标目录保护：拒绝盘根、用户主目录、`%LOCALAPPDATA%`、仓库自身及其父目录；卸载要求安装标记（`.topt-install.json`，没有标记必须 `-Force` 才删）；升级先复制到 `-staging-` 目录并验证入口脚本可解析，再发布；支持 `-WhatIf`（配合 `ShouldProcess`）
+- `bash` 工具的取消/超时只保证结束**这个 runspace 的管道**：它启动的原生子进程（例如 `git`、`npm`）没有被跟踪，卡死的那个可能活过调用。对不可信命令请配合 `-ReadOnly` / 权限 `deny`
 - Web 端**不做**同机进程鉴权（没有启动令牌 / Bearer）：按你的选择保留现状，来源校验只防跨站页面与 DNS rebinding，挡不住同一台机器上其他本地进程伪造 `Host: 127.0.0.1:<port>` 直接调用 API。需要更强的隔离时，用独立 Windows 账户或防火墙限制本机回环访问
 - 项目里的 `AGENTS.md` / `instructions` 仍然会被加载（这是提示词注入面），只信任你读过的仓库
 
@@ -937,6 +945,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 修复 | `Read-OcHttpText` 三处：① 超时只标 `[truncated]` 静默返回，JSON/MCP 调用方会拿到半截 JSON 报「语法错误」，新增 `-ThrowOnTimeout` / `-ThrowOnTruncated` 让它们报明确原因；② `ReadAsync` 不传 CancellationToken，改用 CTS（超时干净取消）；③ 响应体恰好等于上限时误报截断，现在多读一个字节来区分「还有数据」与「正好读完」 |
 | 修复 | `Test-OcMarkdownUnbalancedFence` 原先只数围栏行奇偶，`~~~` 块里出现一行 ` ``` ` 会误判为已闭合（把后面内容吞进代码块）；改为按 CommonMark 规则配对（同字符、闭合不短于开启、后面只有空白） |
 | 测试 | 新增：非跳转重解析点判定（云占位/硬链接/不可读链接）、链接检查不做缓存（真实 Junction 的 TOCTOU 复现）、写入白名单规范化、不可信 `ui.webAllowedHosts`、导出 id 清洗、只读导出落数据目录、恰好等于上限不截断 + `-ThrowOnTruncated`、`~~~` 围栏配对 |
+
+### 第七轮迭代（2026-12-07）
+
+依据外部静态审查报告（`topt_review_20261207.html`，审查提交 `81bdf31`）逐条复核并修复。该报告明确说明未运行测试、结论为静态证据，因此每条都先在代码里复现再改：
+
+| 类型 | 内容 |
+|---|---|
+| 安全 | **会话「始终允许」压过了显式 deny**：`Get-OcPermissionDecision` 在读取 agent / 全局规则之前就命中 `PermissionAlways` 并返回 allow，于是以 `build` 身份点过「始终允许」后切到 `plan` / `review`（或之后改严的全局规则）就不再拦截。现在先算策略，`deny` 一律优先，授权只在**策略允许的前提下**跳过询问；新增回归用例（预置 `edit\|notes.txt=true` 后切 plan → deny、全局改 deny → deny） |
+| 安全 | **`patch` 只鉴权第一个敏感文件**：`Get-OcToolSensitiveResource` 命中即 `break`，且 handler 不再逐文件检查，「第一个 allow、第二个 deny」时第二个限制完全不参与判定。新增 `Get-OcToolSensitiveResources`（全部资源）与 `Get-OcToolExtraPermissionChecks`（每个目标文件的 `edit` 规则），`Request-OcToolPermission` 支持多检查 + 多敏感资源并取**最严**结果，任何一个被拒即整批拒绝；新增用例断言两文件都被检查、第二个 deny 时整批拒绝且文件内容不变 |
+| 安全 | **敏感路径检查不解析链接**：`Test-OcSensitivePath` 只比对 `GetFullPath` 后的名字，项目里名为 `notes.txt`、指向 `.env` 的链接就能把内容读出来。现在 `-FollowLinks` 会复用 `Get-OcLinkResolvedPath` 解析目标，原路径或目标任一敏感即为敏感，解析失败 fail closed；`read` / `patch` / `@file` / 指令文件全部开启，`grep` 也开启（用本次扫描的目录缓存控制开销）。测试用真实 Junction + 只在解析后才命中的模式确定性地证明「检查的是解析后的路径」，符号链接部分在无权限主机上明确跳过 |
+| 安全 | **`install.ps1` 目录保护**：`-Uninstall` 可递归删任意 `-InstallDir`，且安装目录等于源码目录时会先删源码再复制（必然失败并留下残缺）。现在 `Test-SafeInstallDir` 拒绝盘根、用户主目录 / `%LOCALAPPDATA%` / `%APPDATA%` / `%WINDIR%` / `Program Files`、仓库自身与仓库的父目录；卸载要求 `.topt-install.json` 安装标记（否则必须 `-Force`）；安装改为「先 `-staging-` 目录复制 + 解析入口脚本验证，再发布」；支持 `-WhatIf`。已实测：卸载仓库被拒且仓库完好、临时目录安装/升级/卸载全部成功 |
+| 修复 | **权限拒绝被标成成功**：工具返回 `Permission denied by user for tool ...` 但 `toolOk` 的正则不含这句，事件里仍是 `ok=true`。新增 `Get-OcToolResultStatus`（`ok` + `errorCode`，含 `PERMISSION_DENIED` / `TOOL_ERROR` / `ARGUMENT_ERROR`），`tool_result` 事件带 `errorCode`，状态行显示错误码而非笼统 FAILED |
+| 修复 | **`patch` 回滚漏掉正在失败的那个文件**：`$written += $state` 在写成功之后才执行，写到一半失败时当前文件不在回滚列表里，前面文件恢复了、当前文件却是坏的。现在**先登记再写**，写入改为「同目录临时文件 + `File.Replace`」（`Write-OcTextFileAtomic`，注意 `Replace` 的备份参数不能传 `$null`，Windows PowerShell 会报「path is not of a legal form」），回滚失败会记录日志并把「仍未恢复的文件」附在错误信息里 |
+| 修复 | **`bash` 输出上限在执行后才生效**：`EndInvoke` 先收集全部输出再截断，高输出命令能在到达上限前把内存吃满。现在子 runspace 内就用有界收集（输出对象逐个转文本并计入字符预算，超限丢弃并标注 `[output truncated by topt ...]`），错误/信息流按 `Count`+索引周期性排空（**不能用 `@()` 枚举**：`PSDataCollection` 的枚举器在管道运行时会阻塞，会让超时彻底失效——这正是本轮踩到的坑）。同时修掉一个既有缺陷：`SetLocation` 的返回值泄漏成工具输出的第一个元素（模型会看到工作目录粘在首行输出前） |
+| 修复 | **Web / 子代理 / 并行 worker 丢失 `-Config` 来源**：`Start-OcWebTurn`、API worker、子代理与并行子任务都用 `Config = $null` 重新发现配置，`-Config <非标准路径>` 指定的网关与策略在 worker 里消失（workspace switch 却会继承）。现在把 `ConfigPath` 显式传进这些 runspace（Web 记在 `$State.ConfigPath`），并新增端到端用例：项目本身没有 provider，`-Config` 里的 mock provider 只有传进去才可能让并行子任务真正调用模型 |
+| 测试 | 新增 9 个用例：deny 优先于 always、`patch` 逐文件鉴权、敏感链接解析（Junction 确定性证明 + 符号链接可跳过）、`patch` 回滚登记与原子写（含不留 `.tmp`）、`bash` 输出上限与超时、拒绝结果的状态码、`-Config` 传播。合计 150 PowerShell（5.1 与 7）+ 19 前端 |
+
+本轮**未改**的项（报告列为路线图，不是已确认缺陷）：结构化 ToolResult（现以 `ok`/`errorCode` 的轻量形式落地）、`bash` 子进程树跟踪、企业 profile / GPO 策略锁、`webfetch` SSRF 拦截（仍按你此前选择保留）。
 
 ## 与 opencode 的关系
 

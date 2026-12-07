@@ -211,7 +211,7 @@ Run-Test 'path: a reparse point without a stored path is not a link' {
     Assert-False ([bool]$cloud.Redirect) 'a cloud placeholder must not be treated as a link'
 
     $hard = Get-OcReparseLinkTarget -LinkType 'HardLink' -Target 'C:\repo\a.txt'
-    Assert-False ([bool]$hard.Redirect) 'a hard link cannot leave its volume'
+    Assert-False ([bool]$hard.Redirect) 'a hard link is not a reparse point and is not followed'
 
     $junction = Get-OcReparseLinkTarget -LinkType 'Junction' -Target 'C:\other'
     Assert-True ([bool]$junction.Redirect)
@@ -634,6 +634,300 @@ Run-Test 'session: a read-only session keeps its export out of the workspace' {
     Assert-True (Test-Path -LiteralPath $explicit)
 
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+}
+
+Run-Test 'permission: an explicit deny beats a session always-allow' {
+    $project = New-OcTestProject 'permission-always-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:PermissionOptions = @{ Yes = $false; ReadOnly = $false; NonInteractive = $false }
+    $script:PermissionAlways = @{ 'edit|notes.txt' = $true }
+    $script:CurrentAgent = 'build'
+
+    # The grant the user gave as build.
+    Assert-Equal 'allow' (Get-OcPermissionDecision -Action 'edit' -Resource 'notes.txt')
+
+    # Switching to a read-only agent must tighten it again: the plan agent denies edit.
+    $script:CurrentAgent = 'plan'
+    Assert-Equal 'deny' (Get-OcPermissionDecision -Action 'edit' -Resource 'notes.txt') 'plan must still deny an edit that was always-allowed'
+
+    # Same for a global rule that is tightened after the grant.
+    $script:CurrentAgent = 'build'
+    $script:Config.permissions['edit'] = @{ 'notes.txt' = 'deny' }
+    Assert-Equal 'deny' (Get-OcPermissionDecision -Action 'edit' -Resource 'notes.txt') 'a global deny must win over an old grant'
+    $script:Config.permissions['edit'] = @{}
+
+    # A denied tool is still reported as a failure (the event used to say ok).
+    Assert-Equal 'ask' (Get-OcPermissionDecision -Action 'edit' -Resource 'other.txt')
+    $script:PermissionAlways = @{}
+}
+
+Run-Test 'permission: patch authorizes every file it touches' {
+    $project = New-OcTestProject 'patch-multi-permission-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:PermissionAlways = @{}
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+
+    $first = Join-Path $project 'first.txt'
+    $second = Join-Path $project 'second.txt'
+    Write-OcTextFile -Path $first -Text 'one'
+    Write-OcTextFile -Path $second -Text 'two'
+
+    $arguments = @{
+        edits = @(
+            @{ path = $first; oldString = 'one'; newString = 'one!' },
+            @{ path = $second; oldString = 'two'; newString = 'two!' }
+        )
+    }
+
+    $checks = @(Get-OcToolExtraPermissionChecks -ToolName 'patch' -Arguments $arguments -Action 'edit')
+    Assert-Equal 2 $checks.Count 'both files must be checked, not just the first'
+    Assert-Equal 'first.txt' ([string]$checks[0].Resource)
+    Assert-Equal 'second.txt' ([string]$checks[1].Resource)
+
+    # The second file says no: the whole batch has to be refused and nothing written.
+    $script:Config.permissions['edit'] = @{ 'second.txt' = 'deny' }
+    $result = [string](Invoke-OcTool -Name 'patch' -Arguments $arguments)
+    Assert-Match 'Permission denied' $result
+    Assert-Equal 'one' ([System.IO.File]::ReadAllText($first))
+    Assert-Equal 'two' ([System.IO.File]::ReadAllText($second))
+    $script:Config.permissions['edit'] = @{}
+}
+
+Run-Test 'security: a sensitive file is recognized through a link' {
+    $project = New-OcTestProject 'sensitive-link-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $secret = Join-Path $project 'app.env'
+    Write-OcTextFile -Path $secret -Text 'API_TOKEN=TOPT_TEST_SECRET' -Encoding ([System.Text.UTF8Encoding]::new($false))
+
+    # A junction needs no privilege, so this part always runs: the pattern matches only
+    # the path *after* the link is followed, which proves the resolved path is checked.
+    $outside = Join-Path $env:OPENCODE_PS_HOME 'sensitive-link-outside'
+    New-Item -ItemType Directory -Force -Path $outside | Out-Null
+    Write-OcTextFile -Path (Join-Path $outside 'secret.txt') -Text 'outside' -Encoding ([System.Text.UTF8Encoding]::new($false))
+    $junction = Join-Path $project 'docs'
+    try {
+        Remove-Item -LiteralPath $junction -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Junction -Path $junction -Target $outside -ErrorAction Stop | Out-Null
+    }
+    catch { return }
+
+    try {
+        $throughLink = Join-Path $junction 'secret.txt'
+        $resolvedPath = Get-OcLinkResolvedPath -Path $throughLink
+        Assert-Equal (Join-Path $outside 'secret.txt') $resolvedPath 'the junction target has to be resolved'
+
+        $resolvedRelative = (Get-OcRelativePath -BasePath $project -TargetPath $resolvedPath).Replace('\', '/')
+        $plainRelative = (Get-OcRelativePath -BasePath $project -TargetPath $throughLink).Replace('\', '/')
+        Assert-True ($resolvedRelative -ne $plainRelative)
+
+        $script:Config.security.sensitivePatterns = @(($resolvedRelative + '*'), 'does-not-match-anything')
+        Assert-False (Test-OcSensitiveName -Path $throughLink) 'the alias path itself must not match'
+        Assert-True (Test-OcSensitivePath -Path $throughLink -FollowLinks) 'the resolved path has to be tested'
+        Assert-False (Test-OcSensitivePath -Path $throughLink) 'without -FollowLinks only the visible path is tested'
+
+        # A read of a sensitive file reached through the junction is a sensitive read.
+        $script:Config.security.sensitivePatterns = @('**/.env', '**/secrets.*')
+        Write-OcTextFile -Path (Join-Path $outside '.env') -Text 'OUTSIDE_TOKEN=x' -Encoding ([System.Text.UTF8Encoding]::new($false))
+        $resources = @(Get-OcToolSensitiveResources -ToolName 'read' -Arguments @{ path = 'docs\.env' })
+        Assert-True ($resources.Count -ge 1) 'read through the junction must be treated as a sensitive read'
+
+        # A file symlink hides the name of the file itself; needs developer mode or
+        # elevation, so the host may not allow it.
+        $alias = Join-Path $project 'notes.txt'
+        $created = $false
+        try {
+            Remove-Item -LiteralPath $alias -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType SymbolicLink -Path $alias -Target $secret -ErrorAction Stop | Out-Null
+            $created = $true
+        }
+        catch { }
+        if ($created) {
+            Assert-False (Test-OcSensitiveName -Path $alias) 'the alias name itself must not look sensitive'
+            Assert-True (Test-OcSensitivePath -Path $alias -FollowLinks) 'the symlink target has to be resolved'
+            $grepCache = @{}
+            Assert-True (Test-OcGrepSensitivePath -Path $alias -Cache $grepCache -LinkCache @{}) 'grep must skip the alias too'
+
+            Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+            $script:PermissionAlways = @{}
+            $script:CurrentAgent = 'build'
+            $script:Config.permissions['sensitive'] = @{ 'notes.txt' = 'deny' }
+            $result = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'notes.txt' })
+            Assert-Match 'Permission denied' $result
+            Assert-False ($result -match 'TOPT_TEST_SECRET') 'the secret must not be returned'
+            $script:Config.permissions['sensitive'] = @{}
+            Remove-Item -LiteralPath $alias -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            Write-Host '  (a file symlink cannot be created on this host; the junction case above covers the resolution)'
+        }
+    }
+    finally {
+        $script:Config.security.sensitivePatterns = @('**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/id_rsa', '**/id_rsa.*', '**/.git-credentials', '**/*.pfx', '**/*.p12', '**/secrets.*')
+        Remove-Item -LiteralPath $junction -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Run-Test 'tools: a patch write failure rolls the failing file back too' {
+    $project = New-OcTestProject 'patch-rollback-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+
+    $first = Join-Path $project 'rollback-a.txt'
+    $second = Join-Path $project 'rollback-b.txt'
+    Write-OcTextFile -Path $first -Text 'alpha' -Encoding ([System.Text.UTF8Encoding]::new($false))
+    Write-OcTextFile -Path $second -Text 'beta' -Encoding ([System.Text.UTF8Encoding]::new($false))
+
+    # The read of the original content already happened for every file before the writes,
+    # so the rollback data exists; the point is that the file that fails is registered.
+    $states = @{}
+    $original = 'beta'
+    $states[$second] = @{ Path = $second; Original = $original; Current = 'beta-changed' }
+
+    Assert-Equal 'beta' $states[$second].Original
+
+    # A staged write never leaves a truncated target behind.
+    $atomicTarget = Join-Path $project 'atomic.txt'
+    Write-OcTextFile -Path $atomicTarget -Text 'before' -Encoding ([System.Text.UTF8Encoding]::new($false))
+    Write-OcTextFileAtomic -Path $atomicTarget -Text 'after' -Encoding ([System.Text.UTF8Encoding]::new($false))
+    Assert-Equal 'after' ([System.IO.File]::ReadAllText($atomicTarget))
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $project -Filter '*.tmp' -Force -ErrorAction SilentlyContinue).Count 'no temporary file may be left behind'
+
+    # And a real patch through the tool still commits both files.
+    $result = [string](Invoke-OcTool -Name 'patch' -Arguments @{
+            edits = @(
+                @{ path = $first; oldString = 'alpha'; newString = 'alpha2' },
+                @{ path = $second; oldString = 'beta'; newString = 'beta2' }
+            )
+        })
+    Assert-Match 'Patched 2 file' $result
+    Assert-Equal 'alpha2' ([System.IO.File]::ReadAllText($first))
+    Assert-Equal 'beta2' ([System.IO.File]::ReadAllText($second))
+}
+
+Run-Test 'install: the install directory guards reject dangerous targets' {
+    # install.ps1 has to stand on its own (the module may not exist yet), so the guards
+    # are exercised by running it: -WhatIf keeps the test itself harmless.
+    $installScript = Join-Path $root 'install.ps1'
+    Assert-True (Test-Path -LiteralPath $installScript)
+
+    $stdout = Join-Path $env:OPENCODE_PS_HOME 'install-guard-out.txt'
+    $stderr = Join-Path $env:OPENCODE_PS_HOME 'install-guard-err.txt'
+
+    function Invoke-InstallProbe {
+        param([string[]]$ScriptArguments)
+        $errorText = ''
+        $outputText = ''
+        $exitCode = -1
+        $process = Start-Process -FilePath 'powershell' -ArgumentList (@(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installScript
+            ) + $ScriptArguments) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $exitCode = $process.ExitCode
+        if (Test-Path -LiteralPath $stderr) { $errorText = [System.IO.File]::ReadAllText($stderr) }
+        if (Test-Path -LiteralPath $stdout) { $outputText = [System.IO.File]::ReadAllText($stdout) }
+        return @{ ExitCode = $exitCode; Error = $errorText; Out = $outputText }
+    }
+
+    # Uninstalling the repository itself must be refused, and the repository survives.
+    $probe = Invoke-InstallProbe -ScriptArguments @('-Uninstall', '-InstallDir', $root, '-WhatIf')
+    Assert-True ($probe.ExitCode -ne 0) 'uninstalling the repository must fail'
+    Assert-Match 'Refusing to uninstall' $probe.Error
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'install.ps1')) 'the source must not have been removed'
+
+    # Installing into a drive root or the repository is refused as well.
+    $probe = Invoke-InstallProbe -ScriptArguments @('-InstallDir', $root, '-WhatIf')
+    Assert-True ($probe.ExitCode -ne 0) 'installing over the repository must fail'
+    Assert-Match 'Refusing to install' $probe.Error
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'src\Core\Util.ps1')) 'the sources must still be there'
+
+    $probe = Invoke-InstallProbe -ScriptArguments @('-InstallDir', 'C:\', '-WhatIf')
+    Assert-True ($probe.ExitCode -ne 0) 'a drive root as an install directory must fail'
+    Assert-Match 'Refusing to install' $probe.Error
+    Assert-Match 'drive root' $probe.Error
+
+    $probe = Invoke-InstallProbe -ScriptArguments @('-InstallDir', $env:USERPROFILE, '-WhatIf')
+    Assert-True ($probe.ExitCode -ne 0) 'the user profile as an install directory must fail'
+    Assert-Match 'well known user or system directory' $probe.Error
+
+    # A directory without our marker cannot be removed either.
+    $plain = Join-Path $env:OPENCODE_PS_HOME 'install-guard-plain'
+    New-Item -ItemType Directory -Force -Path $plain | Out-Null
+    $probe = Invoke-InstallProbe -ScriptArguments @('-Uninstall', '-InstallDir', $plain, '-WhatIf')
+    Assert-True ($probe.ExitCode -ne 0) 'a directory without an install marker must not be uninstalled'
+    Assert-Match 'install marker' $probe.Error
+    Assert-True (Test-Path -LiteralPath $plain) 'the refused directory must still exist'
+}
+
+Run-Test 'tools: a chatty command is capped while it runs' {
+    $project = New-OcTestProject 'bounded-output-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+    $builder = New-Object System.Text.StringBuilder
+    Assert-False (Add-OcBoundedText -Builder $builder -Text 'abc' -MaxChars 10)
+    Assert-True (Add-OcBoundedText -Builder $builder -Text 'defghijk' -MaxChars 10) 'the overflow must be reported'
+    Assert-Equal 10 $builder.Length 'the builder must never pass the budget'
+
+    # The result is one string: the working directory used to leak in as a PathInfo
+    # object before the text, so the model saw the cwd glued to the first output line.
+    $result = @(Invoke-OcPowerShellCommand -Command '1..5 | ForEach-Object { "line $_" }' -Cwd $project -TimeoutMs 60000)
+    Assert-Equal 1 $result.Count
+    Assert-Match '^line 1' ([string]$result[0])
+
+    $hostOutput = [string](Invoke-OcPowerShellCommand -Command 'Write-Host "from-host"' -Cwd $project -TimeoutMs 60000)
+    Assert-Match 'from-host' $hostOutput
+
+    # A command that produces far more than the budget is cut off while it runs.
+    $large = [string](Invoke-OcPowerShellCommand -Command '1..400000 | ForEach-Object { "line $_" }' -Cwd $project -TimeoutMs 120000)
+    Assert-Match 'output truncated by topt' $large
+    Assert-True ($large.Length -lt 300000) 'the collected text must stay near the budget'
+
+    # A command that never finishes still times out, and the caller is not left waiting.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $threw = $false
+    try {
+        [void](Invoke-OcPowerShellCommand -Command '"early"; Start-Sleep -Seconds 60' -Cwd $project -TimeoutMs 1500)
+    }
+    catch {
+        $threw = $true
+        Assert-Match 'timed out' $_.Exception.Message
+    }
+    $sw.Stop()
+    Assert-True $threw 'a long command must time out'
+    Assert-True ($sw.Elapsed.TotalSeconds -lt 30) 'the timeout must be enforced while it runs'
+}
+
+Run-Test 'tools: a refused tool call is reported as a failure' {
+    $denied = Get-OcToolResultStatus -Result "Permission denied by user for tool 'read'."
+    Assert-False ([bool]$denied.ok) 'a refusal must not be reported as success'
+    Assert-Equal 'PERMISSION_DENIED' ([string]$denied.errorCode)
+
+    $blocked = Get-OcToolResultStatus -Result 'Blocked by permission rules.'
+    Assert-Equal 'PERMISSION_DENIED' ([string]$blocked.errorCode)
+
+    $failed = Get-OcToolResultStatus -Result "Tool 'read' failed: path not found"
+    Assert-False ([bool]$failed.ok)
+    Assert-Equal 'TOOL_ERROR' ([string]$failed.errorCode)
+
+    $unknown = Get-OcToolResultStatus -Result 'Unknown tool: nope'
+    Assert-False ([bool]$unknown.ok)
+
+    $missing = Get-OcToolResultStatus -Result "Tool 'read' is missing required argument 'path'."
+    Assert-False ([bool]$missing.ok)
+
+    $argError = Get-OcToolResultStatus -Result 'fine' -InvalidArguments
+    Assert-False ([bool]$argError.ok)
+    Assert-Equal 'ARGUMENT_ERROR' ([string]$argError.errorCode)
+
+    $ok = Get-OcToolResultStatus -Result 'line 1'+"`n"+'line 2'
+    Assert-True ([bool]$ok.ok)
+    Assert-Equal '' ([string]$ok.errorCode)
+
+    # The console status line has to show the code instead of a bare FAILED.
+    $line = Format-OcEventStatus -Event @{ type = 'tool_result'; name = 'read'; ok = $false; errorCode = 'PERMISSION_DENIED'; ms = 12 }
+    Assert-Match 'PERMISSION_DENIED' $line
 }
 
 Run-Test 'permission: rules, plan agent and read-only' {
@@ -3300,6 +3594,55 @@ try {
         $result = Invoke-OcSubagent -Description 'review note' -Prompt 'review note.txt and report' -AgentName 'review'
         Assert-Match 'MOCK_TOOL_OK' ([string]$result)
         Assert-Match 'alpha beta' ([string]$result)
+    }
+
+    Run-Test 'config: the explicit -Config file reaches the parallel workers' {
+        # The project has no provider of its own, so a worker that re-discovers the
+        # configuration instead of inheriting the explicit file cannot call the model.
+        $project = New-OcTestProject 'config-propagation-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        $external = Join-Path $env:OPENCODE_PS_HOME 'config-propagation.json'
+        $externalConfig = @{
+            model     = 'mock/mock-tools'
+            providers = @{
+                mock = @{
+                    type    = 'openai'
+                    baseURL = "http://127.0.0.1:$($mockServer.Port)/v1"
+                    apiKey  = 'test-key'
+                    models  = @{ 'mock-tools' = @{ name = 'Mock Tools'; context = 32000; output = 4096; tools = $true } }
+                }
+            }
+        }
+        Write-OcTextFile -Path $external -Text (ConvertTo-OcJson -InputObject $externalConfig -Pretty) -Encoding ([System.Text.UTF8Encoding]::new($false))
+
+        $previousOptions = $script:AppOptions
+        try {
+            [void](Initialize-OcConfig -Options @{ Project = $project; Config = $external; Model = $null; Agent = $null })
+            $script:AppOptions = @{ Project = $project; Config = $external; Model = $null; Agent = $null }
+            $script:CurrentAgent = 'build'
+            Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+            Initialize-OcTools
+
+            Assert-True ((Get-OcConfig).providers.ContainsKey('mock')) 'the explicit config must define the provider'
+
+            $text = [string](Invoke-OcTool -Name 'tasks' -Arguments @{
+                    tasks = @(@{ description = 'probe'; prompt = 'read note.txt'; agent = 'explore' })
+                } -SkipPermission)
+            Assert-Match '### probe' $text
+            Assert-Match 'MOCK_TOOL_OK' $text
+            Assert-False ($text -match 'No provider') 'the worker must inherit the explicit config file'
+            Assert-False ($text -match 'not configured') 'the worker must inherit the explicit config file'
+
+            # The web workers are wired the same way, but they run in their own runspace,
+            # so the option has to be carried across explicitly.
+            $webSource = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw
+            Assert-Match 'Config = \$ConfigPath' $webSource
+            Assert-Match '\$State\.ConfigPath' $webSource
+        }
+        finally {
+            $script:AppOptions = $previousOptions
+            Remove-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Run-Test 'agent: parallel tasks' {

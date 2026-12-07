@@ -92,10 +92,6 @@ function Get-OcPermissionDecision {
         if ($actionKey -eq 'git' -and $Resource -eq 'commit') { return 'deny' }
     }
 
-    if ($script:PermissionAlways.ContainsKey("$actionKey|$Resource")) {
-        return 'allow'
-    }
-
     $config = Get-OcConfig
     $agent = Get-OcAgentConfig -Name $script:CurrentAgent
 
@@ -113,6 +109,16 @@ function Get-OcPermissionDecision {
         else {
             $decision = 'ask'
         }
+    }
+
+    # An explicit deny always wins. A session "always allow" used to be answered before
+    # the rules were evaluated, so a grant given as build survived switching to plan /
+    # review (or a later tightened global rule) and the read-only guard is the only
+    # limit that held.
+    if ($decision -eq 'deny') { return 'deny' }
+
+    if ($script:PermissionAlways.ContainsKey("$actionKey|$Resource")) {
+        return 'allow'
     }
 
     if ($decision -eq 'ask' -and $script:PermissionOptions.Yes) {
@@ -232,29 +238,63 @@ function Request-OcToolPermission {
         [string]$ToolName = '',
         $Arguments = @{},
         [switch]$ForceAsk,
-        [string]$SensitiveResource = ''
+        [string]$SensitiveResource = '',
+        # A batch tool (patch) touches several files: every one of them is checked, and
+        # one denied file denies the whole call instead of only the first being looked at.
+        $ExtraChecks = @(),
+        $SensitiveResources = @()
     )
 
-    $decision = Get-OcPermissionDecision -Action $Action -Resource $Resource
+    $sensitiveList = @()
+    if ($SensitiveResource) { $sensitiveList += $SensitiveResource }
+    foreach ($item in @($SensitiveResources)) { if ($item) { $sensitiveList += [string]$item } }
+
+    $checks = @(@{ Action = $Action; Resource = $Resource })
+    foreach ($check in @($ExtraChecks)) {
+        if ($null -eq $check) { continue }
+        $checks += @{ Action = [string]$check.Action; Resource = [string]$check.Resource }
+    }
+
+    $decision = 'allow'
+    $decidingCheck = $checks[0]
+    foreach ($check in $checks) {
+        $itemDecision = Get-OcPermissionDecision -Action ([string]$check.Action) -Resource ([string]$check.Resource)
+        $combined = Get-OcStricterPermissionDecision -A $decision -B $itemDecision
+        if ($combined -ne $decision) { $decidingCheck = $check }
+        $decision = $combined
+    }
+
     # A sensitive path is an *additional* restriction: the tool's own action still
     # decides read-only mode and the agent rules (plan/review deny edit), and the
     # sensitive rule is then applied on top so it can only tighten the result.
-    if ($SensitiveResource) {
-        $sensitiveDecision = Get-OcPermissionDecision -Action 'sensitive' -Resource $SensitiveResource
-        $decision = Get-OcStricterPermissionDecision -A $decision -B $sensitiveDecision
+    $decidingSensitive = ''
+    foreach ($sensitive in $sensitiveList) {
+        $sensitiveDecision = Get-OcPermissionDecision -Action 'sensitive' -Resource $sensitive
+        $combined = Get-OcStricterPermissionDecision -A $decision -B $sensitiveDecision
+        if ($combined -ne $decision) { $decidingSensitive = $sensitive }
+        $decision = $combined
     }
+
+    $displayResource = $Resource
+    if ($decision -eq 'deny' -or $decision -eq 'ask') {
+        if ($decidingCheck.Resource -ne '*' -and $decidingCheck.Resource) { $displayResource = [string]$decidingCheck.Resource }
+        if ($decidingSensitive) { $displayResource = $decidingSensitive }
+    }
+    $displayAction = $Action
+    if ($decidingCheck.Action -and $decidingCheck.Action -ne $Action) { $displayAction = [string]$decidingCheck.Action }
+
     if (-not $ForceAsk) {
         if ($decision -eq 'allow') {
             return @{ Allowed = $true; Resource = $Resource; EditedCommand = $null }
         }
         if ($decision -eq 'deny') {
-            if ($SensitiveResource) {
-                Write-OcError "Permission denied: $Action $Resource (sensitive: $SensitiveResource)"
+            if ($decidingSensitive) {
+                Write-OcError "Permission denied: $displayAction $displayResource (sensitive: $decidingSensitive)"
             }
             else {
-                Write-OcError "Permission denied: $Action $Resource"
+                Write-OcError "Permission denied: $displayAction $displayResource"
             }
-            return @{ Allowed = $false; Resource = $Resource; EditedCommand = $null }
+            return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null }
         }
     }
 
@@ -262,22 +302,27 @@ function Request-OcToolPermission {
     # console decides, and a non-interactive host refuses.
     if ($script:PermissionHandler) {
         $request = @{
-            action    = $Action
-            resource  = $Resource
+            action    = $displayAction
+            resource  = $displayResource
             tool      = $ToolName
             arguments = $Arguments
-            sensitive = $SensitiveResource
+            sensitive = $decidingSensitive
+            checks    = @($checks | ForEach-Object { ("{0}:{1}" -f $_.Action, $_.Resource) })
             preview   = @(Get-OcPermissionPreview -ToolName $ToolName -Arguments $Arguments)
         }
         $answer = & $script:PermissionHandler $request
         if ($null -eq $answer -or -not $answer.allowed) {
-            return @{ Allowed = $false; Resource = $Resource; EditedCommand = $null }
+            return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null }
         }
         if ($answer.always) {
             $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
+            # The batch's deciding file (or the sensitive rule) needs its own grant, or the
+            # same file asks again on the next call.
+            $grantKey = "$($displayAction.ToLowerInvariant())|$displayResource"
+            if ($grantKey -ne "$($Action.ToLowerInvariant())|$Resource") { $script:PermissionAlways[$grantKey] = $true }
             # The sensitive rule is a separate action: remember it too, or the same
             # sensitive file asks again on the next call.
-            if ($SensitiveResource) { $script:PermissionAlways["sensitive|$SensitiveResource"] = $true }
+            foreach ($sensitive in $sensitiveList) { $script:PermissionAlways["sensitive|$sensitive"] = $true }
             if ($script:Session) {
                 $script:Session.permissionAlways = $script:PermissionAlways
                 Save-OcSession
@@ -315,7 +360,9 @@ function Request-OcToolPermission {
         }
         if ($answer -in @('a', 'always')) {
             $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
-            if ($SensitiveResource) { $script:PermissionAlways["sensitive|$SensitiveResource"] = $true }
+            $grantKey = "$($displayAction.ToLowerInvariant())|$displayResource"
+            if ($grantKey -ne "$($Action.ToLowerInvariant())|$Resource") { $script:PermissionAlways[$grantKey] = $true }
+            foreach ($sensitive in $sensitiveList) { $script:PermissionAlways["sensitive|$sensitive"] = $true }
             if ($script:Session) {
                 $script:Session.permissionAlways = $script:PermissionAlways
                 Save-OcSession

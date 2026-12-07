@@ -997,10 +997,10 @@ function Start-OcWebTurn {
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-            param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $ReadOnly, $State, $AgentName, $Attachments)
+        param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $ReadOnly, $State, $AgentName, $Attachments, $ConfigPath)
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-            [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
+        [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
 
             $prompt = $false
             try { $prompt = [bool](Get-OcConfig).ui.webPermissionPrompt } catch { $prompt = $false }
@@ -1045,7 +1045,7 @@ function Start-OcWebTurn {
                 Write-OcJsonEvent -Type 'done'
                 $State.Busy = $false
             }
-        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments)
+        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments).AddArgument([string]$State.ConfigPath)
 
     $State.TurnPowerShell = $powerShell
     $State.TurnHandle = $powerShell.BeginInvoke()
@@ -1792,6 +1792,13 @@ function Start-OcWebServer {
         AgentName      = $script:CurrentAgent
         # The listener port is part of the allowed Host and Origin values.
         Port           = [int]$Port
+        # The turn and API workers run in their own runspaces, so the explicit -Config
+        # file has to travel with them: re-discovering configuration would silently lose
+        # a gateway or policy file that is not in the standard locations.
+        ConfigPath     = $(if ($script:AppOptions -and $script:AppOptions.Config) { [string]$script:AppOptions.Config } else { '' })
+        # The policy snapshot the runspaces were started with, so a running turn is not
+        # affected by a later settings change.
+        PolicyRevision = 0
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
         # A web turn runs in its own runspace, so it cannot see this runspace's MCP
         # child processes. It records their ids here and they are reaped when the
@@ -1902,11 +1909,11 @@ function Start-OcWebServer {
 
             $powerShell = [powershell]::Create()
             [void]$powerShell.AddScript({
-                    param($Context, $State, $ModuleRoot)
+                param($Context, $State, $ModuleRoot, $ConfigPath)
 
                     try {
                         Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-                        [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $null; Model = $null; Agent = $null })
+                    [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $ConfigPath; Model = $null; Agent = $null })
                         Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = [bool]$State.ReadOnly; NonInteractive = $true }
                         # A recorded session can be gone (deleted by another tab): fall back
                         # to a new one here, and remember it so every request does not create
@@ -1935,7 +1942,7 @@ function Start-OcWebServer {
                             catch { }
                         }
                     }
-                }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot)
+                }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot).AddArgument([string]$state.ConfigPath)
             $handle = $powerShell.BeginInvoke()
             Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle
         }

@@ -308,7 +308,7 @@ function Expand-OcFileMentions {
         if ($item.PSIsContainer) { continue }
         if ($budgetCapped -and $budget -le 0) { break }
 
-        if (Test-OcSensitivePath -Path $path) {
+        if (Test-OcSensitivePath -Path $path -FollowLinks) {
             $relativeSensitive = Format-OcPath -Path $path -Root $projectRoot
             $permission = Request-OcToolPermission -Action 'sensitive' -Resource $relativeSensitive -ToolName 'attach' -Arguments @{ path = $relativeSensitive }
             if (-not $permission.Allowed) {

@@ -29,7 +29,7 @@ function Get-OcInstructionsContext {
             Write-OcLogOnce -Key ("instructions-outside:" + $path) -Message ("instruction file ignored (outside the project): " + $path)
             continue
         }
-        if (Test-OcSensitivePath -Path $path) {
+        if (Test-OcSensitivePath -Path $path -FollowLinks) {
             Write-OcLogOnce -Key ("instructions-sensitive:" + $path) -Message ("instruction file ignored (sensitive path): " + $path)
             continue
         }

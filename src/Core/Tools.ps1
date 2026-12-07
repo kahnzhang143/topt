@@ -75,20 +75,49 @@ function Get-OcToolDefinitions {
     return $definitions
 }
 
+function Get-OcToolResultStatus {
+    # Classifies a tool result for the event stream: ok plus an error code. A refusal
+    # ("Permission denied by user for tool 'read'") used to fall through the old regex
+    # and the event said the call succeeded.
+    param([string]$Result, [switch]$InvalidArguments)
+
+    $status = @{ ok = $true; errorCode = '' }
+    if ($InvalidArguments) { return @{ ok = $false; errorCode = 'ARGUMENT_ERROR' } }
+    if ([string]::IsNullOrEmpty($Result)) { return $status }
+
+    if ($Result -match 'Permission denied|Blocked by permission') {
+        return @{ ok = $false; errorCode = 'PERMISSION_DENIED' }
+    }
+    if ($Result -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Denied|Missing required)") {
+        return @{ ok = $false; errorCode = 'TOOL_ERROR' }
+    }
+    return $status
+}
+
 function Get-OcToolSensitiveResource {
-    # Returns the (project relative) path of a sensitive file the call touches, or
-    # '' when nothing matches the sensitive patterns. Callers use it to tighten the
-    # permission decision: a sensitive read must not be treated as a plain read.
+    # The first sensitive resource of a call, for callers that only need one label.
     param([string]$ToolName, $Arguments)
 
-    $sensitiveResource = ''
-    if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $sensitiveResource }
+    $resources = @(Get-OcToolSensitiveResources -ToolName $ToolName -Arguments $Arguments)
+    if ($resources.Count -eq 0) { return '' }
+    return [string]$resources[0]
+}
+
+function Get-OcToolSensitiveResources {
+    # Every sensitive resource a call touches, '' when nothing matches the sensitive
+    # patterns. Returning all of them matters for a batch: patch used to authorize only
+    # the first sensitive file, so a later denied one never reached the permission check.
+    # Each path is resolved through links first, so a symlink alias to .env is caught.
+    param([string]$ToolName, $Arguments)
+
+    $resources = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $resources }
 
     if ($Arguments.Contains('path') -and $Arguments['path']) {
         try {
             $candidatePath = Resolve-OcPath -Path ([string]$Arguments['path']) -Base (Get-OcProjectRoot)
-            if (Test-OcSensitivePath -Path $candidatePath) {
-                $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+            if (Test-OcSensitivePath -Path $candidatePath -FollowLinks) {
+                [void]$resources.Add((Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)))
             }
         }
         catch { }
@@ -99,16 +128,42 @@ function Get-OcToolSensitiveResource {
             if ($null -eq $edit -or -not $edit.path) { continue }
             try {
                 $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
-                if (Test-OcSensitivePath -Path $candidatePath) {
-                    $sensitiveResource = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
-                    break
+                $label = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                if (Test-OcSensitivePath -Path $candidatePath -FollowLinks) {
+                    if (-not $resources.Contains($label)) { [void]$resources.Add($label) }
                 }
             }
             catch { }
         }
     }
 
-    return $sensitiveResource
+    return $resources
+}
+
+function Get-OcToolExtraPermissionChecks {
+    # Per file permission checks a batch tool needs on top of its own action/resource.
+    # patch carries one action for several files, so each target is checked with the
+    # rule that would apply to a single file edit: one denied file denies the batch.
+    param([string]$ToolName, $Arguments, [string]$Action = '')
+
+    $checks = New-Object System.Collections.Generic.List[object]
+    if ($ToolName -ne 'patch') { return $checks }
+    if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $checks }
+    if (-not $Arguments.Contains('edits')) { return $checks }
+
+    $editAction = 'edit'
+    if ($Action) { $editAction = $Action }
+    foreach ($edit in @($Arguments['edits'])) {
+        if ($null -eq $edit -or -not $edit.path) { continue }
+        $path = ''
+        try { $path = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot) } catch { $path = '' }
+        if (-not $path) { continue }
+        $label = ''
+        if (Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot)) { $label = ConvertTo-OcRelativePath -Path $path }
+        else { $label = $path }
+        [void]$checks.Add(@{ Action = $editAction; Resource = $label })
+    }
+    return $checks
 }
 
 function Test-OcToolArgumentsInProject {
@@ -170,10 +225,15 @@ function Invoke-OcTool {
         $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
     }
 
-    $sensitiveResource = Get-OcToolSensitiveResource -ToolName $Name -Arguments $argsHash
+    $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $Name -Arguments $argsHash)
 
     if (-not $SkipPermission) {
-        $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash -SensitiveResource $sensitiveResource
+        # A batch call is authorized per file: patch used to look only at the first
+        # sensitive path, so a later file with a deny rule (or a sensitive one) never
+        # reached the check.
+        $extraChecks = @(Get-OcToolExtraPermissionChecks -ToolName $Name -Arguments $argsHash -Action $action)
+        $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash `
+            -SensitiveResources $sensitiveResources -ExtraChecks $extraChecks
         if (-not $permission.Allowed) {
             return "Permission denied by user for tool '$Name'."
         }
@@ -784,13 +844,15 @@ function Convert-OcHtmlToText {
 function Test-OcGrepSensitivePath {
     # Cached sensitive-path test so a scan over hundreds of files reads the config
     # once. grep output lands in the model context, so sensitive files must not be
-    # a way around the sensitive-path permission check.
-    param([string]$Path, $Cache)
+    # a way around the sensitive-path permission check. The link target is resolved
+    # too (a symlink alias to .env has an innocent name), and LinkCache remembers
+    # the directories already found free of links for this one scan.
+    param([string]$Path, $Cache, $LinkCache = $null)
 
     if ([string]::IsNullOrEmpty($Path)) { return $false }
     $key = $Path.ToLowerInvariant()
     if ($Cache.ContainsKey($key)) { return [bool]$Cache[$key] }
-    $flag = [bool](Test-OcSensitivePath -Path $Path)
+    $flag = [bool](Test-OcSensitivePath -Path $Path -FollowLinks -FreeCache $LinkCache)
     $Cache[$key] = $flag
     return $flag
 }
@@ -818,6 +880,7 @@ function Invoke-OcGrepTool {
 
     $rg = Get-Command -Name 'rg' -ErrorAction SilentlyContinue
     $sensitiveCache = @{}
+    $linkCache = @{}
     # Count the files, not the matching lines: a .env with 20 hits used to report
     # "20 sensitive file(s) skipped".
     $sensitiveFiles = @{}
@@ -835,7 +898,7 @@ function Invoke-OcGrepTool {
             $lines = New-Object System.Collections.Generic.List[string]
             foreach ($line in $output) {
                 if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
-                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache) {
+                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache -LinkCache $linkCache) {
                         $sensitiveFiles[$Matches['path'].ToLowerInvariant()] = $true
                         continue
                     }
@@ -857,7 +920,7 @@ function Invoke-OcGrepTool {
         $relative = Format-OcPath -Path $file.FullName -Root $projectRoot
         if ($include -and -not (($file.Name -like $include) -or ($relative -like $include))) { continue }
         if (Test-OcBinaryFile -Path $file.FullName) { continue }
-        if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache) {
+        if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache -LinkCache $linkCache) {
             $sensitiveFiles[$file.FullName.ToLowerInvariant()] = $true
             continue
         }
@@ -875,6 +938,62 @@ function Invoke-OcGrepTool {
     return (($results -join "`n") + $note)
 }
 
+function Add-OcBoundedText {
+    # Appends to a StringBuilder while it stays under the budget; reports whether the
+    # text was dropped. Used to keep a runaway command from filling memory before the
+    # output limit (which is applied later) can be measured.
+    param($Builder, [string]$Text, [int]$MaxChars)
+
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($Builder.Length -ge $MaxChars) { return $true }
+    $room = $MaxChars - $Builder.Length
+    if ($Text.Length -gt $room) {
+        [void]$Builder.Append($Text.Substring(0, $room))
+        return $true
+    }
+    [void]$Builder.Append($Text)
+    return $false
+}
+
+function Receive-OcStreamRecords {
+    # Drains the child runspace's error and information streams so their own buffers do
+    # not grow while the command runs. Errors keep at most MaxErrors lines; host output
+    # goes through the same character budget as the pipeline output.
+    #
+    # Count and the indexer are used instead of enumeration: a PSDataCollection yields a
+    # blocking enumerator while the pipeline is still running, which made the caller wait
+    # for the whole command and silently disabled the timeout.
+    param($PowerShell, $ErrorLines, $InfoBuilder, [int]$MaxErrors = 200, [int]$MaxChars = 200000)
+
+    $dropped = $false
+    try {
+        $errorStream = $PowerShell.Streams.Error
+        $errorCount = $errorStream.Count
+        for ($index = 0; $index -lt $errorCount; $index++) {
+            $record = $errorStream[$index]
+            if ($null -eq $record) { continue }
+            if ($ErrorLines.Count -lt $MaxErrors) { [void]$ErrorLines.Add($record.ToString()) }
+            else { $dropped = $true }
+        }
+        if ($errorCount -gt 0) { $errorStream.Clear() }
+    }
+    catch { }
+
+    try {
+        $infoStream = $PowerShell.Streams.Information
+        $infoCount = $infoStream.Count
+        for ($index = 0; $index -lt $infoCount; $index++) {
+            $record = $infoStream[$index]
+            if ($null -eq $record -or $null -eq $record.MessageData) { continue }
+            if (Add-OcBoundedText -Builder $InfoBuilder -Text ($record.MessageData.ToString() + "`n") -MaxChars $MaxChars) { $dropped = $true }
+        }
+        if ($infoCount -gt 0) { $infoStream.Clear() }
+    }
+    catch { }
+
+    return $dropped
+}
+
 function Invoke-OcPowerShellCommand {
     param(
         [string]$Command,
@@ -886,51 +1005,106 @@ function Invoke-OcPowerShellCommand {
     if ($TimeoutMs -le 0) { $TimeoutMs = 120000 }
     if ($TimeoutMs -gt 600000) { $TimeoutMs = 600000 }
 
+    # The output is capped while the command runs, inside the child runspace: EndInvoke
+    # only returns once the command is done, so collecting everything first let a chatty
+    # command allocate its whole output before the tool limit (applied later) was
+    # consulted. The child collapses its output into one small result object.
+    $maxChars = 200000
+    if ($script:Config -and $script:Config.options -and $null -ne $script:Config.options.maxToolOutputCeiling) {
+        try { $maxChars = [int]$script:Config.options.maxToolOutputCeiling * 2 } catch { }
+    }
+    if ($maxChars -le 0) { $maxChars = 200000 }
+
     $scriptText = @"
 `$ErrorActionPreference = 'Continue'
 `$ProgressPreference = 'SilentlyContinue'
 `$OutputEncoding = [System.Text.Encoding]::UTF8
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+`$__limit = $maxChars
+`$__builder = New-Object System.Text.StringBuilder
+`$__dropped = `$false
+& {
 $Command
+} | ForEach-Object {
+    if (-not `$__dropped) {
+        `$__text = ''
+        try { `$__text = (`$_ | Out-String -Width 200) } catch { `$__text = [string]`$_ }
+        if (`$__builder.Length -ge `$__limit) { `$__dropped = `$true }
+        else {
+            `$__room = `$__limit - `$__builder.Length
+            if (`$__text.Length -gt `$__room) { [void]`$__builder.Append(`$__text.Substring(0, `$__room)); `$__dropped = `$true }
+            else { [void]`$__builder.Append(`$__text) }
+        }
+    }
+}
+[pscustomobject]@{ Text = `$__builder.ToString(); Dropped = `$__dropped }
 "@
 
+    $maxErrors = 200
+    $errorLines = New-Object System.Collections.Generic.List[string]
+    $infoBuilder = New-Object System.Text.StringBuilder
+    $infoDropped = $false
+    $report = $null
+    $timedOut = $false
+    $invokeError = $null
+
     $powerShell = [powershell]::Create()
+    $async = $null
     try {
-        $powerShell.Runspace.SessionStateProxy.Path.SetLocation($Cwd)
+        [void]$powerShell.Runspace.SessionStateProxy.Path.SetLocation($Cwd)
         [void]$powerShell.AddScript($scriptText)
         $async = $powerShell.BeginInvoke()
 
-        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+        $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+        while ($true) {
+            if ($async.AsyncWaitHandle.WaitOne(100)) { break }
+            if ((Get-Date) -gt $deadline) { $timedOut = $true; break }
+            if (Receive-OcStreamRecords -PowerShell $powerShell -ErrorLines $errorLines -InfoBuilder $infoBuilder -MaxErrors $maxErrors -MaxChars $maxChars) { $infoDropped = $true }
+        }
+
+        if ($timedOut) {
+            # Best effort: Stop() ends this runspace's pipeline. A native child process it
+            # started is not reliably tracked, so a wedged one may outlive the call.
             try { $powerShell.Stop() } catch { }
-            throw "Command timed out after $([Math]::Round($TimeoutMs / 1000.0, 1)) seconds."
         }
-
-        $output = @()
-        $invokeError = $null
-        try { $output = @($powerShell.EndInvoke($async)) }
-        catch { $invokeError = $_.Exception.Message }
-
-        $errors = @($powerShell.Streams.Error | ForEach-Object { $_.ToString() })
-        $information = @($powerShell.Streams.Information | ForEach-Object {
-                if ($null -ne $_.MessageData) { $_.MessageData.ToString() }
-            })
-
-        $parts = @()
-        if ($output.Count -gt 0) {
-            $textOutput = ($output | Out-String -Width 200).TrimEnd()
-            if ($textOutput) { $parts += $textOutput }
+        else {
+            try {
+                $result = @($powerShell.EndInvoke($async))
+                if ($result.Count -gt 0) { $report = $result[-1] }
+            }
+            catch { $invokeError = $_.Exception.Message }
+            if (Receive-OcStreamRecords -PowerShell $powerShell -ErrorLines $errorLines -InfoBuilder $infoBuilder -MaxErrors $maxErrors -MaxChars $maxChars) { $infoDropped = $true }
         }
-        if ($information.Count -gt 0) { $parts += ($information -join "`n") }
-        if ($errors.Count -gt 0) { $parts += (($errors | ForEach-Object { "[stderr] $_" }) -join "`n") }
-        if ($invokeError) { $parts += "[error] $invokeError" }
-
-        $result = ($parts -join "`n").Trim()
-        if (-not $result) { return '(no output)' }
-        return $result
     }
     finally {
         $powerShell.Dispose()
     }
+
+    if ($timedOut) {
+        throw "Command timed out after $([Math]::Round($TimeoutMs / 1000.0, 1)) seconds."
+    }
+
+    $parts = @()
+    $dropped = $infoDropped
+    if ($null -ne $report) {
+        if ($null -ne $report.Text) {
+            $textOutput = ([string]$report.Text).TrimEnd()
+            if ($textOutput) { $parts += $textOutput }
+        }
+        if ($report.Dropped) { $dropped = $true }
+    }
+    # Host output (Write-Host) travels in the information stream, not the pipeline.
+    if ($infoBuilder.Length -gt 0) {
+        $infoText = $infoBuilder.ToString().TrimEnd()
+        if ($infoText) { $parts += $infoText }
+    }
+    if ($errorLines.Count -gt 0) { $parts += (($errorLines | ForEach-Object { "[stderr] $_" }) -join "`n") }
+    if ($invokeError) { $parts += "[error] $invokeError" }
+    if ($dropped) { $parts += "[output truncated by topt while the command was running: it produced more than $maxChars characters]" }
+
+    $result = ($parts -join "`n").Trim()
+    if (-not $result) { return '(no output)' }
+    return $result
 }
 
 function Invoke-OcBashTool {
@@ -1725,19 +1899,32 @@ function Invoke-OcPatchTool {
             else {
                 $updated = $state.Current
             }
-            Add-OcSnapshot -Path $path -Tool 'patch' | Out-Null
-            Write-OcTextFile -Path $path -Text $updated -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
+            # Registered before the write: if the write itself fails halfway through
+            # (a truncated file), the rollback has to restore this file too. Leaving it
+            # out restored the earlier files and left the current one damaged.
             $written += $state
+            Add-OcSnapshot -Path $path -Tool 'patch' | Out-Null
+            Write-OcTextFileAtomic -Path $path -Text $updated -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
         }
     }
     catch {
+        $writeError = $_
+        $failed = New-Object System.Collections.Generic.List[string]
         foreach ($state in $written) {
             try {
-                Write-OcTextFile -Path $state.Path -Text $state.Original -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
+                Write-OcTextFileAtomic -Path $state.Path -Text $state.Original -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
             }
-            catch { }
+            catch {
+                # A silent rollback failure is worse than the original error: the caller
+                # has to know which file is still in the edited state.
+                [void]$failed.Add($state.Path)
+                Write-OcLog -Level 'ERROR' -Message ("patch rollback failed for " + $state.Path + ": " + $_.Exception.Message)
+            }
         }
-        throw
+        if ($failed.Count -gt 0) {
+            throw ("$($writeError.Exception.Message) (rollback also failed for: " + ($failed -join ', ') + ")")
+        }
+        throw $writeError
     }
 
     $lines = @("Patched $($order.Count) file(s).")
@@ -1796,6 +1983,9 @@ function Invoke-OcParallelTasks {
         $nonInteractive = [bool]$parentOptions.NonInteractive
     }
 
+    $configPath = ''
+    if ($script:AppOptions -and $script:AppOptions.Config) { $configPath = [string]$script:AppOptions.Config }
+
     foreach ($task in $tasks) {
         if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
         $agentName = 'explore'
@@ -1805,9 +1995,11 @@ function Invoke-OcParallelTasks {
 
         $powerShell = [powershell]::Create()
         [void]$powerShell.AddScript({
-                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive)
+                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
                 Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $null })
+                # The parent's -Config file travels with the worker (see the source in the
+                # parent runspace); otherwise the worker silently uses the discovered files.
+                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
                 Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                 Initialize-OcTools
                 Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName
@@ -1820,6 +2012,7 @@ function Invoke-OcParallelTasks {
         [void]$powerShell.AddArgument($readOnly)
         [void]$powerShell.AddArgument($autoYes)
         [void]$powerShell.AddArgument($nonInteractive)
+        [void]$powerShell.AddArgument($configPath)
 
         $handle = $powerShell.BeginInvoke()
         $jobs += @{

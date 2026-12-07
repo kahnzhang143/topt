@@ -57,6 +57,7 @@ function Format-OcEventStatus {
             $ok = $true
             if ($null -ne $Event.ok) { $ok = [bool]$Event.ok }
             $mark = if ($ok) { 'ok' } else { 'FAILED' }
+            if (-not $ok -and [string]$Event.errorCode) { $mark = [string]$Event.errorCode }
             $suffix = ''
             if ($null -ne $Event.ms) { $suffix = ' (' + [int]$Event.ms + ' ms)' }
             $script:OcStatusPhase = 'tool-done'
@@ -656,16 +657,24 @@ function Invoke-OcAgentTurn {
                     }
                 }
 
-                $toolOk = $true
-                if ($argumentError) { $toolOk = $false }
-                elseif ([string]$toolResult -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Blocked by permission|Denied|Missing required)") { $toolOk = $false }
+                $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) -InvalidArguments:([bool]$argumentError)
+                $toolOk = [bool]$toolStatus.ok
+                $toolErrorCode = [string]$toolStatus.errorCode
                 $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
 
                 if (-not $Quiet) {
                     Write-OcToolResult -Text $toolResult -ToolName $toolName
                 }
                 elseif ($Json) {
-                    Write-OcJsonEvent -Type 'tool_result' -Data @{ name = $toolName; text = $toolResult; id = [string]$call.id; step = $step; ok = $toolOk; ms = $toolMs }
+                    Write-OcJsonEvent -Type 'tool_result' -Data @{
+                        name      = $toolName
+                        text      = $toolResult
+                        id        = [string]$call.id
+                        step      = $step
+                        ok        = $toolOk
+                        errorCode = $toolErrorCode
+                        ms        = $toolMs
+                    }
                 }
                 else {
                     [Console]::Error.WriteLine("[tool] ${toolName}: " + ([string]$toolResult).Split("`n")[0])
@@ -962,20 +971,25 @@ function Get-OcParallelToolResults {
         $autoYes = [bool]$parentOptions.Yes
         $nonInteractive = [bool]$parentOptions.NonInteractive
     }
+    $configPath = ''
+    if ($script:AppOptions -and $script:AppOptions.Config) { $configPath = [string]$script:AppOptions.Config }
     try {
         foreach ($item in $items) {
             $powerShell = [powershell]::Create()
             [void]$powerShell.AddScript({
-                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive)
+                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
                     Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-                    [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $null; Model = $null; Agent = $AgentName })
+                    # The parent's -Config file is carried over: re-discovering the
+                    # configuration would drop a gateway or policy file that is not in
+                    # the standard locations.
+                    [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $AgentName })
                     # Keep the parent's real permission state: forcing Yes/ReadOnly=$false
                     # here used to turn an unattended batch into an unfiltered one.
                     Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                     $script:CurrentAgent = $AgentName
                     Initialize-OcTools
                     return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
-                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive)
+                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath)
             $handle = $powerShell.BeginInvoke()
             $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
         }
