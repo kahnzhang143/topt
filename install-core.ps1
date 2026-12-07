@@ -38,23 +38,26 @@ function Get-OcInstallManifest {
     return $manifest
 }
 
-function Test-InstallBackupHasUserContent {
-    # True when the backup holds anything that was not part of the topt install, or when
-    # that cannot be proven: such a backup is reported instead of deleted, so a hand made
-    # or edited file is never lost. The comparison uses the manifest the *backup itself*
-    # carries, so it stays correct for installs of any version.
+function Get-InstallBackupKeepReason {
+    # '' when the backup is *proven* to be nothing but the topt install (so it may be
+    # deleted), otherwise why it has to be kept. The comparison uses the manifest the
+    # backup itself carries, so an edited distribution file and a user file inside a
+    # distribution directory (src/) are both noticed.
     param([string]$Directory)
 
-    if (-not (Test-Path -LiteralPath $Directory)) { return $false }
+    if (-not (Test-Path -LiteralPath $Directory)) { return '' }
     $item = Get-Item -LiteralPath $Directory -Force
-    if (-not $item.PSIsContainer) { return $true }
+    if (-not $item.PSIsContainer) { return 'it is not a directory' }
 
     $markerPath = Join-Path $Directory $script:InstallMarkerName
     $expected = $null
     if (Test-Path -LiteralPath $markerPath) {
         try {
             $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
-            if ($null -ne $marker.manifest) { $expected = @{} ; foreach ($key in $marker.manifest.PSObject.Properties.Name) { $expected[$key] = [string]$marker.manifest.$key } }
+            if ($null -ne $marker.manifest) {
+                $expected = @{}
+                foreach ($key in $marker.manifest.PSObject.Properties.Name) { $expected[$key] = [string]$marker.manifest.$key }
+            }
         }
         catch {
             $expected = $null
@@ -62,14 +65,34 @@ function Test-InstallBackupHasUserContent {
     }
     # An install from an older version has no manifest: nothing can be proven, so the
     # backup is kept (and reported) instead of being deleted on a guess.
-    if ($null -eq $expected) { return $true }
+    if ($null -eq $expected) { return 'the previous install recorded no file manifest, so it cannot be proven to be only the distribution' }
 
     $actual = Get-OcInstallManifest -Directory $Directory
-    foreach ($key in $actual.Keys) {
-        if (-not $expected.ContainsKey($key)) { return $true }
-        if ([string]$expected[$key] -ne [string]$actual[$key]) { return $true }
+    $changed = New-Object System.Collections.Generic.List[string]
+    foreach ($key in @($actual.Keys | Sort-Object)) {
+        if (-not $expected.ContainsKey($key)) {
+            if ($changed.Count -lt 3) { [void]$changed.Add($key) }
+            elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }
+            continue
+        }
+        if ([string]$expected[$key] -ne [string]$actual[$key]) {
+            if ($changed.Count -lt 3) { [void]$changed.Add($key) }
+            elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }
+        }
     }
-    return $false
+    if ($changed.Count -gt 0) {
+        return ('it contains files that are not part of the installed distribution or that were changed: ' + ($changed -join ', '))
+    }
+    return ''
+}
+
+function Test-InstallBackupHasUserContent {
+    # True when the backup holds anything that was not part of the topt install, or when
+    # that cannot be proven: such a backup is reported instead of deleted, so a hand made
+    # or edited file is never lost.
+    param([string]$Directory)
+
+    return [bool](Get-InstallBackupKeepReason -Directory $Directory)
 }
 
 function Get-NormalizedDirectory {

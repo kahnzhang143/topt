@@ -976,22 +976,26 @@ Run-Test 'install: ownership and publish rules' {
     Assert-Equal 'marked' (Get-InstallDirectoryState -Directory $marked)
 
     # A backup is only deleted when it can be *proven* to be nothing but the old install:
-    # every file is compared against the manifest the backup itself carries.
-    Assert-False (Test-InstallBackupHasUserContent -Directory $marked) 'a pristine install is safe to remove'
+    # a reason is reported when it cannot be.
+    Assert-Equal '' (Get-InstallBackupKeepReason -Directory $marked) 'a pristine install is safe to remove'
+    Assert-False (Test-InstallBackupHasUserContent -Directory $marked)
 
     # The gap the name based check had: the top level is pristine, the user file hides in
     # src/, which is part of the distribution.
     [System.IO.File]::WriteAllText((Join-Path $marked 'src\custom-notes.txt'), 'mine')
     Assert-True (Test-InstallBackupHasUserContent -Directory $marked) 'a file inside src must keep the backup'
+    Assert-Match 'custom-notes.txt' (Get-InstallBackupKeepReason -Directory $marked) 'the reason names the file'
     Remove-Item -LiteralPath (Join-Path $marked 'src\custom-notes.txt') -Force
 
     # An edited distribution file is user content too, and an install from an older
     # version (no manifest) cannot be proven clean.
     [System.IO.File]::WriteAllText((Join-Path $marked 'src\Util.ps1'), 'distribution file edited')
     Assert-True (Test-InstallBackupHasUserContent -Directory $marked) 'a modified file must keep the backup'
+    Assert-Match 'Util.ps1' (Get-InstallBackupKeepReason -Directory $marked)
     [System.IO.File]::WriteAllText((Join-Path $marked 'src\Util.ps1'), 'distribution file')
     [System.IO.File]::WriteAllText((Join-Path $marked '.topt-install.json'), '{"product":"topt"}')
     Assert-True (Test-InstallBackupHasUserContent -Directory $marked) 'without a manifest nothing can be proven, so the backup is kept'
+    Assert-Match 'no file manifest' (Get-InstallBackupKeepReason -Directory $marked) 'the reason explains why'
 
     # A file that is not a directory at all is never a replacesable install.
     Assert-True (Test-InstallBackupHasUserContent -Directory (Join-Path $marked 'src\Util.ps1'))

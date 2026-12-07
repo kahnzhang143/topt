@@ -227,8 +227,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
         Write-InstallNote ('The directory was not a topt install, so its previous content was kept at ' + $publish.backupPath)
     }
     elseif ($publish.backupPath -and (Test-Path -LiteralPath $publish.backupPath)) {
-        if (Test-InstallBackupHasUserContent -Directory $publish.backupPath) {
-            Write-InstallNote ('Files that are not part of topt were found in the previous install and kept at ' + $publish.backupPath)
+        $keepReason = Get-InstallBackupKeepReason -Directory $publish.backupPath
+        if ($keepReason) {
+            Write-InstallNote ('Kept the previous install at ' + $publish.backupPath + ': ' + $keepReason)
         }
         else {
             try { Remove-Item -LiteralPath $publish.backupPath -Recurse -Force -ErrorAction Stop }
