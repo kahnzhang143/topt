@@ -2193,6 +2193,27 @@ Run-Test 'memory: concurrent adds and a corrupt store are safe' {
     Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
 }
 
+Run-Test 'reliability: an atomic write leaves the original intact when the target is locked' {
+    # R04: the replace-based atomic write must fail cleanly (original intact, no half file,
+    # no leftover temp) when the target cannot be replaced, and succeed once it can.
+    $project = New-OcTestProject 'atomic-locked-project'
+    $file = Join-Path $project 'data.txt'
+    Write-OcTextFile -Path $file -Text 'original' -Encoding ([System.Text.UTF8Encoding]::new($false))
+    $lock = [System.IO.File]::Open($file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+    $threw = $false
+    try {
+        try { Write-OcTextFileAtomic -Path $file -Text 'replacement' -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false } catch { $threw = $true }
+    }
+    finally {
+        $lock.Dispose()
+    }
+    Assert-True $threw 'a locked target makes the atomic write fail'
+    Assert-Equal 'original' ([System.IO.File]::ReadAllText($file)) 'the original is intact, never half written'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $project -Filter '*topt-*.tmp*' -Force -ErrorAction SilentlyContinue).Count 'no temp file is left behind'
+    Write-OcTextFileAtomic -Path $file -Text 'replacement' -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+    Assert-Equal 'replacement' ([System.IO.File]::ReadAllText($file)) 'the write succeeds once the lock is released'
+}
+
 Run-Test 'skill: discovery, frontmatter and load' {
     $project = New-OcTestProject 'skill-project'
     $skillDir = Join-Path $project '.opencode\skills\demo'

@@ -325,12 +325,20 @@ async function refreshState() {
 }
 
 async function loadCurrentSession() {
+  const identity = state.sessionIdentity;
   try {
     const payload = await getJson("/api/session/current");
+    // A history load that resolves after the user switched session or workspace must not
+    // paint the new session with the old one's turns (the identity changed meanwhile).
+    if (state.sessionIdentity && state.sessionIdentity !== identity) { return; }
     transcript.renderTurns(payload.turns || [], payload.usage);
-    // renderTurns wipes the container, so a pending question has to be re-added here.
-    const pending = state.snapshot && state.snapshot.question;
-    if (pending && pending.id) { transcript.addQuestion(pending); }
+    // renderTurns wipes the container, so a pending question *and* a pending permission
+    // card have to be re-added here: the turn is blocked on one of them and the card used
+    // to stay gone until another event (or the timeout) rebuilt it.
+    const pendingQuestion = state.snapshot && state.snapshot.question;
+    if (pendingQuestion && pendingQuestion.id) { transcript.addQuestion(pendingQuestion); }
+    const pendingPermission = state.snapshot && state.snapshot.permission;
+    if (pendingPermission && pendingPermission.id) { transcript.addPermission(pendingPermission); }
   } catch (err) { /* ignore */ }
 }
 
