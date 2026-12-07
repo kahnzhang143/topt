@@ -624,6 +624,19 @@ function Read-OcTextFile {
         $offset = 3
         $hasBom = $true
     }
+    # UTF-32 first: its little endian BOM starts with FF FE, which the UTF-16 branch below
+    # would otherwise swallow, decoding the file as NUL/character pairs (Binary detection
+    # accepts these BOMs as text, so they must be decoded correctly rather than garbled).
+    elseif ($bytes.Length -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF) {
+        $encoding = New-Object System.Text.UTF32Encoding($true, $true)
+        $offset = 4
+        $hasBom = $true
+    }
+    elseif ($bytes.Length -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00) {
+        $encoding = New-Object System.Text.UTF32Encoding($false, $true)
+        $offset = 4
+        $hasBom = $true
+    }
     elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
         $encoding = [System.Text.Encoding]::Unicode
         $offset = 2

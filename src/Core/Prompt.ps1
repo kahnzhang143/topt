@@ -1,5 +1,45 @@
 # System prompt construction.
 
+function Read-OcContextFile {
+    # Reads a file that goes into a prompt *without the user asking* (instruction files,
+    # skills, custom commands). Two rules apply to all of them:
+    #   * the real target (through any link) has to stay inside the root the file was
+    #     found under - a SKILL.md symlink pointing at ~/.ssh/id_rsa is not a project file;
+    #   * a sensitive file is skipped even when it is reached through a link.
+    # Returns @{ Allowed; Text; Reason }, and never throws.
+    param([string]$Path, [string]$Root = '')
+
+    $result = @{ Allowed = $false; Text = ''; Reason = '' }
+    if ([string]::IsNullOrEmpty($Path)) { $result.Reason = 'no path'; return $result }
+    if ([string]::IsNullOrEmpty($Root)) { $result.Reason = 'no root'; return $result }
+
+    $target = $null
+    try { $target = Get-OcLinkResolvedPath -Path $Path } catch { $target = $null }
+    if ([string]::IsNullOrEmpty($target)) {
+        # A link whose target cannot be read is not trusted (fail closed).
+        $result.Reason = 'the file or its link could not be resolved'
+        return $result
+    }
+    if (-not (Test-OcPathWithin -Path $target -Root $Root)) {
+        $result.Reason = ('it resolves outside ' + $Root)
+        return $result
+    }
+    if (Test-OcSensitivePath -Path $target -FollowLinks) {
+        $result.Reason = 'it is a sensitive file'
+        return $result
+    }
+    try {
+        $info = Read-OcTextFile -Path $Path
+    }
+    catch {
+        $result.Reason = $_.Exception.Message
+        return $result
+    }
+    $result.Allowed = $true
+    $result.Text = [string]$info.Text
+    return $result
+}
+
 function Get-OcInstructionsContext {
     $config = Get-OcConfig
     $projectRoot = Get-OcProjectRoot
@@ -23,23 +63,17 @@ function Get-OcInstructionsContext {
         if (-not (Test-Path -LiteralPath $path)) { continue }
 
         # Instruction paths come from config, so they can point anywhere. Only files
-        # inside the project or the user's own data directory are read: a repository
-        # could otherwise point one at ~/.ssh/id_rsa and have it sent to the model.
-        if (-not (Test-OcPathWithin -Path $path -Root $projectRoot) -and -not (Test-OcPathWithin -Path $path -Root $dataDir)) {
-            Write-OcLogOnce -Key ("instructions-outside:" + $path) -Message ("instruction file ignored (outside the project): " + $path)
+        # inside the project or the user's own data directory are read (through links
+        # too): a repository could otherwise point one at ~/.ssh/id_rsa and have it sent
+        # to the model.
+        $root = $projectRoot
+        if (Test-OcPathWithin -Path $path -Root $dataDir) { $root = $dataDir }
+        $read = Read-OcContextFile -Path $path -Root $root
+        if (-not $read.Allowed) {
+            Write-OcLogOnce -Key ("instructions-skipped:" + $path) -Message ("instruction file ignored (" + $read.Reason + "): " + $path)
             continue
         }
-        if (Test-OcSensitivePath -Path $path -FollowLinks) {
-            Write-OcLogOnce -Key ("instructions-sensitive:" + $path) -Message ("instruction file ignored (sensitive path): " + $path)
-            continue
-        }
-        try {
-            $info = Read-OcTextFile -Path $path
-        }
-        catch {
-            continue
-        }
-        $text = $info.Text
+        $text = $read.Text
         $instructionCap = Get-OcOptionLimit -Key 'maxInstructionChars' -Default 20000
         if ($instructionCap -gt 0 -and $text.Length -gt $instructionCap) { $text = $text.Substring(0, $instructionCap) + "`n[truncated]" }
         if (($total + $text.Length) -gt 40000) { break }

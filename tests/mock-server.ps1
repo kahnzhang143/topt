@@ -108,6 +108,13 @@ function Handle-OpenAiChat {
         return
     }
 
+    # A non retryable failure. Used to prove a provider error keeps its status code and its
+    # original exception instead of degrading into a plain string.
+    if ($model -eq 'mock-401') {
+        Send-JsonResponse -Context $Context -StatusCode 401 -Object @{ error = @{ message = 'mock unauthorized' } }
+        return
+    }
+
     $messages = @($body.messages)
     $toolResult = Get-ToolResultText -Messages $messages
     $hasToolResult = $toolResult -ne ''

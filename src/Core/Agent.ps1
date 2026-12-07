@@ -2,6 +2,8 @@
 
 $script:AppOptions = $null
 $script:CancelSource = $null
+$script:OcLastTurnStatus = 'running'
+$script:OcLastTurnMessage = ''
 $script:OcEventSink = $null
 $script:OcConsoleEventMode = 'json'
 $script:OcStatusPhase = ''
@@ -229,6 +231,18 @@ function Invoke-OcRun {
 
     try {
         $result = Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $Json
+        $turn = Get-OcTurnStatus
+        if ($turn.status -ne 'completed') {
+            # A step limit or a cancellation is not a successful run: the exit code has to
+            # say so, and automation must not read it as "answered".
+            $message = $turn.message
+            if (-not $message) { $message = ('The turn ended as: ' + $turn.status) }
+            if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $message; status = $turn.status } }
+            else { [Console]::Error.WriteLine('error: ' + $message) }
+            if ($turn.status -eq 'limit') { return 2 }
+            if ($turn.status -eq 'cancelled') { return 3 }
+            return 1
+        }
         if ($Json) {
             Write-OcJsonEvent -Type 'result' -Data @{ text = $result }
         }
@@ -237,7 +251,7 @@ function Invoke-OcRun {
     catch {
         $message = $_.Exception.Message
         Write-OcLog -Level 'ERROR' -Message "run failed: $message"
-        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $message } }
+        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $message; status = 'error' } }
         else { [Console]::Error.WriteLine('error: ' + $message) }
         return 1
     }
@@ -377,6 +391,21 @@ function Stop-OcCancelWatcher {
     try { [ToptConsoleCancel]::Detach() } catch { }
 }
 
+function Set-OcTurnStatus {
+    # How the last turn ended: completed | limit | cancelled | error. -Run maps anything
+    # other than completed to a non-zero exit code, so automation cannot mistake a step
+    # limit or a cancellation for a successful answer.
+    param([string]$Status, [string]$Message = '')
+
+    $script:OcLastTurnStatus = [string]$Status
+    $script:OcLastTurnMessage = [string]$Message
+    return @{ status = $script:OcLastTurnStatus; message = $script:OcLastTurnMessage }
+}
+
+function Get-OcTurnStatus {
+    return @{ status = [string]$script:OcLastTurnStatus; message = [string]$script:OcLastTurnMessage }
+}
+
 function Invoke-OcAgentTurn {
     param(
         [string]$Text,
@@ -388,6 +417,7 @@ function Invoke-OcAgentTurn {
     $config = Get-OcConfig
     $session = Get-OcSession
     $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+    [void](Set-OcTurnStatus -Status 'running')
 
     $processedText = Invoke-OcPluginUserMessage -Text $Text
     if (-not $processedText) { $processedText = $Text }
@@ -520,9 +550,11 @@ function Invoke-OcAgentTurn {
                     $cancelled = $false
                     $exception = $_.Exception
                     while ($exception.InnerException) { $exception = $exception.InnerException }
+                    # Type first (a real cancellation), then the framework's own message
+                    # shapes. A broad "contains cancel" match used to call unrelated errors
+                    # a user cancellation.
                     if ($exception -is [System.OperationCanceledException]) { $cancelled = $true }
-                    elseif ($_.Exception.Message -match 'cancel') { $cancelled = $true }
-                    elseif ($exception.Message -match 'cancel') { $cancelled = $true }
+                    elseif ($exception.Message -match 'operation was canceled|operation cancelled') { $cancelled = $true }
                     elseif ($exception.Message -match '\u5DF2\u53D6\u6D88') { $cancelled = $true }
                     if ($cancelled) {
                         if ($renderer) { Complete-OcStreamRenderer -Renderer $renderer }
@@ -542,6 +574,7 @@ function Invoke-OcAgentTurn {
                         }
                         if ($Json) { Write-OcJsonEvent -Type 'cancelled' -Data @{ text = $partial } }
                         elseif (-not $Quiet) { Write-OcWarning 'Cancelled.' }
+                        [void](Set-OcTurnStatus -Status 'cancelled' -Message 'cancelled by the user')
                         return $partial
                     }
                     throw
@@ -601,6 +634,7 @@ function Invoke-OcAgentTurn {
                         -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) `
                         -CacheReadTokens ([int]$response.usage.cacheRead) -SessionId $session.id
                 }
+                [void](Set-OcTurnStatus -Status 'completed')
                 return $response.text
             }
 
@@ -645,17 +679,11 @@ function Invoke-OcAgentTurn {
                         $toolResult = $parallelResults[$callId]
                     }
                     else {
-                        $allowed = Invoke-OcPluginToolBefore -ToolName $toolName -Arguments $toolArguments
-                        if (-not $allowed) {
-                            $toolResult = 'Blocked by a plugin.'
-                            [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
-                        }
-                        else {
-                            # The question tool owns the terminal, so it never gets a spinner.
-                            $toolSpinner = ($spinnerEnabled -and $toolName -ne 'question')
-                            $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments -Spinner:$toolSpinner
-                        }
-                        Invoke-OcPluginToolAfter -ToolName $toolName -Arguments $toolArguments -Result $toolResult
+                        # The plugin hooks and the permission check live in Invoke-OcTool, so
+                        # every path (CLI, subagent, web turn, parallel worker) runs them
+                        # exactly once.
+                        $toolSpinner = ($spinnerEnabled -and $toolName -ne 'question')
+                        $toolResult = Invoke-OcTool -Name $toolName -Arguments $toolArguments -Spinner:$toolSpinner
                     }
                 }
 
@@ -706,6 +734,7 @@ function Invoke-OcAgentTurn {
         if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $limitMessage } }
         elseif (-not $Quiet) { Write-OcWarning $limitMessage }
         else { [Console]::Error.WriteLine($limitMessage) }
+        [void](Set-OcTurnStatus -Status 'limit' -Message $limitMessage)
         return ''
     }
     finally {

@@ -658,6 +658,13 @@ function Invoke-OcWebCommand {
 
     $command = ([string]$Name).Trim().TrimStart('/').ToLowerInvariant()
 
+    # Commands that write into the project are refused in a read-only session, the same way
+    # the CLI refuses them: an explicit command is still a write, and -ReadOnly documents
+    # that it denies all of them.
+    if ($command -in @('init', 'commit', 'undo') -and $State.ReadOnly) {
+        return @{ ok = $false; kind = 'error'; error = ('This session is read-only (-ReadOnly), so it cannot run /' + $command + '.') }
+    }
+
     switch ($command) {
         'diff' {
             $relative = @()
@@ -715,10 +722,18 @@ function Invoke-OcWebCommand {
             return @{ ok = $true; kind = 'diff'; markdown = ($md -join "`n"); data = @{ files = $relative; status = $statusText; stat = $statText } }
         }
         'undo' {
+            # The web command runs in a worker runspace that has the state, so it uses the
+            # state's read-only flag (the CLI path uses its own permission options).
+            try { Assert-OcWritesAllowed -Action 'undo a file change' -ReadOnly ([bool]$State.ReadOnly) }
+            catch { return @{ ok = $false; kind = 'error'; error = $_.Exception.Message } }
             if ($Arguments -match '^(all|everything|\*)$') {
                 $restored = Undo-OcAllSnapshots
-                $message = if ($restored -eq 0) { 'There is no file change to undo in this session.' } else { "Restored $restored file change(s)." }
-                return @{ ok = $true; kind = 'notice'; markdown = $message; data = @{ restored = $restored } }
+                $count = [int]$restored.Restored
+                if ($restored.Reason) {
+                    return @{ ok = $false; kind = 'error'; error = ([string]$restored.FailedPath + ': ' + [string]$restored.Reason) }
+                }
+                $message = if ($count -eq 0) { 'There is no file change to undo in this session.' } else { "Restored $count file change(s)." }
+                return @{ ok = $true; kind = 'notice'; markdown = $message; data = @{ restored = $count } }
             }
             $entry = Undo-OcSnapshot
             return @{ ok = $true; kind = 'notice'; markdown = ('Restored `' + (ConvertTo-OcRelativePath -Path $entry.path) + '`'); data = @{ path = [string]$entry.path } }
@@ -996,47 +1011,68 @@ function Start-OcWebTurn {
     $agentName = [string]$State.AgentName
     if (-not $agentName) { $agentName = 'build' }
 
+    # One identity per turn: it is attached to every event and it is what lets the turn's
+    # own finally (and a cancel request) release the busy lock, instead of any late event.
+    $turnId = 'turn-' + (Get-OcRandomId -Length 8)
+    $State.TurnId = $turnId
     $State.Busy = $true
 
     $powerShell = [powershell]::Create()
     [void]$powerShell.AddScript({
-        param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $ReadOnly, $State, $AgentName, $Attachments, $ConfigPath)
+        param($ModuleRoot, $ProjectRoot, $SessionId, $Text, $ReadOnly, $State, $AgentName, $Attachments, $ConfigPath, $TurnId)
 
-            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-        [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
-        # Record the source in this runspace too: a tasks call started from here has
-        # to hand the same file to its own workers.
-        [void](Set-OcConfigSource -Path $ConfigPath)
-
-            $prompt = $false
-            try { $prompt = [bool](Get-OcConfig).ui.webPermissionPrompt } catch { $prompt = $false }
-            if ($prompt) {
-                # Cards instead of a blanket -Yes: an ask decision waits for the browser,
-                # so a tool can never run without the user seeing it first.
-                Set-OcPermissionHandler -Handler (New-OcWebPermissionHandler -State $State)
-                Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = $ReadOnly; NonInteractive = $true }
-            }
-            else {
-                Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
-            }
-
-            $session = Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName; FallbackToNew = $true }
-            if ($session -and [string]$session.id -ne [string]$State.SessionId) { $State.SessionId = [string]$session.id }
-            $script:CurrentAgent = $AgentName
-            Set-OcEventSink -Sink ({ param($event) Publish-OcWebEvent -State $State -Event $event }.GetNewClosure())
-            Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State)
-            # The browser owns the rich view; keep the console to one readable status line.
-            Set-OcConsoleEventMode -Mode 'status'
-
-            # MCP servers live in this runspace's module scope. The server runspace has
-            # its own set, so without this a web turn would expose no MCP tool at all.
-            $config = Get-OcConfig
-            if ($config.mcp -and @($config.mcp.Keys).Count -gt 0) {
-                Initialize-OcMcpServers -Quiet
-                $State.McpProcessIds = @(Get-OcMcpProcessIds)
-            }
-
+            # Everything is inside one try: a failing setup (module import, broken config,
+            # session init, MCP preparation) used to leave Busy true with no done event,
+            # so the UI stayed locked and every later request was refused as busy.
             try {
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                # The event sink comes first: it is what tells the browser a turn ended.
+                # Without it (the sink used to be installed after the configuration step)
+                # a failure on the way - a broken config, a missing project - would lock the
+                # session with no done event the UI could react to.
+                Set-OcEventSink -Sink ({ param($event) $event.turnId = $TurnId; Publish-OcWebEvent -State $State -Event $event }.GetNewClosure())
+                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
+                # Record the source in this runspace too: a tasks call started from here has
+                # to hand the same file to its own workers.
+                [void](Set-OcConfigSource -Path $ConfigPath)
+
+                $prompt = $false
+                try { $prompt = [bool](Get-OcConfig).ui.webPermissionPrompt } catch { $prompt = $false }
+                if ($prompt) {
+                    # Cards instead of a blanket -Yes: an ask decision waits for the browser,
+                    # so a tool can never run without the user seeing it first.
+                    Set-OcPermissionHandler -Handler (New-OcWebPermissionHandler -State $State)
+                    Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = $ReadOnly; NonInteractive = $true }
+                }
+                else {
+                    Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $ReadOnly; NonInteractive = $true }
+                }
+
+                $session = Initialize-OcSession -Options @{ Project = $ProjectRoot; Session = $SessionId; Agent = $AgentName; FallbackToNew = $true }
+                if ($session -and [string]$session.id -ne [string]$State.SessionId) { $State.SessionId = [string]$session.id }
+                $script:CurrentAgent = $AgentName
+                # Every event this turn publishes carries its turn id, so the browser can
+                # tell a late event from the previous turn apart from this one.
+                # (The sink itself is installed before the configuration is read.)
+                Set-OcQuestionHandler -Handler (New-OcWebQuestionHandler -State $State)
+                # The browser owns the rich view; keep the console to one readable status line.
+                Set-OcConsoleEventMode -Mode 'status'
+
+                # Builtin tools, plugins, then MCP servers - the order every host has to use.
+                # The web turn used to start the MCP servers first: the later GetToolDefinitions
+                # call rebuilt the builtin registry and silently dropped every mcp__ tool, and
+                # the plugin tools and hooks were missing entirely in this runspace.
+                Initialize-OcTools
+                Initialize-OcPlugins
+
+                # MCP servers live in this runspace's module scope. The server runspace has
+                # its own set, so without this a web turn would expose no MCP tool at all.
+                $config = Get-OcConfig
+                if ($config.mcp -and @($config.mcp.Keys).Count -gt 0) {
+                    Initialize-OcMcpServers -Quiet
+                    $State.McpProcessIds = @(Get-OcMcpProcessIds)
+                }
+
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
             }
             catch {
@@ -1049,9 +1085,11 @@ function Start-OcWebTurn {
                 $State.McpProcessIds = @()
                 # Through the event channel so the console status line is emitted too.
                 Write-OcJsonEvent -Type 'done'
-                $State.Busy = $false
+                # Only the turn that owns the lock may release it: a late finally (or a
+                # cancel of an older turn) must not unlock a turn that is already running.
+                if ([string]$State.TurnId -eq [string]$TurnId) { $State.Busy = $false }
             }
-        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments).AddArgument([string]$State.ConfigPath)
+        }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments).AddArgument([string]$State.ConfigPath).AddArgument($turnId)
 
     $State.TurnPowerShell = $powerShell
     $State.TurnHandle = $powerShell.BeginInvoke()
@@ -1091,7 +1129,9 @@ function Start-OcWebSse {
                 $json = ConvertTo-OcJson -InputObject $event
                 $writer.WriteLine('data: ' + $json)
                 $writer.WriteLine('')
-                if ($event.type -eq 'done') { $State.Busy = $false }
+                # Never touch Busy here: this consumer can dequeue a *previous* turn's done
+                # long after a new turn started, and that used to clear the new turn's lock.
+                # Busy is owned by the turn executor and by the cancel path.
                 continue
             }
 
@@ -1322,6 +1362,15 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/cancel') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $requestedTurn = ''
+        if ($body) { $requestedTurn = [string]$body.turnId }
+        # A cancel that names a different turn is a stale request (the browser may have a
+        # page open from the previous turn): answering it must not disturb what runs now.
+        if ($requestedTurn -and [string]$State.TurnId -and $requestedTurn -ne [string]$State.TurnId) {
+            Send-OcWebJson -Context $Context -Object @{ error = 'that turn is not running'; ok = $false } -StatusCode 409
+            return
+        }
         if ($State.TurnPowerShell) {
             try { $State.TurnPowerShell.Stop() } catch { }
         }
@@ -1334,8 +1383,9 @@ function Invoke-OcWebRequest {
         }
         $State.Question = $null
         Clear-OcWebWaitingPermissions -State $State
-        Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso) }
-        Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso) }
+        Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso); turnId = $State.TurnId }
+        Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso); turnId = $State.TurnId }
+        # Same owner rule as the turn's own finally: only the current turn unlocks.
         $State.Busy = $false
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return

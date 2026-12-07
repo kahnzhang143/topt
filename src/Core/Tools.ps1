@@ -52,18 +52,44 @@ function Get-OcToolNames {
     return @($script:Tools.Keys | Sort-Object)
 }
 
+function Get-OcAgentToolPolicy {
+    # The tools an agent may use, as an unambiguous policy: Restricted = $false (no list
+    # at all) means "everything that is not hidden", Restricted = $true with an empty
+    # Tools list means "no tools". The flag matters because PowerShell's pipeline turns
+    # @() into "no output", and "no output" assigned to a variable reads as $null - the
+    # explicit "tools = @()" case would silently turn into "no restriction at all".
+    #
+    # Keeping this in one place matters for the same reason the list exists: it decides
+    # what the model is *offered* and what the executor *accepts*, and the executor used to
+    # look only at the global registry, so a model that returned a tool it was never given
+    # could still run it.
+    param([string]$AgentName = '')
+
+    if (-not $AgentName) { $AgentName = $script:CurrentAgent }
+    $agent = Get-OcAgentConfig -Name $AgentName
+    if (-not $agent -or $null -eq $agent.tools) { return @{ Restricted = $false; Tools = @() } }
+    return @{ Restricted = $true; Tools = @($agent.tools) }
+}
+
+function Get-OcAgentAllowedTools {
+    # The list alone, for callers that only need to know what to show. Callers that
+    # *decide* whether a call may run use Get-OcAgentToolPolicy, so an empty list is not
+    # confused with "no list".
+    param([string]$AgentName = '')
+
+    $policy = Get-OcAgentToolPolicy -AgentName $AgentName
+    return @($policy.Tools)
+}
+
 function Get-OcToolDefinitions {
     if (-not $script:ToolsInitialized) { Initialize-OcTools }
 
-    $agent = Get-OcAgentConfig -Name $script:CurrentAgent
-    $allowed = $null
-    if ($agent -and $agent.tools) { $allowed = @($agent.tools) }
-
+    $policy = Get-OcAgentToolPolicy
     $definitions = @()
     foreach ($name in ($script:Tools.Keys | Sort-Object)) {
         $tool = $script:Tools[$name]
         if ($tool.hidden) { continue }
-        if ($null -ne $allowed -and $name -notin $allowed) { continue }
+        if ($policy.Restricted -and $name -notin $policy.Tools) { continue }
         $decision = Get-OcPermissionDecision -Action $tool.permission -Resource '*'
         if ($decision -eq 'deny') { continue }
         $definitions += @{
@@ -201,6 +227,39 @@ function Get-OcToolSensitiveResources {
     return $resources
 }
 
+function Get-OcPathResourceAliases {
+    # Every name one file argument has to be authorized under: the spelling the caller
+    # used, the canonical project relative path, and the resolved target of a link. A
+    # targeted deny on protected.txt has to apply to ./protected.txt, sub/../protected.txt
+    # and a junction that points at it, because the file that is read is the same file;
+    # before this, only the raw spelling was checked for the *tool's* rules (a targeted
+    # deny was bypassed by a different spelling, even though the sensitive rules already
+    # looked at more than one name).
+    param([string]$Path, [string]$Root = '')
+
+    $aliases = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrEmpty($Path)) { return $aliases }
+    if (-not $Root) { $Root = Get-OcProjectRoot }
+
+    [void]$aliases.Add([string]$Path)
+
+    $resolved = $null
+    try { $resolved = Resolve-OcPath -Path $Path -Base $Root } catch { $resolved = $null }
+    $target = $null
+    if ($resolved) {
+        try { $target = Get-OcLinkResolvedPath -Path $resolved } catch { $target = $null }
+    }
+
+    foreach ($item in @($resolved, $target)) {
+        if ([string]::IsNullOrEmpty($item)) { continue }
+        $label = ''
+        try { $label = Format-OcPath -Path $item -Root $Root } catch { $label = '' }
+        if (-not $label) { continue }
+        if (-not $aliases.Contains($label)) { [void]$aliases.Add($label) }
+    }
+    return $aliases
+}
+
 function Get-OcToolExtraPermissionChecks {
     # Per file permission checks a batch tool needs on top of its own action/resource.
     # patch carries one action for several files, so each target is checked with the
@@ -216,13 +275,11 @@ function Get-OcToolExtraPermissionChecks {
     if ($Action) { $editAction = $Action }
     foreach ($edit in @($Arguments['edits'])) {
         if ($null -eq $edit -or -not $edit.path) { continue }
-        $path = ''
-        try { $path = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot) } catch { $path = '' }
-        if (-not $path) { continue }
-        $label = ''
-        if (Test-OcPathWithin -Path $path -Root (Get-OcProjectRoot)) { $label = ConvertTo-OcRelativePath -Path $path }
-        else { $label = $path }
-        [void]$checks.Add(@{ Action = $editAction; Resource = $label })
+        # Every spelling of the target (raw, canonical, resolved link target): a targeted
+        # deny must not depend on how the path was written.
+        foreach ($alias in @(Get-OcPathResourceAliases -Path ([string]$edit.path))) {
+            [void]$checks.Add(@{ Action = $editAction; Resource = [string]$alias })
+        }
     }
     return $checks
 }
@@ -303,8 +360,27 @@ function Invoke-OcToolCore {
         return "Unknown tool: $Name"
     }
 
+    # The agent's own tool list is enforced here, not only when the definitions are sent
+    # to the model: a model can return a tool it was never offered. The policy flag is
+    # what separates "an explicit empty list" from "no list at all".
+    $policy = Get-OcAgentToolPolicy
+    if ($policy.Restricted -and $Name -notin $policy.Tools) {
+        [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
+        $allowed = @($policy.Tools)
+        return "Tool '$Name' is not available in this agent (allowed: $(($allowed | Sort-Object) -join ', '))."
+    }
+
     $argsHash = ConvertTo-OcHashtable -InputObject $Arguments
     if ($null -eq $argsHash -or $argsHash -isnot [System.Collections.IDictionary]) { $argsHash = @{} }
+
+    # Plugin gate. The hooks live here, in the one place every tool call goes through, so
+    # the CLI turn, a subagent, a parallel worker and the web turn all pass through them
+    # (they used to be called only by the CLI agent loop, so a plugin that blocked a read
+    # was bypassed by task/web).
+    if (-not (Invoke-OcPluginToolBefore -ToolName $Name -Arguments $argsHash)) {
+        [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
+        return 'Blocked by a plugin.'
+    }
 
     $required = @()
     if ($tool.parameters.required) { $required = @($tool.parameters.required) }
@@ -330,6 +406,10 @@ function Invoke-OcToolCore {
         # is a decision to make.
         $sensitiveResources = @($plan.sensitive)
         $extraChecks = @(Get-OcToolExtraPermissionChecks -ToolName $Name -Arguments $argsHash -Action $action)
+        # The other names of a file argument are checked too (targeted deny / spelling).
+        foreach ($alias in @($plan.aliases)) {
+            $extraChecks += @{ Action = $action; Resource = [string]$alias }
+        }
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash `
             -SensitiveResources $sensitiveResources -ExtraChecks $extraChecks
         if (-not $permission.Allowed) {
@@ -414,6 +494,9 @@ function Invoke-OcToolCore {
 
     $hint = Get-OcOutputHint -Text $text
     if ($hint) { $text += "`n$hint" }
+
+    # The matching OnToolAfter hook (see the before hook above).
+    Invoke-OcPluginToolAfter -ToolName $Name -Arguments $argsHash -Result $text
 
     # The handler may already have reported an outcome of its own (a child runspace whose
     # command ended in a terminating error). Only default to success when nothing was
@@ -806,7 +889,9 @@ function Invoke-OcWriteTool {
     $content = [regex]::Replace($content, "`r?`n", "`n")
     if ($newline -eq "`r`n") { $content = $content.Replace("`n", "`r`n") }
 
-    Write-OcTextFile -Path $path -Text $content -Encoding $encoding -HasBom $hasBom
+    # Atomic: the target is replaced through a temporary neighbour, so a failure (or a
+    # killed process) can never leave a half written file behind.
+    Write-OcTextFileAtomic -Path $path -Text $content -Encoding $encoding -HasBom $hasBom
     $relative = Format-OcPath -Path $path -Root $projectRoot
     $lineCount = @($content -split "`r?`n").Count
     $result = "Wrote $relative ($($content.Length) chars, $lineCount lines)."
@@ -856,7 +941,8 @@ function Invoke-OcEditTool {
     }
 
     Add-OcSnapshot -Path $path -Tool 'edit' | Out-Null
-    Write-OcTextFile -Path $path -Text $updated -Encoding $info.Encoding -HasBom $info.HasBom
+    # Atomic, like write: an edit must not truncate the file it is editing.
+    Write-OcTextFileAtomic -Path $path -Text $updated -Encoding $info.Encoding -HasBom $info.HasBom
 
     $diff = @(Get-OcLineDiff -OldText $original -NewText $updated -MaxLines 120)
     $lines = @()
@@ -916,6 +1002,10 @@ function Invoke-OcGlobTool {
     $matchedFiles = New-Object System.Collections.Generic.List[string]
 
     foreach ($file in $files) {
+        # Only files whose real target stays in the project: a link inside the repository
+        # must not make an outside path look like a project file (the name is metadata, so
+        # this is about not advertising paths the other tools would refuse to read).
+        if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $root)) { continue }
         $relative = (Get-OcRelativePath -BasePath $root -TargetPath $file.FullName).Replace('\', '/')
         if ([regex]::IsMatch($relative, $regex, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
             [void]$matchedFiles.Add($relative)
@@ -944,6 +1034,22 @@ function Convert-OcHtmlToText {
     $text = [regex]::Replace($text, '[ \t]+', ' ')
     $text = [regex]::Replace($text, '(\r?\n){3,}', "`n`n")
     return $text.Trim()
+}
+
+function Test-OcFileWithinRoot {
+    # True when a file's *real* target (through any link) stays inside Root. Files found by
+    # enumerating the project tree are inside it by construction, so the only way their
+    # target can be outside is a link that escapes - which is exactly what a repository can
+    # add to make an outside file look like a project file. A link that cannot be resolved
+    # is not trusted.
+    param([string]$Path, [string]$Root, $LinkCache = $null)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    if ([string]::IsNullOrEmpty($Root)) { $Root = Get-OcProjectRoot }
+    $target = $null
+    try { $target = Get-OcLinkResolvedPath -Path $Path -FreeCache $LinkCache } catch { $target = $null }
+    if ([string]::IsNullOrEmpty($target)) { return $false }
+    return [bool](Test-OcPathWithin -Path $target -Root $Root)
 }
 
 function Test-OcGrepSensitivePath {
@@ -1003,11 +1109,18 @@ function Invoke-OcGrepTool {
             $lines = New-Object System.Collections.Generic.List[string]
             foreach ($line in $output) {
                 if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
-                    if (Test-OcGrepSensitivePath -Path $Matches['path'] -Cache $sensitiveCache -LinkCache $linkCache) {
-                        $sensitiveFiles[$Matches['path'].ToLowerInvariant()] = $true
+                    $matchPath = $Matches['path']
+                    if (Test-OcGrepSensitivePath -Path $matchPath -Cache $sensitiveCache -LinkCache $linkCache) {
+                        $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
                         continue
                     }
-                    $relative = Format-OcPath -Path $Matches['path'] -Root $projectRoot
+                    # A file whose real target leaves the project is not a project file:
+                    # reporting a match in it would hand out content from anywhere.
+                    if (-not (Test-OcFileWithinRoot -Path $matchPath -Root $root -LinkCache $linkCache)) {
+                        $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
+                        continue
+                    }
+                    $relative = Format-OcPath -Path $matchPath -Root $projectRoot
                     [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
                     if ($lines.Count -ge $limit) { break }
                 }
@@ -1026,6 +1139,11 @@ function Invoke-OcGrepTool {
         if ($include -and -not (($file.Name -like $include) -or ($relative -like $include))) { continue }
         if (Test-OcBinaryFile -Path $file.FullName) { continue }
         if (Test-OcGrepSensitivePath -Path $file.FullName -Cache $sensitiveCache -LinkCache $linkCache) {
+            $sensitiveFiles[$file.FullName.ToLowerInvariant()] = $true
+            continue
+        }
+        # The same rule as the rg path: the real target has to stay in the project.
+        if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $root -LinkCache $linkCache)) {
             $sensitiveFiles[$file.FullName.ToLowerInvariant()] = $true
             continue
         }
@@ -1537,14 +1655,42 @@ function Invoke-OcScriptAnalyzer {
     param([string]$Path, [string[]]$Severity, [int]$Limit)
 
     Import-Module PSScriptAnalyzer -ErrorAction Stop
-    $findings = @(Invoke-ScriptAnalyzer -Path $Path -Severity $Severity -ErrorAction Stop)
+    $targets = @()
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        # Analyzer messages can quote the offending source line, so a file whose real
+        # target leaves the project (or is sensitive) is not analyzed.
+        $projectRoot = Get-OcProjectRoot
+        foreach ($file in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Include '*.ps1', '*.psm1' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '\\\.git\\' } |
+                Select-Object -First 500)) {
+            if (Test-OcSensitivePath -Path $file.FullName -FollowLinks) { continue }
+            if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $projectRoot)) { continue }
+            $targets += $file.FullName
+        }
+    }
+    else {
+        if (Test-OcSensitivePath -Path $Path -FollowLinks) {
+            throw 'This file is sensitive, so it is not analyzed.'
+        }
+        if (-not (Test-OcFileWithinRoot -Path $Path -Root (Get-OcProjectRoot))) {
+            throw 'This file resolves outside the project, so it is not analyzed.'
+        }
+        $targets += $Path
+    }
+    if ($targets.Count -eq 0) { return @{ Count = 0; Lines = @() } }
+
     $lines = @()
-    foreach ($finding in $findings) {
-        if ($lines.Count -ge $Limit) { break }
-        $lines += ('{0}:{1}: [{2}] {3} ({4})' -f $finding.ScriptName, $finding.Line, $finding.Severity, $finding.Message, $finding.RuleName)
+    $count = 0
+    foreach ($target in $targets) {
+        $findings = @(Invoke-ScriptAnalyzer -Path $target -Severity $Severity -ErrorAction Stop)
+        $count += $findings.Count
+        foreach ($finding in $findings) {
+            if ($lines.Count -ge $Limit) { break }
+            $lines += ('{0}:{1}: [{2}] {3} ({4})' -f $finding.ScriptName, $finding.Line, $finding.Severity, $finding.Message, $finding.RuleName)
+        }
     }
     return @{
-        Count = $findings.Count
+        Count = $count
         Lines = $lines
     }
 }
@@ -1552,6 +1698,7 @@ function Invoke-OcScriptAnalyzer {
 function Get-OcSyntaxCheckLines {
     param([string]$Target, [int]$Limit)
 
+    $projectRoot = Get-OcProjectRoot
     $files = @()
     if (Test-Path -LiteralPath $Target -PathType Container) {
         $root = $Target
@@ -1565,11 +1712,17 @@ function Get-OcSyntaxCheckLines {
 
     $lines = @()
     $count = 0
-    $projectRoot = Get-OcProjectRoot
+    $skipped = 0
     foreach ($file in $files) {
         $label = Format-OcPath -Path $file.FullName -Root $projectRoot
-        $info = Read-OcTextFile -Path $file.FullName
-        foreach ($error in @(Get-OcPowerShellSyntaxErrors -Text $info.Text -Label $label)) {
+        # A syntax error message quotes the line it came from, so the same rule as grep
+        # applies: sensitive files and files whose real target leaves the project are not
+        # read (and are not named in the output).
+        if (Test-OcSensitivePath -Path $file.FullName -FollowLinks) { $skipped++; continue }
+        if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $projectRoot)) { $skipped++; continue }
+        $read = $null
+        try { $read = Read-OcTextFile -Path $file.FullName } catch { $skipped++; continue }
+        foreach ($error in @(Get-OcPowerShellSyntaxErrors -Text $read.Text -Label $label)) {
             $count++
             if ($lines.Count -lt $Limit) { $lines += $error }
         }
@@ -1577,6 +1730,7 @@ function Get-OcSyntaxCheckLines {
     return @{
         Count = $count
         Lines = $lines
+        Skipped = $skipped
     }
 }
 
@@ -1630,6 +1784,9 @@ function Invoke-OcLintTool {
     foreach ($line in $result.Lines) { $lines += ('  ' + $line) }
     if ($result.Count -gt $result.Lines.Count) {
         $lines += ('  ... ' + ($result.Count - $result.Lines.Count) + ' more')
+    }
+    if ($result.ContainsKey('Skipped') -and [int]$result.Skipped -gt 0) {
+        $lines += ('  ... ' + [int]$result.Skipped + ' file(s) skipped (sensitive, or resolving outside the project)')
     }
     return ($lines -join "`n")
 }

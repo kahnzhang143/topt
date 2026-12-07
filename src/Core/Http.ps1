@@ -384,6 +384,33 @@ function Invoke-OcRestJson {
     return ConvertFrom-OcJsonc -Text $text
 }
 
+function New-OcProviderError {
+    # The existing New-OcHttpError builds the transport exception (StatusCode/StatusText/
+    # Body/Url). This is the wrapper the adapters use at their final catch: it keeps the
+    # readable message *and* the original exception.: a readable message for
+    # the user, and the original exception (with its Data: StatusCode, RetryAfter) as the
+    # inner one. Throwing a formatted string lost the structured error, so the Databricks
+    # 401 refresh and the retry classifier could not see it.
+    param($ErrorRecord, $Provider, $Model)
+
+    $message = Get-OcHttpErrorMessage -ErrorRecord $ErrorRecord -Provider $Provider -Model $Model
+    $data = $null
+    try { $data = $ErrorRecord.Exception.Data } catch { $data = $null }
+    $original = $ErrorRecord.Exception
+    while ($original.InnerException) { $original = $original.InnerException }
+
+    $wrapped = New-Object System.Exception($message, $original)
+    if ($data) {
+        try {
+            foreach ($key in @($data.Keys)) {
+                try { $wrapped.Data[$key] = $data[$key] } catch { }
+            }
+        }
+        catch { }
+    }
+    return $wrapped
+}
+
 function Get-OcHttpErrorMessage {
     param($ErrorRecord, $Provider, $Model)
 

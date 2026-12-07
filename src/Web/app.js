@@ -374,7 +374,9 @@ function sendMessage(text, images) {
 }
 
 function cancelTurn() {
-  postJson("/api/cancel", {}).catch(function () {});
+  // The turn id pins the request to the turn the user is looking at: cancelling a turn
+  // that already finished must not unlock the next one.
+  postJson("/api/cancel", { turnId: state.turnId || "" }).catch(function () {});
 }
 
 function newSession() {
@@ -399,6 +401,9 @@ function openSession(id) {
 /* ---------------- SSE ---------------- */
 
 function handleEvent(event) {
+  // Remember which turn the events belong to (the cancel request uses it, and it is what
+  // keeps a late event from a finished turn away from the current one).
+  if (event.turnId) { state.turnId = String(event.turnId); }
   switch (event.type) {
     case "ready":
       setConnected(true);

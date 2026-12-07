@@ -183,6 +183,35 @@ test("stableBoundary: chunk by chunk growth equals the full render", () => {
   assertEqual(markdown.renderMarkdown(doc), other.html, "uneven chunks must equal the full render");
 });
 
+test("markdown: a forged code placeholder cannot break the render", () => {
+  // NUL is the placeholder character, so it is stripped from the input: arbitrary model
+  // text must not be able to point the renderer at a block that does not exist.
+  const forged = markdown.renderMarkdown("\u0000CODE9\u0000");
+  assert(forged.indexOf("code-block") < 0, "a forged placeholder must not become a code block");
+  assertEqual(markdown.renderMarkdown("a\u0000b"), markdown.renderMarkdown("ab"), "NUL is dropped");
+});
+
+test("markdown: a longer closing fence closes the block", () => {
+  // CommonMark: a closing fence may be longer than the opening one. The old regex required
+  // exactly the same fence, so the extra character of the closer ended up inside the code.
+  const html = markdown.renderMarkdown("```js\nconst a = 1;\n````\nafter");
+  assert(html.indexOf("code-block") >= 0, "the block is rendered");
+  assert(html.indexOf("````") < 0, "the closing fence must not be part of the code");
+  assertMatch("after", html, "the text after the block is rendered");
+
+  // A fence inside a block does not close it (the nested case).
+  const nested = markdown.renderMarkdown("````md\n```js\ncode\n```\n````\nend");
+  assert(nested.indexOf("code") >= 0, "the inner fence stays inside the block");
+  assertMatch("end", nested);
+
+  // The incremental renderer has to agree with the full render on both shapes.
+  for (const doc of ["```js\nconst a = 1;\n````\nafter", "````md\n```js\ncode\n```\n````\nend"]) {
+    let state = null;
+    for (let i = 1; i <= doc.length; i++) { state = markdown.renderMarkdownIncremental(state, doc.slice(0, i)); }
+    assertEqual(markdown.renderMarkdown(doc), state.html, "chunked render must equal the full render");
+  }
+});
+
 /* ---------------- i18n ---------------- */
 
 test("i18n: zh and en expose the same keys", () => {

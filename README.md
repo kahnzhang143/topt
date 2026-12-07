@@ -1026,6 +1026,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 本轮**未做**（报告归为路线图或测试建议，非已确认缺陷）：调用级 `ToolResult`（现以「报告优先 + 嵌套透明」达到同等效果，共享 last-status 仍是已知边界）、原生子进程退出码检查、`patch` 的「第二次提交失败但回滚成功 / 回滚也失败」两个注入用例（目前回滚失败分支只有代码审查与既有的真实写失败用例覆盖）、Web 预热 RunspacePool、企业 profile / GPO、`webfetch` SSRF 拦截、Web 启动令牌（仍按你此前选择保留）。
 
+### 第十二轮迭代（2026-12-07）
+
+固定版本系统审查（`topt_system_audit_44c4c9a_20261207.html`，审查提交 `44c4c9a`）列出 27 项发现（8 P1 / 16 P2 / 3 P3）。逐条复核后分成「本轮修复」与「明确留待下一轮」，不再只报「剩三项」：
+
+| ID | 内容 |
+|---|---|
+| F01（P1） | **不可信项目仍可用 provider 别名选端点与凭据**：剥离只查顶层 `baseURL/apiKey/apiKeyEnv/headers/host/profile/tokenEnv/auth`，而归一化器还会读 `settings.baseURL`、`options.baseURL/apiKey` 与 `env`（凭据环境变量名）。现在对 provider 定义做**递归**字段剥离（同一份字段名单，任意深度、任意别名位置都删，并记录到 skipped 警告），`providers.<id>.models.<m>.headers` 也在同一条路径上 |
+| F02（P1） | **技能与自定义命令读取绕过自动上下文边界**：`skills.paths` 未剥离（可指向仓库外任意目录），`SKILL.md` / 命令 md 既不校验项目边界也不查敏感文件，而它们的内容（含首行 description）会自动进 prompt。新增 `Read-OcContextFile`（**真实目标必须留在被扫描的根目录内** + 敏感文件跳过 + 解析失败 fail closed），指令文件、技能、自定义命令三处统一使用；不可信项目配置里的 `skills.paths` 被剥离（项目自身的 `.opencode/.claude` 技能目录仍然默认发现） |
+| F03（P1） | **递归 grep/lint 只看根目录**：`Get-OcProjectFiles` 枚举出项目树，但**文件符号链接指向项目外**时，fallback grep（Select-String）与 lint（Read-OcTextFile / PSScriptAnalyzer）都不再逐文件校验。新增 `Test-OcFileWithinRoot`（解析链接后必须仍在根内），rg 与 fallback 两条 grep 路径、lint 的语法检查与 PSScriptAnalyzer 路径、glob 的枚举全部使用；跳过的文件只计入「skipped」数字，**不把被拒绝的文件名或错误正文输出给模型** |
+| F04（P1） | **普通文件的定向 deny 可被路径写法绕过**：资源身份就是 `Arguments.path` 原文，`./protected.txt`、`sub/../protected.txt`、别名链接都不会命中同一条 deny（而真正读的是同一个文件）；patch 会规范化、单文件不会，两条路径不一致。新增 `Get-OcPathResourceAliases`（原文 + 项目相对规范路径 + 解析后的真实目标），鉴权计划把这些别名一并按工具自身动作判定，patch 的逐文件检查同样展开别名 |
+| F05（P1） | **主代理工具白名单只在描述里生效**：`Get-OcToolDefinitions` 按 `agent.tools` 过滤给模型看的清单，执行时却只查全局注册表，模型返回一个「没给它的」已注册工具照样能跑；`tools = @()`（显式空数组）还被真值判断当成「不限制」。新增 `Get-OcAgentToolPolicy`（`Restricted = $false` 才是默认全量，`Restricted = $true` + 空 `Tools` ＝零工具），`Invoke-OcTool` 执行前强制校验并返回明确的「not available in this agent」。**为什么用显式标志而不是空数组判断**：PowerShell 的管道会把 `return @()` 展开成「无输出」，赋给变量后读作 `$null`——正是「零工具」会静默变成「不限制」。本轮的回归测试还发现空列表这条路径曾经就是这样漏过去的（见下方「本轮小补丁」） |
+| F06（P1） | **插件工具与拦截钩子在 Web/task 路径缺失**：钩子只在 CLI 主回合调用，Web 回合（新 runspace，连 `Initialize-OcPlugins` 都没调）与顺序子代理都绕过，做审批/脱敏的插件被 task/web 绕开。钩子移进**统一的 `Invoke-OcTool`**（before 门禁 + after 观察，每条路径恰好一次），Web 回合按同一可信配置初始化插件；CLI 主循环里的重复调用已删除 |
+| F07（P1） | **`-ReadOnly` 没覆盖命令侧写入**：`/init` 会建 AGENTS.md、`/undo` 会恢复文件、`/commit` 会 `git add -A`，都不看只读状态（Web 端同样）。新增 `Assert-OcWritesAllowed`（调用方传自己知道的只读标志：CLI 用 `$script:PermissionOptions.ReadOnly`、Web 用 `$State.ReadOnly`），CLI 三个命令、Web 的 `init/commit/undo` 分支、以及仅 `-ReadOnly` 下的项目内写入全部拒绝；导出（写 data 目录）保持既有例外 |
+| F08（P1） | **SSE 消费者会把旧 done 写回 busy**：任何连接消费到 `done` 就把 `State.Busy=false`，慢客户端消费上一轮 done 即可解开新一轮的锁，第三次 chat 得以通过 BusyLock。现在**消费者只观察**，Busy 由回合执行器与取消路径独占；新增 `turnId`（每个回合一个，随事件下发，前端记住并随 `cancel` 回传），回合自己的 `finally` 只在 `TurnId` 仍属于自己时解锁，取消旧回合的请求返回 409 而不影响当前回合 |
+| F10（P2） | **Web 回合初始化异常会永久 busy**：Busy=true 之后 Import-Module / InitializeConfig / InitializeSession / 事件与 MCP 准备都在 try 之外，配置被删坏时 worker 直接退出，没有 busy=false 也没有 done。现在**整个 worker 都在 try/catch/finally 内**，失败也发 error + done 并解锁（可修复后重试） |
+| F12（P2） | **单文件 write/edit 仍原地截断**：只有 patch 用原子写，I/O 失败或进程被杀会留下半个文件。write/edit（以及 patch 的回滚）统一走 `Write-OcTextFileAtomic`（保留编码/BOM，`File.Replace` 保留目标属主与 ACL） |
+| F13（P2） | **undo 恢复失败仍宣称成功**：`Copy-Item`/`Remove-Item` 没有 Stop、也不校验结果，Web 新 runspace 的 Continue 语义下会继续执行：快照被弹出并保存，API 仍返回 Restored；`UndoAll` 还把异常吞成 0。现在恢复显式 `-ErrorAction Stop` + **逐字节比对**目标与快照，失败就抛错**并保留快照**；`Undo-OcAllSnapshots` 返回逐项结果（恢复数 + 失败路径 + 原因），CLI 与 Web 都如实报告 |
+| F15（P2） | **达到 maxSteps 仍返回成功退出码**：回合在上限时只发 error 事件并返回空串，`Invoke-OcRun` 于是发 result 并 `return 0`。新增回合状态（`running/completed/limit/cancelled/error`，每条退出路径都写），`-Run` 映射为：completed → 0、cancel → 3、limit → 2、其他失败 → 1，并在 JSON 里带上 `status` |
+| F18（P2） | **HTTP 错误被转成字符串后丢掉 StatusCode**：adapters 的最终 catch 直接 `throw <格式化字符串>`，`Exception.Data['StatusCode']` 与异常类型一起丢失，Databricks 外层「401 → 强制刷新 token」因此永不触发；取消识别也退化成文字匹配。新增 `New-OcHttpError`：保留可读消息，同时把原异常作为 InnerException 并把 `Data`（StatusCode/RetryAfter）复制过去；取消判定改为**先看类型**（`OperationCanceledException`），只保留框架自身的窄文本形状 |
+| F22（P2） | **中文输入法确认 Enter 会误发送**：keydown 只看 `Enter && !shiftKey`。现在跟踪 compositionstart/end 并检查 `event.isComposing`（兼容旧浏览器的 keyCode 229），组合输入期间的 Enter 不发送、不清空 |
+| F24（P3） | **plain-text HTTP 错误正文二次读取失败**：真实 `Response` 的 body 只能读一次（先 `json()` 再 `text()` 必然为空）。`parseError` 改为**只读一次 text**，再尝试 `JSON.parse`，并限制错误正文长度 |
+| F25（P3） | **Markdown 占位符可伪造 / 长闭合围栏多渲染一个字符**：`\u0000CODE<n>\u0000` 可以由模型文本伪造（`codes[9]` 未定义直接抛 TypeError）；闭合围栏要求与开头**等长**（正则 `\1`），四个反引号关三个会被吞进正文。现在输入先去掉 NUL（占位符不可伪造）并对索引做边界兜底；围栏抽取改为与 `stableBoundary` **同一套规则**的状态机（闭合围栏可以更长、不能更短、未闭合延伸到结尾） |
+| F26（P3） | **UTF-32 被当文本却按 UTF-16/GBK 解码**：Binary 检测接受 `FF FE 00 00` 与 `00 00 FE FF` 为文本，解码器却没有 UTF-32 分支（LE 会先撞上 UTF-16 分支，整篇变成 NUL-字符对）。现在在 UTF-16 之前识别 UTF-32LE/BE 并保留 BOM（写入时会写回 BOM，往返不损坏） |
+| F27（P2） | **Web 端 MCP 工具会在第一次取 definitions 时被清空**：Web 回合先 `Initialize-OcMcpServers`（在 `$script:Tools` 还没建起来时注册），随后 AgentTurn 的 `GetToolDefinitions` 触发 `Initialize-OcTools` → 重建注册表 → 所有 `mcp__` 工具消失。Web 回合改为**统一顺序**：builtin tools → plugins → MCP（CLI 与 workspace 本来就是这个顺序，现已统一） |
+
+**本轮回归测试发现的后续小补丁**（给上面这些修复写用例时，又抓到三处同样属于「安全承诺没兑现」的问题，一并修掉）：
+
+| 位置 | 问题 |
+|---|---|
+| `src/Core/Tools.ps1` | **`tools = @()` 实际等于「不限制」**：`Get-OcAgentAllowedTools` 用 `return @($agent.tools)` 返回空列表，PowerShell 管道把它展开成「无输出」，调用方读到 `$null`——而 `$null` 正是「默认全量」的意思，于是显式声明零工具的 agent 反而拿到全部工具。改为显式策略对象 `Get-OcAgentToolPolicy`（`Restricted` 标志区分「没有清单」与「空清单」），definitions 与执行器两处都按标志判断；`Get-OcAgentAllowedTools` 保留为只读视图 |
+| `src/UI/Commands.ps1` | **`-ReadOnly` 只拦住 `/undo <文件>`，`/undo all` 照样恢复**：`/undo all` 分支没走 `Assert-OcWritesAllowed`。现在两个分支都拦；用例验证只读下快照保留、文件内容不变，去掉标志后同一个命令正常恢复 |
+| `src/Core/WebServer.ps1` | **Web 回合在配置阶段失败仍然不会推送 `done`**：事件 sink 原先装在 `Initialize-OcConfig` 之后，配置损坏或项目目录不存在时，catch/finally 里的事件没有出口，浏览器只能等下一次状态刷新。现在 sink 紧跟 `Import-Module` 安装，任何后续失败都会推 `error` + `done` 并解锁（用例用一个不存在的项目目录验证：Busy 归零、两类事件都到、runspace 回收） |
+
+**本轮的测试**（新增/扩展 PowerShell 用例）：provider 别名与 `auth/tokenEnv` 的递归剥离（值级断言，信任后逐字段回读）、技能/命令/指令三条上下文读取路径（junction 出项目、敏感目标、符号链接可用时）、grep/glob/lint 的逐文件目标校验（junction 逃逸不被读取、项目内文件仍正常）、资源别名（原文 + `sub\..` + junction + 绝对路径全部命中同一条 deny，read 与 patch 都拒绝）、白名单策略与执行器强制（含空列表）、插件门禁、只读拒绝 `/init`（抛错）与 `/commit`（`Invoke-OcCommitCommand` 门禁）与 `/undo all`（快照保留）与 Web 三个命令、回合状态与退出码（limit → 2、completed → 0、模型失败 → 1）、typed HTTP 错误（401 保留 StatusCode/原异常、不被判定为可重试）、UTF-32 LE/BE 往返、Web 回合初始化失败仍解锁、原子写与 undo 失败保留快照。前端用例新增：伪造占位符不抛、长闭合围栏与嵌套围栏（全量渲染与增量渲染一致）。合计 **171 PowerShell**（5.1 与 7）+ **21 前端**。
+
+**明确留待下一轮**（本轮**未改**，报告中列为路线图/需要更大重构）：F09（Web 运行中会话变更的串行化与 version 校验：需要协调器 + sessionVersion + 前端身份校验）、F11（配置/记忆/会话持久化的跨 runspace/跨进程锁与损坏数据隔离）、F14（摘要链保留旧摘要、fallback 事实持久化、单回合预算错误语义）、F16（SSE 终止标志与不完整流：需要可停止的读取器与 `started/completed` 状态机）、F17（分层字节预算与并发上限）、F19 的持久化重放部分（调用级 ToolResult 落到会话记录）、F20（MCP HTTP 关联校验与 stdio 悬挂读）、F21（MCP 名称碰撞编码与 Stop/Restart 差量注销）、F23（刷新时审批卡与历史重建的竞态）、R01–R07（导出/undo 路径的 TOCTOU、安装目标枚举与根目录链接、取消传播与 worker 回收、原子替换故障矩阵、保留边界与企业安全 profile、输入 schema 诊断、前端断线恢复）。这些都需要新的协调器/事务/协议层，不适合和安全补丁混在一个提交里。
+
 ### 第十一轮迭代（2026-12-07）
 
 依据第五轮复审（`topt_review_round5_20261207.html`，审查范围 `14671ae` → `751c54e`）逐条复核后修复：

@@ -1,15 +1,21 @@
 // Thin REST + SSE client. No third-party HTTP layer.
 
 async function parseError(response) {
-  let payload = null;
+  // The body can only be read once (a real Response has a single-use stream): reading it
+  // as JSON and then as text left the second read empty, so a plain text error body lost
+  // the explanation the server sent. Read it once and try to parse it.
   let text = "";
-  try { payload = await response.json(); } catch (err) { payload = null; }
-  if (!payload) {
-    // A plain text body (for example the origin check explaining itself) is far more
-    // useful than a bare status code.
-    try { text = (await response.text()).trim(); } catch (err) { text = ""; }
+  try { text = (await response.text()).trim(); } catch (err) { text = ""; }
+  let payload = null;
+  if (text) {
+    try { payload = JSON.parse(text); } catch (err) { payload = null; }
   }
-  const message = (payload && (payload.error || payload.message)) || text;
+  // A plain text body (for example the origin check explaining itself) is far more
+  // useful than a bare status code; a JSON body may carry error/message.
+  let message = "";
+  if (payload && typeof payload === "object") { message = String(payload.error || payload.message || ""); }
+  if (!message) { message = text; }
+  if (message.length > 400) { message = message.slice(0, 400) + "..."; }
   return new Error(message || ("HTTP " + response.status));
 }
 

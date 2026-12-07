@@ -528,6 +528,21 @@ function Add-OcSnapshot {
     return $entry
 }
 
+function Assert-OcWritesAllowed {
+    # The single gate for a write that is not a tool call: a command (/init, /commit), an
+    # undo restore, or a web API request. -ReadOnly promises "deny all writes", and these
+    # paths used to go around the tool permission check.
+    #
+    # The caller passes the read-only flag it knows: a CLI command reads it from the
+    # permission options, a web API request from its state.
+    param([string]$Action = 'write', [bool]$ReadOnly = $false)
+
+    if ($ReadOnly) {
+        throw ("This session is read-only (-ReadOnly), so it cannot $Action. Start a normal session to do it.")
+    }
+    return $true
+}
+
 function Undo-OcSnapshot {
     $session = Get-OcSession
     $snapshots = @($session.snapshots)
@@ -536,6 +551,10 @@ function Undo-OcSnapshot {
     }
 
     $entry = $snapshots[$snapshots.Count - 1]
+    # The restore has to fail loudly: with Continue as the error action (the web runspace)
+    # a failed copy used to fall through, the snapshot was popped and the API still said
+    # "restored", so the change was lost twice. The snapshot is only removed after the
+    # file was verified.
     if ($entry.existed) {
         if (-not $entry.stored -or -not (Test-Path -LiteralPath $entry.stored)) {
             throw "Snapshot data is missing for $($entry.path)."
@@ -544,11 +563,29 @@ function Undo-OcSnapshot {
         if ($parent -and -not (Test-Path -LiteralPath $parent)) {
             New-Item -ItemType Directory -Force -Path $parent | Out-Null
         }
-        Copy-Item -LiteralPath $entry.stored -Destination $entry.path -Force
+        $storedBytes = [System.IO.File]::ReadAllBytes($entry.stored)
+        Copy-Item -LiteralPath $entry.stored -Destination $entry.path -Force -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $entry.path)) {
+            throw "Restoring $($entry.path) failed: the file is not there."
+        }
+        # Byte comparison, not just "the file exists": a partial copy must not be reported
+        # as a successful restore.
+        $restoredBytes = [System.IO.File]::ReadAllBytes($entry.path)
+        if ($restoredBytes.Length -ne $storedBytes.Length) {
+            throw "Restoring $($entry.path) failed: the file is shorter than the snapshot."
+        }
+        for ($index = 0; $index -lt $storedBytes.Length; $index++) {
+            if ($storedBytes[$index] -ne $restoredBytes[$index]) {
+                throw "Restoring $($entry.path) failed: the content does not match the snapshot."
+            }
+        }
     }
     else {
         if (Test-Path -LiteralPath $entry.path) {
-            Remove-Item -LiteralPath $entry.path -Force
+            Remove-Item -LiteralPath $entry.path -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $entry.path) {
+                throw "Restoring $($entry.path) failed: the created file could not be removed."
+            }
         }
     }
 

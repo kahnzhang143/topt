@@ -264,6 +264,10 @@ function Invoke-OcCommitCommand {
     param([string]$Message = '')
 
     if (-not (Test-OcCommand -Name 'git')) { throw 'git is not installed or not on PATH.' }
+    # -ReadOnly promises "no writes", and a commit writes to the repository. The commands
+    # are explicit user actions, but so is the -ReadOnly flag; refusing is what the flag
+    # documents (use a normal session to commit).
+    Assert-OcWritesAllowed -Action 'commit' -ReadOnly ([bool]$script:PermissionOptions.ReadOnly)
 
     $status = Invoke-OcGitCommand -Arguments @('status', '--short')
     if ($status.exitCode -ne 0) { throw "git status failed: $($status.text)" }
@@ -306,7 +310,12 @@ function Invoke-OcCommitCommand {
 }
 
 function Undo-OcAllSnapshots {
+    # Returns the outcome per snapshot: a failure stops the loop (the entries are restored
+    # newest first) but the reason is kept, so a partly restored set is not reported as
+    # "nothing to undo".
     $restored = 0
+    $failedEntry = $null
+    $failedReason = ''
     while ($true) {
         $session = Get-OcSession
         if (-not $session -or @($session.snapshots).Count -eq 0) { break }
@@ -315,10 +324,13 @@ function Undo-OcAllSnapshots {
             $restored++
         }
         catch {
+            $snapshot = @($session.snapshots)
+            if ($snapshot.Count -gt 0) { $failedEntry = [string]$snapshot[$snapshot.Count - 1].path }
+            $failedReason = $_.Exception.Message
             break
         }
     }
-    return $restored
+    return @{ Restored = $restored; FailedPath = $failedEntry; Reason = $failedReason }
 }
 
 function Invoke-OcSlashCommand {
@@ -509,8 +521,17 @@ function Invoke-OcSlashCommand {
         '/undo' {
             if ($arguments -match '^(all|everything|\*)$') {
                 try {
-                    $restored = Undo-OcAllSnapshots
-                    if ($restored -eq 0) { Write-OcInfo 'There is no file change to undo in this session.' }
+                    # Restoring every snapshot writes files back, so -ReadOnly refuses it
+                    # here as well (the single file case below already did).
+                    Assert-OcWritesAllowed -Action 'undo a file change' -ReadOnly ([bool]$script:PermissionOptions.ReadOnly)
+                    $undoAll = Undo-OcAllSnapshots
+                    $restored = [int]$undoAll.Restored
+                    if ($restored -eq 0 -and -not $undoAll.Reason) { Write-OcInfo 'There is no file change to undo in this session.' }
+                    elseif ($undoAll.Reason) {
+                        if ($restored -gt 0) { Write-OcSuccess ("Restored $restored file change(s).") }
+                        Write-OcError ("$($undoAll.FailedPath): $($undoAll.Reason)")
+                        Write-OcInfo 'The snapshot that failed was kept, so you can retry it.'
+                    }
                     else { Write-OcSuccess ("Restored $restored file change(s).") }
                 }
                 catch {
@@ -519,6 +540,7 @@ function Invoke-OcSlashCommand {
             }
             else {
                 try {
+                    Assert-OcWritesAllowed -Action 'undo a file change' -ReadOnly ([bool]$script:PermissionOptions.ReadOnly)
                     $entry = Undo-OcSnapshot
                     Write-OcSuccess (Get-OcText 'Restored {0}' $entry.path)
                 }
@@ -643,6 +665,8 @@ function Invoke-OcSlashCommand {
             $result.Handled = $true
         }
         '/init' {
+            # Creating AGENTS.md writes into the project, so -ReadOnly refuses it.
+            Assert-OcWritesAllowed -Action 'create AGENTS.md' -ReadOnly ([bool]$script:PermissionOptions.ReadOnly)
             $path = Join-Path (Get-OcProjectRoot) 'AGENTS.md'
             if (Test-Path -LiteralPath $path) {
                 Write-OcWarning "AGENTS.md already exists: $path"

@@ -323,7 +323,11 @@ function Invoke-OcOpenAiChat {
         } | Out-Null
     }
     catch {
-        throw (Get-OcHttpErrorMessage -ErrorRecord $_ -Provider $Provider -Model $Model)
+        # Keep the typed error. The message is formatted for the user, but the original
+        # exception (Data['StatusCode'], Data['RetryAfter'], the type) is what retry
+        # decisions and the Databricks 401 refresh read - throwing a bare string threw all
+        # of that away, so a real 401 never refreshed the token.
+        throw (New-OcProviderError -ErrorRecord $_ -Provider $Provider -Model $Model)
     }
 
     $toolCalls = @()
@@ -694,7 +698,11 @@ function Invoke-OcAnthropicChat {
         } | Out-Null
     }
     catch {
-        throw (Get-OcHttpErrorMessage -ErrorRecord $_ -Provider $Provider -Model $Model)
+        # Keep the typed error. The message is formatted for the user, but the original
+        # exception (Data['StatusCode'], Data['RetryAfter'], the type) is what retry
+        # decisions and the Databricks 401 refresh read - throwing a bare string threw all
+        # of that away, so a real 401 never refreshed the token.
+        throw (New-OcProviderError -ErrorRecord $_ -Provider $Provider -Model $Model)
     }
 
     $toolCalls = @()

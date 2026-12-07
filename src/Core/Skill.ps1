@@ -82,13 +82,15 @@ function Get-OcSkills {
         }
 
         foreach ($file in $files) {
-            try {
-                $info = Read-OcTextFile -Path $file.FullName
-            }
-            catch {
+            # A skill file is read into the prompt automatically, so the same rules as
+            # instructions apply: the real target has to stay inside the root it was
+            # found under, and sensitive files are skipped even through a link.
+            $read = Read-OcContextFile -Path $file.FullName -Root $root
+            if (-not $read.Allowed) {
+                Write-OcLogOnce -Key ("skill-skipped:" + $file.FullName) -Message ("skill file ignored (" + $read.Reason + "): " + $file.FullName)
                 continue
             }
-            $parsed = ConvertFrom-OcSkillFrontmatter -Text $info.Text
+            $parsed = ConvertFrom-OcSkillFrontmatter -Text $read.Text
             $name = ''
             if ($parsed.meta['name']) { $name = [string]$parsed.meta['name'] }
             if (-not $name) { $name = $file.Directory.Name }
@@ -107,6 +109,7 @@ function Get-OcSkills {
                 version     = [string]$parsed.meta['version']
                 path        = $file.FullName
                 directory   = $file.Directory.FullName
+                root        = $root
             }
         }
     }
@@ -137,8 +140,13 @@ function Get-OcSkillContent {
         throw "Unknown skill '$Name'. Available: $available"
     }
 
-    $info = Read-OcTextFile -Path $skill.path
-    $parsed = ConvertFrom-OcSkillFrontmatter -Text $info.Text
+    # Read again through the safe reader: the file could have been replaced by a link
+    # since it was discovered.
+    $read = Read-OcContextFile -Path $skill.path -Root $skill.root
+    if (-not $read.Allowed) {
+        throw "Skill '$Name' cannot be loaded: $($read.Reason)."
+    }
+    $parsed = ConvertFrom-OcSkillFrontmatter -Text $read.Text
     $body = $parsed.body
     $bodyCap = Get-OcOptionLimit -Key 'maxSkillBody' -Default 50000
     if ($bodyCap -gt 0 -and $body.Length -gt $bodyCap) { $body = $body.Substring(0, $bodyCap) + "`n[truncated]" }

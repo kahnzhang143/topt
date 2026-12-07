@@ -180,7 +180,16 @@ export function createComposer(options) {
   input.addEventListener("click", refreshPalette);
   input.addEventListener("blur", function () { setTimeout(function () { palette.close(); }, 120); });
 
+  // A Chinese (or Japanese/Korean) input method commits a candidate with Enter. That
+  // Enter must not send the message: it is part of composing, and the text is not there
+  // yet. `isComposing` is the standard flag, keyCode 229 is the legacy way browsers
+  // report it, and the composition events cover the rest.
+  let composing = false;
+  input.addEventListener("compositionstart", function () { composing = true; });
+  input.addEventListener("compositionend", function () { composing = false; });
+
   input.addEventListener("keydown", function (event) {
+    if (composing || event.isComposing || event.keyCode === 229) { return; }
     if (palette.isOpen() && event.key !== "Escape") {
       if (palette.keydown(event)) { return; }
     }

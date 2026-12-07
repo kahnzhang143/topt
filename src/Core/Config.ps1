@@ -844,6 +844,14 @@ function Remove-OcUntrustedProjectFields {
         }
     }
 
+    # skills.paths lets a repository point skill discovery at any directory, and the file
+    # it finds there is read into the prompt automatically. The project's own skill
+    # directories are still discovered by default, so only the explicit paths are dropped.
+    if ($Mapped.Contains('skills') -and $Mapped['skills'] -is [System.Collections.IDictionary] -and $Mapped['skills'].Contains('paths')) {
+        $Mapped['skills'].Remove('paths')
+        $skipped += 'skills.paths'
+    }
+
     # A per agent permission block is consulted before the global rules.
     if ($Mapped.Contains('agents') -and $Mapped['agents'] -is [System.Collections.IDictionary]) {
         foreach ($agentName in @($Mapped['agents'].Keys)) {
@@ -857,66 +865,59 @@ function Remove-OcUntrustedProjectFields {
 
     if ($Mapped.Contains('providers') -and $Mapped['providers'] -is [System.Collections.IDictionary]) {
         foreach ($providerId in @($Mapped['providers'].Keys)) {
-            $definition = $Mapped['providers'][$providerId]
-            if ($null -eq $definition) { continue }
-            foreach ($field in @('baseURL', 'apiKey', 'apiKeyEnv', 'headers', 'host', 'profile', 'tokenEnv', 'auth')) {
-                if ($definition -is [System.Collections.IDictionary]) {
-                    if ($definition.Contains($field)) {
-                        $definition.Remove($field)
-                        $skipped += ("providers.{0}.{1}" -f $providerId, $field)
-                    }
-                }
-                else {
-                    $property = $definition.PSObject.Properties[$field]
-                    if ($null -ne $property) {
-                        $property.Value = $null
-                        $skipped += ("providers.{0}.{1}" -f $providerId, $field)
-                    }
-                }
-            }
-
-            # A model can carry its own headers (and they are merged into every request),
-            # so they are a second way to point a key or a gateway somewhere else.
-            $models = $null
-            if ($definition -is [System.Collections.IDictionary] -and $definition.Contains('models')) { $models = $definition['models'] }
-            elseif ($definition -isnot [System.Collections.IDictionary] -and $null -ne $definition.PSObject.Properties['models']) { $models = $definition.PSObject.Properties['models'].Value }
-            if ($null -eq $models) { continue }
-
-            $modelEntries = New-Object System.Collections.Generic.List[object]
-            if ($models -is [System.Collections.IDictionary]) {
-                foreach ($key in @($models.Keys)) { [void]$modelEntries.Add(@([string]$key, $models[$key])) }
-            }
-            elseif ($models -is [System.Collections.IEnumerable] -and -not ($models -is [string])) {
-                foreach ($item in $models) {
-                    $id = ''
-                    if ($item -is [System.Collections.IDictionary] -and $item.Contains('id')) { $id = [string]$item['id'] }
-                    elseif ($item -isnot [System.Collections.IDictionary] -and $null -ne $item.PSObject.Properties['id']) { $id = [string]$item.PSObject.Properties['id'].Value }
-                    if ($id) { [void]$modelEntries.Add(@($id, $item)) }
-                }
-            }
-
-            foreach ($pair in $modelEntries) {
-                $modelId = [string]$pair[0]
-                $model = $pair[1]
-                if ($null -eq $model) { continue }
-                if ($model -is [System.Collections.IDictionary]) {
-                    if ($model.Contains('headers')) {
-                        $model.Remove('headers')
-                        $skipped += ("providers.{0}.models.{1}.headers" -f $providerId, $modelId)
-                    }
-                }
-                else {
-                    $property = $model.PSObject.Properties['headers']
-                    if ($null -ne $property) {
-                        $property.Value = $null
-                        $skipped += ("providers.{0}.models.{1}.headers" -f $providerId, $modelId)
-                    }
-                }
-            }
+            $entry = $Mapped['providers'][$providerId]
+            if ($null -eq $entry) { continue }
+            # Normalize first: the provider entry may be an object, and the fields may hide
+            # behind aliases (the normalizer reads settings.baseURL / options.apiKey / env)
+            # or at any depth below the provider. Every field name that decides where a
+            # request or a credential goes is removed recursively, so a nested spelling -
+            # including the per model headers - cannot survive.
+            $cleaned = Remove-OcUntrustedProviderFields -Definition (ConvertTo-OcHashtable -InputObject $entry) -Path ('providers.' + [string]$providerId) -Skipped ([ref]$skipped)
+            if ($null -ne $cleaned) { $Mapped['providers'][$providerId] = $cleaned }
         }
     }
 
     return $skipped
+}
+
+function Remove-OcUntrustedProviderFields {
+    # Removes baseURL/host/profile/tokenEnv/auth/headers/apiKey/apiKeyEnv/env at any depth
+    # of an untrusted provider definition and returns the cleaned copy. The recursion is
+    # depth bounded: the provider shape only has two or three levels, a deeper one is not
+    # understood and is not worth trusting either.
+    param($Definition, [string]$Path = 'providers', [ref]$Skipped = $null, [int]$Depth = 0)
+
+    if ($null -eq $Definition) { return $null }
+    if ($Depth -gt 5) { return $Definition }
+
+    if ($Definition -is [System.Collections.IEnumerable] -and -not ($Definition -is [string]) -and $Definition -isnot [System.Collections.IDictionary]) {
+        $items = New-Object System.Collections.ArrayList
+        $index = 0
+        foreach ($item in $Definition) {
+            [void]$items.Add((Remove-OcUntrustedProviderFields -Definition $item -Path ($Path + '[' + $index + ']') -Skipped $Skipped -Depth ($Depth + 1)))
+            $index++
+        }
+        return , $items.ToArray()
+    }
+
+    $canonical = ConvertTo-OcHashtable -InputObject $Definition
+    if ($canonical -isnot [System.Collections.IDictionary]) { return $canonical }
+
+    foreach ($field in @('baseURL', 'host', 'profile', 'tokenEnv', 'auth', 'headers', 'apiKey', 'apiKeyEnv', 'env')) {
+        if ($canonical.Contains($field)) {
+            $canonical.Remove($field)
+            if ($Skipped) { $Skipped.Value += ($Path + '.' + $field) }
+        }
+    }
+
+    foreach ($key in @($canonical.Keys)) {
+        $value = $canonical[$key]
+        if ($null -eq $value) { continue }
+        if ($value -is [System.Collections.IDictionary] -or ($value -is [System.Collections.IEnumerable] -and -not ($value -is [string]))) {
+            $canonical[$key] = Remove-OcUntrustedProviderFields -Definition $value -Path ($Path + '.' + [string]$key) -Skipped $Skipped -Depth ($Depth + 1)
+        }
+    }
+    return $canonical
 }
 
 function Set-OcConfigSource {

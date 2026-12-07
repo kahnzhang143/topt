@@ -23,14 +23,15 @@ function Get-OcCustomCommands {
     $commands = @{}
     foreach ($root in @(Get-OcCustomCommandRoots)) {
         foreach ($file in @(Get-ChildItem -LiteralPath $root -Filter '*.md' -File -ErrorAction SilentlyContinue)) {
-            try {
-                $info = Read-OcTextFile -Path $file.FullName
-            }
-            catch {
+            # A command file is expanded into the conversation automatically, so the same
+            # rules as instructions and skills apply.
+            $read = Read-OcContextFile -Path $file.FullName -Root $root
+            if (-not $read.Allowed) {
+                Write-OcLogOnce -Key ("command-skipped:" + $file.FullName) -Message ("command file ignored (" + $read.Reason + "): " + $file.FullName)
                 continue
             }
 
-            $parsed = ConvertFrom-OcSkillFrontmatter -Text $info.Text
+            $parsed = ConvertFrom-OcSkillFrontmatter -Text $read.Text
             $name = ''
             if ($parsed.meta['name']) { $name = [string]$parsed.meta['name'] }
             if (-not $name) { $name = $file.BaseName }

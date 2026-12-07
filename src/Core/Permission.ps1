@@ -246,7 +246,21 @@ function Get-OcToolPermissionPlan {
 
     $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $ToolName -Arguments $Arguments)
 
+    # A file argument has more than one name (see Get-OcPathResourceAliases): the raw
+    # spelling, the canonical project relative path and the resolved target of a link. The
+    # tool's own rules are applied to all of them, so a targeted deny cannot be bypassed by
+    # writing the path differently.
+    $aliasResources = @()
+    if ($Arguments -is [System.Collections.IDictionary] -and $Arguments.Contains('path') -and $Arguments['path']) {
+        $allAliases = @(Get-OcPathResourceAliases -Path ([string]$Arguments['path']))
+        # The display resource is already checked below, so it is not repeated here.
+        $aliasResources = @($allAliases | Where-Object { $_ -and [string]$_ -ne $resource })
+    }
+
     $decision = Get-OcPermissionDecision -Action $actionKey -Resource $resource
+    foreach ($alias in $aliasResources) {
+        $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action $actionKey -Resource ([string]$alias))
+    }
     foreach ($sensitiveResource in $sensitiveResources) {
         # The sensitive rules live under the 'sensitive' action: asking for the tool action
         # again would only repeat "read = allow" and never tighten anything.
@@ -257,6 +271,7 @@ function Get-OcToolPermissionPlan {
         action    = $actionKey
         resource  = $resource
         sensitive = $sensitiveResources
+        aliases   = $aliasResources
         decision  = $decision
     }
 }

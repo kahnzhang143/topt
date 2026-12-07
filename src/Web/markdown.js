@@ -293,16 +293,47 @@ export function renderMarkdownIncremental(previous, text) {
   return { headHtml: headHtml, headLength: headLength, tailHtml: tailHtml, html: html };
 }
 
+function extractFencedBlocks(source, codes) {
+  // Pull fenced code blocks out before any escaping. The rules mirror stableBoundary
+  // exactly - an opener has at most three leading spaces, a closing fence may be *longer*
+  // than the opening one (CommonMark) but not shorter, and an unterminated fence runs to
+  // the end of the text - so the incremental renderer and the full render cannot disagree
+  // about where a block ends (the previous regex required a closing fence of exactly the
+  // same length, which swallowed the extra character of a longer closer into the code).
+  const lines = source.split("\n");
+  const kept = [];
+  let i = 0;
+  while (i < lines.length) {
+    const opener = lines[i].match(/^(?: {0,3})(`{3,}|~{3,})[ \t]*(.*)$/);
+    // A backtick info string may not contain a backtick (the "`js" case is not a fence).
+    if (!opener || (opener[1][0] === "`" && opener[2].indexOf("`") >= 0)) {
+      kept.push(lines[i]);
+      i++;
+      continue;
+    }
+    const fence = opener[1];
+    let end = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      const closer = lines[j].match(/^(?: {0,3})(`{3,}|~{3,})[ \t]*$/);
+      if (closer && closer[1][0] === fence[0] && closer[1].length >= fence.length) { end = j; break; }
+    }
+    const last = end >= 0 ? end : lines.length;
+    codes.push({ lang: String(opener[2] || "").trim(), code: lines.slice(i + 1, last).join("\n") });
+    kept.push("\u0000CODE" + (codes.length - 1) + "\u0000");
+    i = end >= 0 ? end + 1 : lines.length;
+  }
+  return kept.join("\n");
+}
+
 export function renderMarkdown(text) {
-  const source = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+  // NUL is the marker character of the code placeholders, so it is removed from the input:
+  // model text must not be able to forge a placeholder (that used to make the renderer
+  // index an undefined block and throw).
+  const source = String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
   const codes = [];
 
   // 1. Pull fenced code blocks out before any escaping.
-  let working = source.replace(/^(?: {0,3})(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)\n?[ \t]*\1[ \t]*$/gm,
-    function (match, fence, lang, code) {
-      codes.push({ lang: String(lang || "").trim(), code: code });
-      return "\u0000CODE" + (codes.length - 1) + "\u0000";
-    });
+  let working = extractFencedBlocks(source, codes);
 
   // 2. Escape everything else so raw HTML cannot leak through.
   working = escapeHtml(working);
@@ -325,6 +356,13 @@ export function renderMarkdown(text) {
     if (codeMarker) {
       flushParagraph();
       const block = codes[Number(codeMarker[1])];
+      if (!block) {
+        // Not a real placeholder (it cannot be forged any more, but the renderer must not
+        // throw if one arrives anyway): show the line as text.
+        out.push("<p>" + renderInline(line) + "</p>");
+        i++;
+        continue;
+      }
       out.push(codeBlockHtml(block.lang, block.code));
       i++;
       continue;
