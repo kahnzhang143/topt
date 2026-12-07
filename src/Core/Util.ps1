@@ -455,6 +455,61 @@ function Get-OcStringHash {
     return $hash.Substring(0, $Length)
 }
 
+function Invoke-OcFileTransaction {
+    # Runs $Action while holding a lock for $Path: an in-process monitor, so two runspaces
+    # of the same process cannot interleave a read-modify-write, plus (on Windows) a named
+    # mutex so two topt processes on the same machine cannot either. The action is expected
+    # to write through Write-OcTextFileAtomic. A lock that cannot be created (a platform
+    # without named mutexes) degrades to in-process locking rather than failing.
+    param([string]$Path, [scriptblock]$Action)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return (& $Action) }
+    $key = [System.IO.Path]::GetFullPath($Path).ToLowerInvariant()
+
+    if (-not $script:OcFileLocks) { $script:OcFileLocks = [hashtable]::Synchronized(@{}) }
+    $monitor = $script:OcFileLocks[$key]
+    if ($null -eq $monitor) {
+        $monitor = New-Object object
+        $script:OcFileLocks[$key] = $monitor
+    }
+
+    $mutex = $null
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, ('Local\topt-lock-' + (Get-OcStringHash -Text $key -Length 24)))
+    }
+    catch { $mutex = $null }
+
+    $monitorTaken = $false
+    $mutexTaken = $false
+    try {
+        [System.Threading.Monitor]::Enter($monitor)
+        $monitorTaken = $true
+        if ($mutex) {
+            try { $mutexTaken = $mutex.WaitOne(30000) } catch { $mutexTaken = $false }
+            if (-not $mutexTaken) { throw "Timed out waiting for the lock on $Path." }
+        }
+        return (& $Action)
+    }
+    finally {
+        if ($mutex -and $mutexTaken) { try { $mutex.ReleaseMutex() } catch { } }
+        if ($monitorTaken) { [System.Threading.Monitor]::Exit($monitor) }
+        if ($mutex) { try { $mutex.Dispose() } catch { } }
+    }
+}
+
+function Backup-OcCorruptFile {
+    # Preserves a file that could not be parsed, so a later save cannot silently overwrite
+    # it and the corrupt content stays available for inspection.
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        $target = $Path + '.corrupt-' + (Get-Date).ToString('yyyyMMddHHmmssfff')
+        Copy-Item -LiteralPath $Path -Destination $target -Force -ErrorAction Stop
+        Write-OcLog -Level 'WARN' -Message "unreadable JSON preserved at $target"
+    }
+    catch { }
+}
+
 function Get-OcProjectHash {
     param([string]$Path)
     $normalized = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/').ToLowerInvariant()

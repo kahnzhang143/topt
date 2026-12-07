@@ -2136,6 +2136,63 @@ Run-Test 'memory: save, search, get and forget' {
     Assert-Match 'Forgot' ([string]$forget)
 }
 
+Run-Test 'config: concurrent field updates are merged, not overwritten' {
+    # F11: Save-OcUserConfig was a bare read-modify-write; the web UI fires several
+    # field updates at once, so two of them read the same snapshot and overwrote each
+    # other. The read-modify-write is now a locked transaction.
+    $project = New-OcTestProject 'config-concurrent-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $cfgPath = Get-OcUserConfigPath
+    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
+    $runspaces = @()
+    foreach ($field in @('model', 'agent')) {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param($ModuleRoot, $Field)
+            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+            Save-OcUserConfig -Patch @{ $Field = "v-$Field" } | Out-Null
+        }).AddArgument($script:ModuleRoot).AddArgument($field)
+        $runspaces += @{ ps = $ps; handle = $ps.BeginInvoke() }
+    }
+    foreach ($r in $runspaces) {
+        try { $r.ps.EndInvoke($r.handle) } catch { }
+        $r.ps.Dispose()
+    }
+    $cfg = Read-OcJsonFile -Path $cfgPath
+    Assert-Equal 'v-model' ([string]$cfg.model) 'both concurrent updates survive'
+    Assert-Equal 'v-agent' ([string]$cfg.agent) 'both concurrent updates survive'
+}
+
+Run-Test 'memory: concurrent adds and a corrupt store are safe' {
+    # F11: the memory store used a fixed ".tmp" and every add read-modify-wrote without a
+    # lock, so concurrent adds lost entries; a corrupt store was read as empty and the next
+    # save destroyed it.
+    $project = New-OcTestProject 'memory-concurrent-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $store = Get-OcMemoryStorePath -Scope 'global'
+    Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
+    $runspaces = @()
+    for ($index = 0; $index -lt 5; $index++) {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param($ModuleRoot, $Index)
+            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+            Add-OcMemory -Title "t$Index" -Content "content $Index" -Scope global | Out-Null
+        }).AddArgument($script:ModuleRoot).AddArgument($index)
+        $runspaces += @{ ps = $ps; handle = $ps.BeginInvoke() }
+    }
+    foreach ($r in $runspaces) {
+        try { $r.ps.EndInvoke($r.handle) } catch { }
+        $r.ps.Dispose()
+    }
+    Assert-Equal 5 @(Read-OcMemoryStore -Scope 'global').Count 'no concurrent add is lost'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath (Split-Path $store) -Filter '*topt-*.tmp*' -Force -ErrorAction SilentlyContinue).Count 'no temp file is left behind'
+    [System.IO.File]::WriteAllText($store, '{ not json ', (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Equal 0 @(Read-OcMemoryStore -Scope 'global').Count 'a corrupt store reads as empty'
+    Assert-True (@(Get-ChildItem -LiteralPath (Split-Path $store) -Filter '*corrupt*' -ErrorAction SilentlyContinue).Count -ge 1) 'the corrupt store is preserved as a backup'
+    Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
+}
+
 Run-Test 'skill: discovery, frontmatter and load' {
     $project = New-OcTestProject 'skill-project'
     $skillDir = Join-Path $project '.opencode\skills\demo'
@@ -5404,6 +5461,26 @@ Run-Test 'agent: -Json emits JSONL events' {
         Assert-Equal 'error' ([string](Get-OcTurnStatus).status) 'a setup failure records error, not running'
     }
 
+    Run-Test 'agent: the truncation fallback uses the persisted summary type' {
+        # F14: the fallback wrote a plain "[Earlier conversation was truncated ...]" system
+        # message, but the next turn restores only <conversation_summary> messages, so its
+        # facts vanished. The fallback now uses the same persisted type.
+        $project = New-OcMockProject 'compaction-fallback-project'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        for ($index = 0; $index -lt 20; $index++) {
+            Add-OcSessionMessage -Message @{ role = 'user'; content = "question $index" } | Out-Null
+            Add-OcSessionMessage -Message @{ role = 'assistant'; content = "answer $index" } | Out-Null
+        }
+        # Force the summary call to fail so the fallback branch runs.
+        function Invoke-OcChat { throw 'injected summary failure' }
+        $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+        $compacted = @(Invoke-OcCompaction -Messages (Get-OcSession).messages -Model $model -Force)
+        $summary = @($compacted | Where-Object { $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>' })
+        Assert-True ($summary.Count -ge 1) 'the truncation fallback keeps the persisted summary type'
+        Assert-Match 'truncated' ([string]$summary[0].content)
+    }
+
     Run-Test 'http: a provider error keeps its status code and its original exception' {
         $provider = Normalize-OcProvider -Id 'mock' -Raw @{
             type = 'openai'
@@ -5751,6 +5828,30 @@ Run-Test 'agent: -Json emits JSONL events' {
         Clear-OcWebWaitingPermissions -State $state
         Assert-Equal 'answered' ([string]$state.Permissions['p-b'].status) 'an unrestricted cleanup denies it'
         Assert-True ($null -eq $state.Permission) 'an unrestricted cleanup clears the pointer'
+    }
+
+    Run-Test 'web: a session change is refused while a turn runs' {
+        # F09: new/open/rename/delete/rewind/model/compact/undo mutate the session with no
+        # coordination, so a running turn's next save overwrote the change, revived a
+        # deleted session or rewound underneath it. They now go through one coordinator.
+        $state = @{ Busy = $false; BusyLock = New-Object object; SessionVersion = 0 }
+        $ran = @{ value = $false }
+        $result = Invoke-OcWebSessionChange -State $state -Action ({ $ran.value = $true; @{ id = 'x' } }.GetNewClosure())
+        Assert-True ([bool]$result.ok) 'an idle session change runs'
+        Assert-Equal 1 ([int]$state.SessionVersion) 'the version is bumped'
+        Assert-Equal 'x' ([string]$result.payload.id) 'the action payload is returned'
+        $state.Busy = $true
+        $ran2 = @{ value = $false }
+        $blocked = Invoke-OcWebSessionChange -State $state -Action ({ $ran2.value = $true; @{ id = 'y' } }.GetNewClosure())
+        Assert-False ([bool]$blocked.ok) 'a session change under a running turn is refused'
+        Assert-Equal 409 ([int]$blocked.statusCode)
+        Assert-False ([bool]$ran2.value) 'the refused action did not run'
+        $state.Busy = $false
+        $stale = Invoke-OcWebSessionChange -State $state -Version 0 -Action ({ @{ id = 'z' } }.GetNewClosure())
+        Assert-False ([bool]$stale.ok) 'a stale version is refused'
+        Assert-Equal 409 ([int]$stale.statusCode)
+        $fresh = Invoke-OcWebSessionChange -State $state -Version 1 -Action ({ @{ id = 'z' } }.GetNewClosure())
+        Assert-True ([bool]$fresh.ok) 'a current version is accepted'
     }
 
     Run-Test 'permission: a non-file resource is not authorized by its path argument' {

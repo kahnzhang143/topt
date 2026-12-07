@@ -72,9 +72,9 @@ function Save-OcSession {
         $script:Session.permissionAlways = $script:PermissionAlways
     }
     $json = ConvertTo-OcJson -InputObject $script:Session -Pretty
-    $temporary = $script:SessionPath + '.tmp'
-    Write-OcTextFile -Path $temporary -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
-    Move-Item -LiteralPath $temporary -Destination $script:SessionPath -Force
+    # A unique temp + replace: two writers cannot fight over the same fixed ".tmp" name, and
+    # a failed write cannot leave a half-written session.
+    Write-OcTextFileAtomic -Path $script:SessionPath -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
 }
 
 function Get-OcSessionList {

@@ -25,16 +25,12 @@ function Get-OcMcpDiagnostics {
     }
 
     try {
-        if ($Server.StdErrTask -and $Server.StdErrTask.IsCompleted) {
-            $text = [string]$Server.StdErrTask.GetAwaiter().GetResult()
-            if ($text) {
-                $oneLine = ($text -replace '\s+', ' ').Trim()
-                if ($oneLine.Length -gt 400) { $oneLine = $oneLine.Substring(0, 400) + '...' }
-                $parts += "stderr: $oneLine"
-            }
-        }
-        elseif ($Server.StdErrTask) {
-            $parts += 'stderr: no output'
+        $stderrText = ''
+        if ($Server.StdErrState) { $stderrText = [string]$Server.StdErrState.Text }
+        if ($stderrText) {
+            $oneLine = ($stderrText -replace '\s+', ' ').Trim()
+            if ($oneLine.Length -gt 400) { $oneLine = $oneLine.Substring(0, 400) + '...' }
+            $parts += "stderr: $oneLine"
         }
     }
     catch {
@@ -422,9 +418,29 @@ function Start-OcMcpServer {
         Tools     = @()
     }
 
-    # Keep draining stderr. A redirected but unread pipe fills up (4 KB) and then
-    # blocks the server, which hangs the first request. Many MCP servers log there.
-    try { $server.StdErrTask = $process.StandardError.ReadToEndAsync() } catch { }
+    # Keep draining stderr, but bounded. A redirected but unread pipe fills up (4 KB) and
+    # then blocks the server, which hangs the first request; ReadToEndAsync kept the whole
+    # stderr in memory, so a chatty server grew without bound. A small runspace drains it
+    # into a capped buffer (the last ~8 KB is what diagnostics needs).
+    try {
+        $stdErrState = [hashtable]::Synchronized(@{ Text = '' })
+        $server.StdErrState = $stdErrState
+        $drain = [powershell]::Create()
+        [void]$drain.AddScript({
+            param($Reader, $Sink)
+            while ($true) {
+                $line = $null
+                try { $line = $Reader.ReadLine() } catch { break }
+                if ($null -eq $line) { break }
+                $text = [string]$Sink.Text + $line + "`n"
+                if ($text.Length -gt 8192) { $text = $text.Substring($text.Length - 8192) }
+                $Sink.Text = $text
+            }
+        }).AddArgument($process.StandardError).AddArgument($stdErrState)
+        $server.StdErrDrain = $drain
+        try { [void]$drain.BeginInvoke() } catch { }
+    }
+    catch { }
 
     try {
         $initialize = Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{
@@ -535,6 +551,7 @@ function Stop-OcMcpServer {
         catch { }
         try { $server.Process.Dispose() } catch { }
     }
+    if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
     $script:McpServers.Remove($Name)
 }
 

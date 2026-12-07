@@ -1199,14 +1199,19 @@ function Save-OcUserConfig {
     param($Patch)
 
     $path = Get-OcUserConfigPath
-    $existing = @{}
-    if (Test-Path -LiteralPath $path) {
-        $existing = Read-OcJsonFile -Path $path
-        if ($null -eq $existing) { $existing = @{} }
+    # Read-modify-write under a lock: the web UI fires several field updates at once, and
+    # two of them reading the same snapshot would overwrite each other's change. The write
+    # itself is atomic, so a failure cannot leave a half-written config.
+    Invoke-OcFileTransaction -Path $path -Action {
+        $existing = @{}
+        if (Test-Path -LiteralPath $path) {
+            $existing = Read-OcJsonFile -Path $path
+            if ($null -eq $existing) { $existing = @{} }
+        }
+        $merged = Merge-OcConfig -Base $existing -Overlay $Patch
+        $json = ConvertTo-OcJson -InputObject $merged -Pretty
+        Write-OcTextFileAtomic -Path $path -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
     }
-    $merged = Merge-OcConfig -Base $existing -Overlay $Patch
-    $json = ConvertTo-OcJson -InputObject $merged -Pretty
-    Write-OcTextFile -Path $path -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
     return $path
 }
 

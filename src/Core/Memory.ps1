@@ -26,6 +26,9 @@ function Read-OcMemoryStore {
         $data = Read-OcJsonFile -Path $path
     }
     catch {
+        # The store could not be parsed: preserve it instead of reading it as empty, so a
+        # later save cannot silently destroy the user's memories.
+        Backup-OcCorruptFile -Path $path
         return @()
     }
     if ($null -eq $data) { return @() }
@@ -56,9 +59,8 @@ function Save-OcMemoryStore {
         items     = @($Items)
     }
     $json = ConvertTo-OcJson -InputObject $payload -Pretty
-    $temporary = $path + '.tmp'
-    Write-OcTextFile -Path $temporary -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
-    Move-Item -LiteralPath $temporary -Destination $path -Force
+    # A unique temp + replace: two writers cannot fight over a fixed ".tmp" name.
+    Write-OcTextFileAtomic -Path $path -Text ($json + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
     $script:MemoryCache[$Scope] = @($Items)
 }
 
@@ -196,27 +198,36 @@ function Add-OcMemory {
         lastUsedAt = $null
     }
 
-    $items += $entry
-    if ($items.Count -gt 500) {
-        $items = @($items | Sort-Object updatedAt -Descending | Select-Object -First 500)
-    }
-    Save-OcMemoryStore -Scope $Scope -Items $items
+    # Read-modify-write under the store lock: two concurrent adds (two runspaces, or two
+    # topt processes) must not both read the same snapshot and overwrite each other's entry.
+    $path = Get-OcMemoryStorePath -Scope $Scope
+    Invoke-OcFileTransaction -Path $path -Action {
+        $items = @(Read-OcMemoryStore -Scope $Scope)
+        $items += $entry
+        if ($items.Count -gt 500) {
+            $items = @($items | Sort-Object updatedAt -Descending | Select-Object -First 500)
+        }
+        Save-OcMemoryStore -Scope $Scope -Items $items
+    } | Out-Null
     return $entry
 }
 
 function Update-OcMemoryUse {
     param([string]$Id, [string]$Scope)
 
-    $items = @(Read-OcMemoryStore -Scope $Scope)
-    $changed = $false
-    foreach ($item in $items) {
-        if ($item.id -eq $Id) {
-            $item.useCount = [int]$item.useCount + 1
-            $item.lastUsedAt = Get-OcNowIso
-            $changed = $true
+    $path = Get-OcMemoryStorePath -Scope $Scope
+    Invoke-OcFileTransaction -Path $path -Action {
+        $items = @(Read-OcMemoryStore -Scope $Scope)
+        $changed = $false
+        foreach ($item in $items) {
+            if ($item.id -eq $Id) {
+                $item.useCount = [int]$item.useCount + 1
+                $item.lastUsedAt = Get-OcNowIso
+                $changed = $true
+            }
         }
-    }
-    if ($changed) { Save-OcMemoryStore -Scope $Scope -Items $items }
+        if ($changed) { Save-OcMemoryStore -Scope $Scope -Items $items }
+    } | Out-Null
 }
 
 function Invoke-OcMemoryAction {

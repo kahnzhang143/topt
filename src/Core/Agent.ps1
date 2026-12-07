@@ -900,9 +900,23 @@ function Invoke-OcCompaction {
     # is rejected by the Anthropic Messages API ("first message must use the user
     # role"), because the system messages travel in a separate field there.
     while ($cut -gt 0 -and ([string]$nonSystem[$cut].role) -ne 'user') { $cut-- }
-    if ($cut -le 0) { return $working }
+    if ($cut -le 0) {
+        # A single turn that cannot be cut at a user boundary: if it already exceeds the
+        # model window, say so instead of sending an oversized request (or looping).
+        if ($afterShrinkTokens -gt $limit) {
+            throw "This conversation is one turn that cannot be compacted: about $afterShrinkTokens tokens exceed the model's $limit-token context. Start a new session, or use a model with a larger context window."
+        }
+        return $working
+    }
     $older = @($nonSystem[0..($cut - 1)])
     $recent = @($nonSystem[$cut..($nonSystem.Count - 1)])
+
+    # The prior summary is an input to the new one: facts that only exist in the old summary
+    # would otherwise be dropped on the second compaction.
+    $priorSummary = ''
+    foreach ($message in $systemMessages) {
+        if ([string]$message.content -match '^<conversation_summary>') { $priorSummary = [string]$message.content; break }
+    }
 
     $summaryInput = New-Object System.Text.StringBuilder
     foreach ($message in $older) {
@@ -935,6 +949,7 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
 '@
         $summaryContent = $summaryInput.ToString()
         if ($facts) { $summaryContent = "<known_facts>`n$facts`n</known_facts>`n`n" + $summaryContent }
+        if ($priorSummary) { $summaryContent = "<previous_summary>`n$priorSummary`n</previous_summary>`n`n" + $summaryContent }
         $summaryMessages = @(
             @{ role = 'system'; content = $summarySystem },
             @{ role = 'user'; content = $summaryContent }
@@ -973,7 +988,9 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
 
     $fallback = New-Object System.Collections.Generic.List[object]
     foreach ($message in $systemMessages) { [void]$fallback.Add($message) }
-    $truncatedBody = '[Earlier conversation was truncated to fit the context window.]'
+    # Same persisted type as a real summary: the next turn restores <conversation_summary>
+    # system messages, so a fallback truncation uses it too, or its facts vanish next turn.
+    $truncatedBody = "<conversation_summary>`n[Earlier conversation was truncated to fit the context window. Details remain in the session export.]`n</conversation_summary>"
     if ($facts) { $truncatedBody += "`n`n<session_facts>`n$facts`n</session_facts>" }
     [void]$fallback.Add(@{ role = 'system'; content = $truncatedBody })
     foreach ($message in $recent) { [void]$fallback.Add($message) }

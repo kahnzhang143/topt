@@ -282,3 +282,18 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 **本轮测试**：新增 7 个 PowerShell 用例（上表各条 + 无完成标志的不完整流，另含「同一 HTTP 传输在错 id 之后仍可用」）。合计 **190 PowerShell**（5.1 与 7）+ **28 前端**。
 
 **仍未修（第二批／第三批）**：F09（会话串行化 + 版本）、F11（持久化事务）、F14（摘要链/预算）、F17（分层资源预算）为第二批；F23（审批卡重建）、R01–R07（平台故障注入）为第三批。
+
+## 第十六轮迭代（2026-12-07）
+
+延期台账的**第二批**：架构层（F09 / F11 / F14 / F17）。
+
+| ID | 内容 |
+|---|---|
+| F11 | **持久化缺跨 runspace/进程事务**：`Save-OcUserConfig` 读-改-写无锁；`Save-OcMemoryStore`/`Save-OcSession` 用固定 `path.tmp` + `Move-Item`；`Add-OcMemory` 读改写会丢条目；损坏 JSON 被当空库读取。现在新增 `Invoke-OcFileTransaction`（进程内 monitor + Windows 命名 mutex，按规范化路径加锁），配置与记忆的读-改-写都在锁内完成；三处写入改用 `Write-OcTextFileAtomic`（唯一临时文件 + 原子替换）；记忆库解析失败先备份为 `*.corrupt-<时间戳>` 再返回空。用例：6 个 runspace 并发加记忆一条不少、并发改两个配置字段都保留、损坏库被备份而非覆盖、无残留 `.tmp` |
+| F09 | **运行中可改/删/回退当前会话**：`/api/session/new`、`open`、`delete`、`rename`、`rewind`、`/api/model`、`/api/agent` 与 compact/undo 各自直接改数据，没有协调器也没有版本。现在统一走 `Invoke-OcWebSessionChange`：在 `State.BusyLock` 下检查「是否有回合在跑」与会话版本，运行中一律 409；改动在锁内执行并递增 `sessionVersion`（`/api/state` 暴露，请求可带 `version`，过期 409）；rename 改为锁内**重读 + 原子上写标题**，不再回写整个旧快照。用例：运行中拒绝且动作不执行、过期版本拒绝、当前版本通过 |
+| F14 | **重复压缩丢旧摘要 / fallback 事实消失 / 超大单回合无预算**：新摘要输入现在带 `<previous_summary>`（旧摘要作为新摘要的输入）；fallback 改用 `<conversation_summary>`（与真实摘要同型，下一回合才会被恢复，不再消失）；单回合无法在 user 边界切且已超过模型窗口时抛出明确预算错误，不再静默发超限请求。用例：注入摘要调用失败 → fallback 仍是 `<conversation_summary>` 型 |
+| F17 | **资源上限缺分层预算**：Web 请求体改为**分块 + 字符上限（4M）+ 读取 deadline**，超限返回 413；每客户端 SSE 队列积压超过 8192 就丢弃事件（浏览器连接后会重取状态与历史）；MCP stderr 由无界的 `ReadToEndAsync` 改为后台 runspace 排空进 **8KB 上限**的环形缓冲（服务器停止时释放该 runspace）。这一项以读取路径本身为主，未单独加断言，相关既有 Web/MCP 用例保持通过 |
+
+**本轮测试**：新增 4 个 PowerShell 用例（并发配置合并、并发记忆 + 损坏库隔离、会话变更协调与版本、fallback 摘要类型）。合计 **194 PowerShell**（5.1 与 7）+ **28 前端**。
+
+**仍未修（第三批）**：F23（刷新时审批卡与历史重建竞态）、R01–R07（导出/undo TOCTOU、安装枚举与 Junction、取消传播、原子替换故障矩阵、企业 profile、schema 诊断、前端断线恢复——需真机故障注入）。

@@ -30,11 +30,33 @@ function Send-OcWebJson {
 }
 
 function Read-OcWebJsonBody {
-    param($Context)
+    # Bounded read: the body is decoded in chunks with a character budget and a deadline, so
+    # a huge or stalled body cannot allocate without limit or block the worker forever. The
+    # StreamReader decodes UTF-8 across chunk boundaries correctly.
+    param($Context, [int]$MaxChars = 4194304, [int]$TimeoutSeconds = 30)
 
     $reader = New-Object System.IO.StreamReader($Context.Request.InputStream, [System.Text.Encoding]::UTF8)
+    $body = $null
     try {
-        $body = $reader.ReadToEnd()
+        $buffer = New-Object char[] 65536
+        $builder = New-Object System.Text.StringBuilder
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ($true) {
+            $readTask = $reader.ReadAsync($buffer, 0, $buffer.Length)
+            $remaining = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalMilliseconds)
+            if (-not $readTask.Wait($remaining)) {
+                Write-OcLog -Level 'WARN' -Message 'web: request body read timed out'
+                return @{ __error = 'request body read timed out' }
+            }
+            $read = $readTask.GetAwaiter().GetResult()
+            if ($read -le 0) { break }
+            if ($builder.Length + $read -gt $MaxChars) {
+                Write-OcLog -Level 'WARN' -Message 'web: request body exceeded the size limit'
+                return @{ __error = 'request body too large' }
+            }
+            [void]$builder.Append($buffer, 0, $read)
+        }
+        $body = $builder.ToString()
     }
     finally {
         $reader.Dispose()
@@ -241,7 +263,11 @@ function Publish-OcWebEvent {
     foreach ($clientId in @($clients.Keys)) {
         $queue = $null
         if ($clients.TryGetValue($clientId, [ref]$queue) -and $null -ne $queue) {
-            try { $queue.Enqueue($Event) } catch { }
+            # A slow client must not make the queue grow without bound: drop the event once
+            # the backlog is large (the browser refetches state/history when it catches up).
+            try {
+                if ($queue.Count -lt 8192) { $queue.Enqueue($Event) }
+            } catch { }
         }
     }
 }
@@ -454,6 +480,9 @@ function Get-OcWebState {
         # The turn id: a page that reloads mid-turn has to keep pinning Stop to the turn
         # that is actually running.
         turnId       = [string]$State.TurnId
+        # Session mutation version: a client echoes it back on a session change so a stale
+        # request (the session already changed under it) is refused.
+        sessionVersion = [int]$State.SessionVersion
         question     = $State.Question
         permission   = $State.Permission
         tools        = @(Get-OcToolNames).Count
@@ -997,6 +1026,46 @@ function New-OcWebPermissionHandler {
     }.GetNewClosure()
 }
 
+function Invoke-OcWebSessionChange {
+    # One place that serializes session changes (new/open/rename/delete/rewind/model/agent
+    # and the compact/undo commands) and refuses them while a turn runs. Without it the
+    # turn's next save overwrites the change, a deleted session is revived by the next
+    # turn save, and a rewind lands underneath the running turn. The check and the change
+    # run under State.BusyLock, the same lock the chat start uses, so a turn cannot slip in
+    # between them. $Action does the work and returns the payload. A version, when the
+    # caller supplies one, rejects a request whose session already moved on.
+    param($State, [int]$Version = -1, [scriptblock]$Action)
+
+    if ($null -eq $State) { return @{ ok = $false; statusCode = 400; error = 'no state' } }
+
+    $lockObject = $State.BusyLock
+    $lockTaken = $false
+    if ($null -ne $lockObject) {
+        $attempts = 0
+        while ($attempts -lt 50) {
+            [System.Threading.Monitor]::TryEnter($lockObject, 0, [ref]$lockTaken) | Out-Null
+            if ($lockTaken) { break }
+            $attempts++
+            Start-Sleep -Milliseconds 10
+        }
+        if (-not $lockTaken) { return @{ ok = $false; statusCode = 409; error = 'the server is busy starting a turn; retry' } }
+    }
+    try {
+        if ($State.Busy) {
+            return @{ ok = $false; statusCode = 409; error = 'a turn is running; cancel or wait before changing the session' }
+        }
+        if ($Version -ge 0 -and [int]$State.SessionVersion -ne $Version) {
+            return @{ ok = $false; statusCode = 409; error = 'the session changed; reload and retry' }
+        }
+        $payload = & $Action
+        $State.SessionVersion = [int]$State.SessionVersion + 1
+        return @{ ok = $true; statusCode = 200; payload = $payload }
+    }
+    finally {
+        if ($lockTaken) { [System.Threading.Monitor]::Exit($lockObject) }
+    }
+}
+
 function Invoke-OcWebCancelTurn {
     # Cancel one turn, and only that turn. The work is a function (not inline in the HTTP
     # handler) because the interleaving is the whole point: stopping a turn lets its finally
@@ -1333,6 +1402,24 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'name is required' } -StatusCode 400
             return
         }
+        # Commands that change the session (compact/undo) pass through the same coordinator
+        # as the session endpoints: they must not run under a running turn.
+        $mutating = (([string]$name).Trim().TrimStart('/').ToLowerInvariant() -in @('compact', 'undo'))
+        if ($mutating) {
+            $version = -1
+            if ($null -ne $body.version) { $version = [int]$body.version }
+            $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+                Invoke-OcWebCommand -State $State -Name $name -Arguments $arguments
+            }
+            if (-not $change.ok) {
+                Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode)
+                return
+            }
+            $result = $change.payload
+            if (-not $result.ok) { Send-OcWebJson -Context $Context -Object $result -StatusCode 400 }
+            else { Send-OcWebJson -Context $Context -Object $result }
+            return
+        }
         try {
             $result = Invoke-OcWebCommand -State $State -Name $name -Arguments $arguments
             if (-not $result.ok) {
@@ -1384,6 +1471,10 @@ function Invoke-OcWebRequest {
             }
 
             $body = Read-OcWebJsonBody -Context $Context
+            if ($body.__error) {
+                Send-OcWebJson -Context $Context -Object @{ error = [string]$body.__error } -StatusCode 413
+                return
+            }
             $text = [string]$body.text
 
             $attachments = @()
@@ -1507,13 +1598,20 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/new') {
-        $session = New-OcSession -ProjectRoot (Get-OcProjectRoot) -Model $script:Config.model -Agent $script:CurrentAgent
-        $sessionPath = Get-OcSessionPath -ProjectRoot (Get-OcProjectRoot) -Id $session.id
-        Set-OcSession -Session $session -Path $sessionPath
-        Save-OcSession
-        $State.SessionId = $session.id
-        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; id = $session.id }
+        $body = Read-OcWebJsonBody -Context $Context
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
+        $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+            $session = New-OcSession -ProjectRoot (Get-OcProjectRoot) -Model $script:Config.model -Agent $script:CurrentAgent
+            $sessionPath = Get-OcSessionPath -ProjectRoot (Get-OcProjectRoot) -Id $session.id
+            Set-OcSession -Session $session -Path $sessionPath
+            Save-OcSession
+            $State.SessionId = $session.id
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+            @{ id = $session.id }
+        }
+        if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; id = [string]$change.payload.id }
         return
     }
 
@@ -1524,20 +1622,33 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
             return
         }
-        $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
-        $session = Open-OcSessionFile -Path $file
-        $State.SessionId = $session.id
-        $State.AgentName = $session.agent
-
-        Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
+        $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+            $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
+            $session = Open-OcSessionFile -Path $file
+            $State.SessionId = $session.id
+            $State.AgentName = $session.agent
+            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+            @{
+                id    = $session.id
+                title = $session.title
+                model = $session.model
+                agent = $session.agent
+                turns = @(Get-OcWebTurns -Session $session)
+                usage = @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite }
+            }
+        }
+        if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+        $payload = $change.payload
         Send-OcWebJson -Context $Context -Object @{
             ok    = $true
-            id    = $session.id
-            title = $session.title
-            model = $session.model
-            agent = $session.agent
-            turns = @(Get-OcWebTurns -Session $session)
-            usage = @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite }
+            id    = [string]$payload.id
+            title = [string]$payload.title
+            model = [string]$payload.model
+            agent = [string]$payload.agent
+            turns = $payload.turns
+            usage = $payload.usage
         }
         return
     }
@@ -1572,15 +1683,23 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
             return
         }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
         try {
-            $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
-            $data = Read-OcJsonFile -Path $file
-            $data.title = $title
-            $data.updatedAt = Get-OcNowIso
-            Write-OcTextFile -Path $file -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
-            if ($script:Session -and ([string]$script:Session.id).StartsWith($id)) { $script:Session.title = $title }
-            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
-            Send-OcWebJson -Context $Context -Object @{ ok = $true; id = [string]$data.id; title = $title }
+            $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+                # Re-read inside the lock and update the title atomically: never save a whole
+                # stale snapshot over the session a running turn has been writing.
+                $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
+                $data = Read-OcJsonFile -Path $file
+                $data.title = $title
+                $data.updatedAt = Get-OcNowIso
+                Write-OcTextFileAtomic -Path $file -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+                if ($script:Session -and ([string]$script:Session.id).StartsWith($id)) { $script:Session.title = $title }
+                Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+                @{ id = [string]$data.id; title = $title }
+            }
+            if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; id = [string]$change.payload.id; title = [string]$change.payload.title }
         }
         catch {
             Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
@@ -1595,18 +1714,24 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
             return
         }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
         try {
-            $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
-            $wasCurrent = ($script:Session -and ([string]$script:Session.id).StartsWith($id))
-            Remove-Item -LiteralPath $file -Force
-            if ($wasCurrent) {
-                $session = New-OcSession -ProjectRoot (Get-OcProjectRoot) -Model $script:Config.model -Agent $script:CurrentAgent
-                $sessionPath = Get-OcSessionPath -ProjectRoot (Get-OcProjectRoot) -Id $session.id
-                Set-OcSession -Session $session -Path $sessionPath
-                Save-OcSession
-                $State.SessionId = $session.id
+            $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+                $file = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $id
+                $wasCurrent = ($script:Session -and ([string]$script:Session.id).StartsWith($id))
+                Remove-Item -LiteralPath $file -Force
+                if ($wasCurrent) {
+                    $session = New-OcSession -ProjectRoot (Get-OcProjectRoot) -Model $script:Config.model -Agent $script:CurrentAgent
+                    $sessionPath = Get-OcSessionPath -ProjectRoot (Get-OcProjectRoot) -Id $session.id
+                    Set-OcSession -Session $session -Path $sessionPath
+                    Save-OcSession
+                    $State.SessionId = $session.id
+                }
+                Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+                @{}
             }
-            Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
+            if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
             Send-OcWebJson -Context $Context -Object @{ ok = $true }
         }
         catch {
@@ -1619,27 +1744,34 @@ function Invoke-OcWebRequest {
         $body = Read-OcWebJsonBody -Context $Context
         $keep = [int]$body.keepUserTurns
         if ($keep -lt 0) { $keep = 0 }
-        $session = $script:Session
-        if (-not $session) {
+        if (-not $script:Session) {
             Send-OcWebJson -Context $Context -Object @{ error = 'no session' } -StatusCode 400
             return
         }
-        $messages = @($session.messages)
-        $userIndexes = @()
-        for ($index = 0; $index -lt $messages.Count; $index++) {
-            if ([string]$messages[$index].role -eq 'user') { $userIndexes += $index }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
+        $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+            $session = $script:Session
+            $messages = @($session.messages)
+            $userIndexes = @()
+            for ($index = 0; $index -lt $messages.Count; $index++) {
+                if ([string]$messages[$index].role -eq 'user') { $userIndexes += $index }
+            }
+            $removedText = ''
+            if ($keep -lt $userIndexes.Count) {
+                $cut = $userIndexes[$keep]
+                $removed = $messages[$cut]
+                $removedText = [string]$removed.display
+                if (-not $removedText) { $removedText = [string]$removed.content }
+                if ($cut -le 0) { $session.messages = @() }
+                else { $session.messages = @($messages[0..($cut - 1)]) }
+                Save-OcSession
+            }
+            @{ removed = $removedText; remaining = @($session.messages).Count }
         }
-        $removedText = ''
-        if ($keep -lt $userIndexes.Count) {
-            $cut = $userIndexes[$keep]
-            $removed = $messages[$cut]
-            $removedText = [string]$removed.display
-            if (-not $removedText) { $removedText = [string]$removed.content }
-            if ($cut -le 0) { $session.messages = @() }
-            else { $session.messages = @($messages[0..($cut - 1)]) }
-            Save-OcSession
-        }
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; removed = $removedText; remaining = @($session.messages).Count }
+        if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+        $payload = $change.payload
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; removed = [string]$payload.removed; remaining = [int]$payload.remaining }
         return
     }
 
@@ -1687,15 +1819,21 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'model is required' } -StatusCode 400
             return
         }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
         try {
-            $model = Resolve-OcModel -Reference $reference
-            $script:Config.model = $model.display
-            [void](Save-OcUserConfig -Patch @{ model = $model.display })
-            if ($script:Session) {
-                $script:Session.model = $model.display
-                Save-OcSession
+            $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+                $model = Resolve-OcModel -Reference $reference
+                $script:Config.model = $model.display
+                [void](Save-OcUserConfig -Patch @{ model = $model.display })
+                if ($script:Session) {
+                    $script:Session.model = $model.display
+                    Save-OcSession
+                }
+                @{ model = $model.display }
             }
-            Send-OcWebJson -Context $Context -Object @{ ok = $true; model = $model.display }
+            if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; model = [string]$change.payload.model }
         }
         catch {
             Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400
@@ -1711,8 +1849,14 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'unknown agent' } -StatusCode 400
             return
         }
-        $State.AgentName = $agent
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; agent = $agent }
+        $version = -1
+        if ($null -ne $body.version) { $version = [int]$body.version }
+        $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
+            $State.AgentName = $agent
+            @{ agent = $agent }
+        }
+        if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; agent = [string]$change.payload.agent }
         return
     }
 
@@ -1981,6 +2125,8 @@ function Start-OcWebServer {
         ServerCommands = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
         Busy           = $false
         BusyLock       = New-Object object
+        # Bumped by every session change; a client that sends a stale version is refused.
+        SessionVersion = 0
         PendingLock    = New-Object object
         SessionLock    = New-Object object
         Pending        = New-Object System.Collections.ArrayList
