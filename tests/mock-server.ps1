@@ -147,6 +147,14 @@ function Handle-OpenAiChat {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
         }
+        elseif ($model -eq 'mock-throwing' -and -not $hasToolResult) {
+            # Calls bash with a command that fails with a terminating error: the child
+            # runspace has to report that as a failure, not as successful output.
+            $arguments = '{"command":"throw \"probe failure\""}'
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_throwing_1'; type = 'function'; function = @{ name = 'bash'; arguments = $arguments } }) }; finish_reason = $null }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
+        }
         elseif ($model -eq 'mock-tools' -and $hasTools -and -not $hasToolResult) {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_mock_1'; type = 'function'; function = @{ name = 'read'; arguments = '{"path":"' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ tool_calls = @(@{ index = 0; function = @{ arguments = 'note.txt"}' } }) }; finish_reason = $null }) }

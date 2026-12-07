@@ -949,18 +949,12 @@ function Get-OcParallelToolResults {
         # Permission is settled before any worker starts, so no prompt can appear
         # mid-batch. Anything that could need one (a sensitive path, or a path outside
         # the project) is left to the normal sequential path instead of being run
-        # unattended here.
-        $actionKey = Get-OcToolPermissionAction -ToolName $toolName -Arguments $arguments
-        $resource = Get-OcToolPermissionResource -ToolName $toolName -Arguments $arguments
-        $sensitive = Get-OcToolSensitiveResource -ToolName $toolName -Arguments $arguments
+        # unattended here. The plan is the same one the sequential call uses, over *all*
+        # the resources the call involves: checking only the first sensitive resource used
+        # to miss a deny on the resolved target of a link (notes.txt -> .env).
+        $plan = Get-OcToolPermissionPlan -ToolName $toolName -Arguments $arguments
         if (-not (Test-OcToolArgumentsInProject -Arguments $arguments)) { return @{} }
-        $decision = Get-OcPermissionDecision -Action $actionKey -Resource $resource
-        if ($sensitive) {
-            # The sensitive rules live under the 'sensitive' action: asking for the
-            # tool action again would just repeat "read = allow" and never tighten.
-            $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action 'sensitive' -Resource $sensitive)
-        }
-        if ($decision -ne 'allow') { return @{} }
+        if ([string]$plan.decision -ne 'allow') { return @{} }
 
         $items += @{ id = [string]$call.id; name = $toolName; arguments = $arguments }
     }

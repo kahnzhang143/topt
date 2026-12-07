@@ -218,6 +218,49 @@ function Get-OcPermissionPreview {
     return $lines
 }
 
+function Get-OcToolPermissionPlan {
+    # One authorization plan for a tool call: the action, the resource to show, every
+    # sensitive resource it touches and the strictest decision over all of them.
+    #
+    # The sequential executor and the parallel pre-check both use this, because the two
+    # paths must not drift apart: the batch pre-check used to look at
+    # Get-OcToolPermissionResource and only the *first* sensitive resource, so a call whose
+    # resource is decided by the tool itself (glob/grep match on the pattern) or whose
+    # resolved link target is denied could run unattended with -SkipPermission while the
+    # same call in sequence was refused.
+    param([string]$ToolName, $Arguments, [string]$Action = '')
+
+    $tool = Get-OcTool -Name $ToolName
+    $actionKey = $Action
+    if (-not $actionKey -and $tool -and $tool.permission) { $actionKey = [string]$tool.permission }
+    if (-not $actionKey) { $actionKey = Get-OcToolPermissionAction -ToolName $ToolName -Arguments $Arguments }
+
+    $resource = '*'
+    if ($tool -and $tool.resource) {
+        try { $resource = [string](& $tool.resource $Arguments) } catch { $resource = '*' }
+    }
+    else {
+        $resource = Get-OcToolPermissionResource -ToolName $ToolName -Arguments $Arguments
+    }
+    if (-not $resource) { $resource = '*' }
+
+    $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $ToolName -Arguments $Arguments)
+
+    $decision = Get-OcPermissionDecision -Action $actionKey -Resource $resource
+    foreach ($sensitiveResource in $sensitiveResources) {
+        # The sensitive rules live under the 'sensitive' action: asking for the tool action
+        # again would only repeat "read = allow" and never tighten anything.
+        $decision = Get-OcStricterPermissionDecision -A $decision -B (Get-OcPermissionDecision -Action 'sensitive' -Resource $sensitiveResource)
+    }
+
+    return @{
+        action    = $actionKey
+        resource  = $resource
+        sensitive = $sensitiveResources
+        decision  = $decision
+    }
+}
+
 function Get-OcStricterPermissionDecision {
     # deny beats ask beats allow, so an extra restriction can only tighten a decision.
     param([string]$A, [string]$B)

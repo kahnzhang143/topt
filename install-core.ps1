@@ -6,9 +6,71 @@
 # so does tests/run-tests.ps1.
 
 $script:InstallMarkerName = '.topt-install.json'
-# What a topt install is expected to contain. A backup that holds anything else came
-# from the user's directory and is never deleted silently.
-$script:InstallDistributionItems = @('True_Opencode_Powershell_Terminal.ps1', 'README.md', 'opencode.example.json', 'src', 'topt.cmd', 'topt.ps1', '.topt-install.json')
+
+function Get-OcInstallManifest {
+    # Relative path -> SHA256 of every file of a distribution. It is stored in the install
+    # marker, so an upgrade can tell "this backup is nothing but the old topt install"
+    # from "the user put something inside src/". A name based whitelist was not enough:
+    # the top level can be pristine while extra files hide inside src.
+    param([string]$Directory)
+
+    $manifest = @{}
+    if (-not (Test-Path -LiteralPath $Directory)) { return $manifest }
+    $root = Get-NormalizedDirectory -Path $Directory
+    $items = @(Get-ChildItem -LiteralPath $Directory -Recurse -File -Force -ErrorAction SilentlyContinue)
+    foreach ($item in $items) {
+        $relative = $item.FullName.Substring($root.Length).TrimStart('\', '/')
+        if ($relative -eq $script:InstallMarkerName) { continue }
+        # A reparse point is not hashed through: it may point anywhere.
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $manifest[$relative] = 'reparse-point'
+            continue
+        }
+        try {
+            $manifest[$relative] = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+        }
+        catch {
+            # An unreadable file must never look like "nothing changed": the caller keeps
+            # the backup when a hash is missing.
+            $manifest[$relative] = 'unreadable'
+        }
+    }
+    return $manifest
+}
+
+function Test-InstallBackupHasUserContent {
+    # True when the backup holds anything that was not part of the topt install, or when
+    # that cannot be proven: such a backup is reported instead of deleted, so a hand made
+    # or edited file is never lost. The comparison uses the manifest the *backup itself*
+    # carries, so it stays correct for installs of any version.
+    param([string]$Directory)
+
+    if (-not (Test-Path -LiteralPath $Directory)) { return $false }
+    $item = Get-Item -LiteralPath $Directory -Force
+    if (-not $item.PSIsContainer) { return $true }
+
+    $markerPath = Join-Path $Directory $script:InstallMarkerName
+    $expected = $null
+    if (Test-Path -LiteralPath $markerPath) {
+        try {
+            $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+            if ($null -ne $marker.manifest) { $expected = @{} ; foreach ($key in $marker.manifest.PSObject.Properties.Name) { $expected[$key] = [string]$marker.manifest.$key } }
+        }
+        catch {
+            $expected = $null
+        }
+    }
+    # An install from an older version has no manifest: nothing can be proven, so the
+    # backup is kept (and reported) instead of being deleted on a guess.
+    if ($null -eq $expected) { return $true }
+
+    $actual = Get-OcInstallManifest -Directory $Directory
+    foreach ($key in $actual.Keys) {
+        if (-not $expected.ContainsKey($key)) { return $true }
+        if ([string]$expected[$key] -ne [string]$actual[$key]) { return $true }
+    }
+    return $false
+}
 
 function Get-NormalizedDirectory {
     param([string]$Path)
@@ -82,25 +144,17 @@ function Get-InstallDirectoryState {
     return 'unmarked'
 }
 
-function Test-InstallBackupHasUserContent {
-    # True when the backup holds anything outside the distribution: such a backup is
-    # reported instead of deleted, so a hand made file is never lost.
-    param([string]$Directory)
-
-    if (-not (Test-Path -LiteralPath $Directory)) { return $false }
-    foreach ($entry in @(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction SilentlyContinue)) {
-        if ($script:InstallDistributionItems -notcontains $entry.Name) { return $true }
-    }
-    return $false
-}
-
 function Move-OcInstallDirectory {
     # Renames a directory, retrying a few times. A directory that was just written can be
     # briefly held by an antivirus or the search indexer, which surfaces as
     # 'Access to the path ... is denied' on an otherwise perfectly valid rename (measured
     # on a real install). The move is retried because it is all-or-nothing: either the
     # source is gone (moved) or nothing happened.
-    param([string]$Source, [string]$Destination, [int]$Attempts = 5)
+    #
+    # -Verify is called with the destination when an attempt threw: the source being gone
+    # is not proof that *this* move landed (something else could have removed it), so the
+    # caller can require evidence, e.g. the install marker of a published install.
+    param([string]$Source, [string]$Destination, [int]$Attempts = 5, [scriptblock]$Verify = $null)
 
     $last = ''
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
@@ -109,8 +163,13 @@ function Move-OcInstallDirectory {
             return @{ ok = $true; error = '' }
         }
         catch {
-            if (-not (Test-Path -LiteralPath $Source)) { return @{ ok = $true; error = '' } }
             $last = $_.Exception.Message
+            if (-not (Test-Path -LiteralPath $Source) -and (Test-Path -LiteralPath $Destination)) {
+                if (-not $Verify) { return @{ ok = $true; error = '' } }
+                $proven = $false
+                try { $proven = [bool](& $Verify $Destination) } catch { $proven = $false }
+                if ($proven) { return @{ ok = $true; error = '' } }
+            }
             if ($attempt -lt $Attempts) { Start-Sleep -Milliseconds (150 * $attempt) }
         }
     }
@@ -125,7 +184,14 @@ function Publish-OcInstallDirectory {
     # backup is put back.
     #
     # Returns @{ ok; published; restored; backupPath; error }.
-    param([string]$Staging, [string]$Target, [string]$Backup)
+    #
+    # -Mover exists so the recovery path is testable: the real one is Move-OcInstallDirectory
+    # and a test can inject a mover that fails at a chosen step.
+    param([string]$Staging, [string]$Target, [string]$Backup, [scriptblock]$Mover = $null)
+
+    if (-not $Mover) {
+        $Mover = { param($From, $To, $Verify) Move-OcInstallDirectory -Source $From -Destination $To -Verify $Verify }
+    }
 
     $result = @{ ok = $false; published = $false; restored = $false; backupPath = ''; error = '' }
     $staged = $null
@@ -137,7 +203,7 @@ function Publish-OcInstallDirectory {
 
     $hadLive = Test-Path -LiteralPath $Target
     if ($hadLive) {
-        $moved = Move-OcInstallDirectory -Source $Target -Destination $Backup
+        $moved = & $Mover $Target $Backup $null
         if (-not $moved.ok) {
             $result.error = 'Could not move the existing install aside (a file in ' + $Target + ' is in use, so it may be running): ' + $moved.error
             return $result
@@ -145,7 +211,10 @@ function Publish-OcInstallDirectory {
         $result.backupPath = $Backup
     }
 
-    $published = Move-OcInstallDirectory -Source $Staging -Destination $Target
+    # The published directory has to prove it is a topt install: if the move reports an
+    # error but the source is gone anyway, only the marker tells us what landed.
+    $markerCheck = { param($Directory) Test-InstallMarker -Directory $Directory }
+    $published = & $Mover $Staging $Target $markerCheck
     if ($published.ok) {
         $result.ok = $true
         $result.published = $true
@@ -153,16 +222,43 @@ function Publish-OcInstallDirectory {
     }
 
     $result.error = $published.error
-    if ($hadLive -and (Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $Target)) {
-        $restored = Move-OcInstallDirectory -Source $Backup -Destination $Target
-        if ($restored.ok) {
-            $result.restored = $true
-            $result.backupPath = ''
+    if (-not $hadLive) {
+        # Nothing to restore: the staging directory is still there (or was moved to a
+        # target that could not be proven, which the caller is told about).
+        return $result
+    }
+    if (-not (Test-Path -LiteralPath $Backup)) {
+        $result.error = $result.error + ' (and there is no backup to restore: nothing was moved aside)'
+        return $result
+    }
+
+    # A failed publish can still have left something at the target (a rename that reported
+    # an error after it happened, a half written directory). It has to be out of the way
+    # before the previous install can go back.
+    $rejectedPath = ''
+    if (Test-Path -LiteralPath $Target) {
+        $rejected = $Backup + '-rejected'
+        $aside = & $Mover $Target $rejected $null
+        if (-not $aside.ok) {
+            $result.error = $result.error + ' (and the rejected directory at ' + $Target + ' could not be moved to ' + $rejected + ': ' + $aside.error + ')'
+            return $result
         }
-        else {
-            # The caller has to tell the user where their previous install still is.
-            $result.error = $result.error + ' (and the previous install could not be restored, it is still at ' + $Backup + ')'
+        $rejectedPath = $rejected
+    }
+
+    $restored = & $Mover $Backup $Target $null
+    if ($restored.ok) {
+        $result.restored = $true
+        $result.backupPath = ''
+        if ($rejectedPath) {
+            # Nothing was deleted: the user is told where the directory that could not be
+            # verified ended up.
+            $result.error = $result.error + ' (the directory that could not be verified was moved to ' + $rejectedPath + ')'
         }
+    }
+    else {
+        # The caller has to tell the user where their previous install still is.
+        $result.error = $result.error + ' (and the previous install could not be restored, it is still at ' + $Backup + ')'
     }
     return $result
 }

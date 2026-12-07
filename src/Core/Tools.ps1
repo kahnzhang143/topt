@@ -135,15 +135,6 @@ function Get-OcLastToolStatus {
     return $status
 }
 
-function Get-OcToolSensitiveResource {
-    # The first sensitive resource of a call, for callers that only need one label.
-    param([string]$ToolName, $Arguments)
-
-    $resources = @(Get-OcToolSensitiveResources -ToolName $ToolName -Arguments $Arguments)
-    if ($resources.Count -eq 0) { return '' }
-    return [string]$resources[0]
-}
-
 function Get-OcSensitivePathResources {
     # The resources a path has to be authorized against: the path the caller asked for
     # and, when it is (or goes through) a link, the resolved target. A rule that denies
@@ -261,6 +252,42 @@ function Test-OcToolArgumentsInProject {
 }
 
 function Invoke-OcTool {
+    # The reported status slot (Get-OcLastToolStatus) is per runspace, but tool calls nest:
+    # a subagent runs its own read/grep calls through this same function. A nested call is
+    # therefore transparent - it must not hijack or overwrite what the outer call reports.
+    param(
+        [string]$Name,
+        $Arguments,
+        [switch]$SkipPermission,
+        [switch]$Spinner
+    )
+
+    $depth = 0
+    if ($script:OcToolDepth) { $depth = [int]$script:OcToolDepth }
+    $previousStatus = $null
+    if ($depth -gt 0) { $previousStatus = Get-OcLastToolStatus }
+    else { [void](Reset-OcLastToolStatus) }
+    $script:OcToolDepth = $depth + 1
+
+    try {
+        return (Invoke-OcToolCore -Name $Name -Arguments $Arguments -SkipPermission:$SkipPermission -Spinner:$Spinner)
+    }
+    finally {
+        $script:OcToolDepth = $depth
+        if ($depth -gt 0 -and $previousStatus) {
+            # Put the outer call's status back: the agent loop asked about the outer call,
+            # not about the last inner read of a subagent.
+            if ($previousStatus.reported) {
+                [void](Set-OcLastToolStatus -ErrorCode ([string]$previousStatus.errorCode) -Ok ([bool]$previousStatus.ok))
+            }
+            else {
+                [void](Reset-OcLastToolStatus)
+            }
+        }
+    }
+}
+
+function Invoke-OcToolCore {
     param(
         [string]$Name,
         $Arguments,
@@ -269,8 +296,6 @@ function Invoke-OcTool {
         # agent loop sets it, and never for tools that read the console themselves.
         [switch]$Spinner
     )
-
-    [void](Reset-OcLastToolStatus)
 
     $tool = Get-OcTool -Name $Name
     if ($null -eq $tool) {
@@ -290,21 +315,20 @@ function Invoke-OcTool {
         }
     }
 
-    $action = $tool.permission
-    $resource = '*'
-    if ($tool.resource) {
-        try { $resource = [string](& $tool.resource $argsHash) } catch { $resource = '*' }
-    }
-    else {
-        $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
-    }
+    # What has to be authorized comes from one place (Get-OcToolPermissionPlan), so the
+    # sequential path and the parallel pre-check cannot disagree about the action, the
+    # resource or the sensitive files involved. Whether it is allowed, and any prompt,
+    # is decided by Request-OcToolPermission.
+    $plan = Get-OcToolPermissionPlan -ToolName $Name -Arguments $argsHash
+    $action = [string]$plan.action
+    $resource = [string]$plan.resource
 
     if (-not $SkipPermission) {
         # A batch call is authorized per file: patch used to look only at the first
         # sensitive path, so a later file with a deny rule (or a sensitive one) never
         # reached the check. Both lists follow links, so they are only built when there
         # is a decision to make.
-        $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $Name -Arguments $argsHash)
+        $sensitiveResources = @($plan.sensitive)
         $extraChecks = @(Get-OcToolExtraPermissionChecks -ToolName $Name -Arguments $argsHash -Action $action)
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash `
             -SensitiveResources $sensitiveResources -ExtraChecks $extraChecks
@@ -391,9 +415,11 @@ function Invoke-OcTool {
     $hint = Get-OcOutputHint -Text $text
     if ($hint) { $text += "`n$hint" }
 
-    # The handler finished without an error: report the success so the agent loop does not
-    # classify the *output* text (a command that prints a refusal sentence still ran).
-    [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true)
+    # The handler may already have reported an outcome of its own (a child runspace whose
+    # command ended in a terminating error). Only default to success when nothing was
+    # reported: overwriting a reported failure would turn it into a success.
+    $reported = Get-OcLastToolStatus
+    if (-not $reported.reported) { [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true) }
     return $text
 }
 
@@ -1138,6 +1164,8 @@ $Command
     $report = $null
     $timedOut = $false
     $invokeError = $null
+    $invokeState = ''
+    $failed = $false
 
     $powerShell = [powershell]::Create()
     $async = $null
@@ -1164,6 +1192,12 @@ $Command
                 if ($result.Count -gt 0) { $report = $result[-1] }
             }
             catch { $invokeError = $_.Exception.Message }
+            # A terminating error inside the child makes EndInvoke throw, but the state is
+            # the authoritative signal (and it is also set when the error only shows up in
+            # the stream). A non-terminating Write-Error leaves the state Completed and is
+            # not a failed command.
+            try { if ($powerShell.InvocationStateInfo) { $invokeState = [string]$powerShell.InvocationStateInfo.State } } catch { }
+            if ($invokeState -eq 'Failed') { $failed = $true }
             if (Receive-OcStreamRecords -PowerShell $powerShell -ErrorLines $errorLines -InfoBuilder $infoBuilder -MaxErrors $maxErrors -MaxChars $maxChars) { $infoDropped = $true }
         }
     }
@@ -1194,6 +1228,11 @@ $Command
     if ($dropped) { $parts += "[output truncated by topt while the command was running: it produced more than $maxChars characters]" }
 
     $result = ($parts -join "`n").Trim()
+    if ($failed) {
+        # The command itself failed: report it here, because the outer tool call would
+        # otherwise pass the [error]/[stderr] text through as a successful result.
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
+    }
     if (-not $result) { return '(no output)' }
     return $result
 }

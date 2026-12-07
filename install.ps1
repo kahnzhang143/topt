@@ -187,10 +187,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
 
     $marker = @{
         product     = 'topt'
-        version     = 1
+        version     = 2
         sourceRoot  = (Get-NormalizedDirectory -Path $sourceRoot)
         installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    } | ConvertTo-Json -Depth 5
+        # The manifest lets a later upgrade prove that a backup is nothing but this
+        # install before deleting it (a top level name check could not see extra files
+        # inside src).
+        manifest    = (Get-OcInstallManifest -Directory $stagingDir)
+    } | ConvertTo-Json -Depth 8
     Set-Content -LiteralPath (Join-Path $stagingDir $installMarkerName) -Value $marker -Encoding UTF8 -Force
 
     $stagedEntry = Join-Path $stagingDir $entryName

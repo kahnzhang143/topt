@@ -970,7 +970,6 @@ function Initialize-OcConfig {
     $explicitConfig = ''
     if ($Options.Config) {
         try { $explicitConfig = Resolve-OcPath -Path ([string]$Options.Config) -Base $projectRoot } catch { $explicitConfig = [string]$Options.Config }
-        [void](Set-OcConfigSource -Path $explicitConfig)
     }
 
     # Trusting is explicit and remembered per project path.
@@ -1083,6 +1082,11 @@ function Initialize-OcConfig {
     $script:Config = $config
     $script:ProjectRoot = $projectRoot
     $script:ModelCache = @{}
+    # Committed last: the source is recorded (or cleared) only once this initialization
+    # succeeded, so a failed one does not clobber the previous source - and an
+    # initialization without an explicit config clears it instead of leaving the file of
+    # an earlier project behind for the next worker to inherit.
+    [void](Set-OcConfigSource -Path $explicitConfig)
 
     return $config
 }

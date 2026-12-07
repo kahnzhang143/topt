@@ -112,6 +112,9 @@ function Invoke-OcSubagent {
         return 'Subagent stopped after reaching the step limit.'
     }
     catch {
+        # The caller (the task tool) reports this as a failed call: a subagent that ended
+        # with an error is not a successful delegation.
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
         return "Subagent failed: $($_.Exception.Message)"
     }
     finally {

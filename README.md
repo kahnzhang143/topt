@@ -724,7 +724,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             156 项单元/集成测试
+  run-tests.ps1             157 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
   mock-mcp-http.ps1         MCP Streamable HTTP mock
@@ -798,6 +798,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - `patch` 是**逐文件鉴权**的：每个目标文件都要过它自己的 `edit` 规则与敏感规则，任何一个被拒就整批拒绝且不写任何文件（`Get-OcToolExtraPermissionChecks`）
 - 敏感文件检查会**跟随链接**，而且**授权用的是两个名字**：请求路径和解析后的真实目标（`Get-OcSensitivePathResources`），所以对 `.env` 写的 `deny` 通过 `notes.txt → .env` 这条链接读也会被拦；解析不到目标时按敏感处理（fail closed）。`@file` 附件走同一套
 - 工具状态由**执行器**给出（`Set-OcLastToolStatus`：`ok` + `errorCode`，并带 `reported` 标记），不再靠匹配返回文本；只要执行器报告过（成功或失败）就以它为准，没报告时才回退到文本分类（并行批次、回放历史、插件），且分类锚定到框架的精确消息，读到一个写着 "Permission denied" 的 README 或**打印该句子的命令不会**被误判成失败调用
+- **子 runspace 的失败由执行器上报**：`bash` 的命令如果在子 runspace 里以终止性错误结束（`throw`），`Invoke-OcPowerShellCommand` 会自己报 `ok=false` / `TOOL_ERROR`，而不是把 `[error] ...` 正文当普通输出返回、外层再补一个成功。判定用 `InvocationStateInfo.State -eq 'Failed'`（`EndInvoke` 抛异常也走这里），**非终止的 `Write-Error` 仍然算成功**（那是部分成功语义，不是失败）
+- 嵌套工具调用对状态是**透明**的：子代理（`task`）用同一个函数跑它自己的 read/grep，内层调用的状态不会覆盖外层要报告的结果；只有子代理整体失败才由 `task` 报 `TOOL_ERROR`
+- 鉴权只有一份计划（`Get-OcToolPermissionPlan`）：动作、要展示的资源、**全部**敏感资源（请求名 + 解析后真实目标）以及它们与工具自身动作取最严后的决定。顺序执行与并行批次预检都用它——并行预检以前只看第一个敏感资源、且用 `Get-OcToolPermissionResource` 而不是工具自己的 `-Resource`，所以「`alias\.env` → `linktarget-dir\.env`，只 deny 真实名字」这种组合在并行批次里会带着 `-SkipPermission` 把文件读走，而同样一次调用顺序执行会被拒
 - 工具被拒时事件里 `ok=false`、`errorCode=PERMISSION_DENIED`（以前会被当成成功）
 - `patch` 写多个文件时先登记待回滚状态，并用「同目录临时文件 + 替换」写入（`Write-OcTextFileAtomic`），回滚失败会明确报出还剩哪些文件没恢复
 - `bash` 工具的**输出边跑边限长**：超限丢弃并标注，不再先把整段输出收进内存（`1..400000` 这类命令不会撑爆内存）；超时仍然生效。错误/信息流按「取一条、删一条」排空（不能用「先读计数、再清空整个集合」，那会在两次轮询之间丢掉并发写出的记录）；`-Config` 指定的配置文件会随 `Web` 回合、API worker、子代理与并行子任务一起传入，并且每个 runspace 都会记住来源（`Set-OcConfigSource` / `Get-OcConfigSourcePath`），所以「Web 回合 → tasks → worker」这种多跳也不会丢。显式 `-Config` 会在初始化时按**当时的项目根**解析一次并记成**绝对路径**：相对路径不会在切换工作区后用新的项目根重新解析（那会静默加载另一个文件，而且匹配到 `-Config` 的文件被当作 user 级，绕过项目级剥离）
@@ -811,16 +814,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
 - 敏感文件规则是**附加**限制：`-ReadOnly` 与 `plan` / `review` 只读 agent 对敏感文件的写入依然会被拒绝（不会因为命中敏感模式就被放行）
-- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；敏感文件或项目外路径一律退回串行并正常询问。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准
-- 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
+- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；敏感文件或项目外路径一律退回串行并正常询问。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准- 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
 - 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖。这类检查**不做缓存**——缓存「这个目录没有链接」就是 TOCTOU 漏洞（bash 执行完再创建联接即可绕过），而且会在长会话里无限增长
 - OneDrive Files On-Demand 的云占位文件、NTFS 去重、WCI 等**非跳转重解析点**同样带 `ReparsePoint` 属性但**不存路径**：它们被当作「不是链接」继续向上遍历，而不是 fail-closed（否则整个 OneDrive 工作区里的每个路径检查都会失败，工具全部不可用）。只有 `SymbolicLink` / `Junction` 才需要读目标，读不到才按「项目外」处理（`Get-OcReparseLinkTarget`）
 - **硬链接（HardLink）别名不解析**：它根本不是重解析点（`ReparsePoint` 属性都不带），要发现它就得对每个文件都调一次 `Get-Item`，代价远大于收益。所以「仓库里放一个硬链接把敏感文件改名」这种手法不在防护范围内（要挡住它请用文件系统 ACL 或禁止此类仓库）
 - `install.ps1` 有目标目录保护：拒绝盘根、用户主目录、`%LOCALAPPDATA%`、仓库自身及其父目录；卸载要求安装标记（`.topt-install.json`，没有标记必须 `-Force` 才删）
-- 安装**只在两种目录上继续**：不存在 / 空目录（全新安装），或带 `.topt-install.json` 标记的自家安装（升级）。**已有的、非空的、没有标记的目录默认拒绝安装**并提示你换个目录或加 `-Force`；加了 `-Force` 之后原目录不会被删，而是改名保留成 `<目录名>-backup-<随机数>` 并打印位置。升级时如果备份里有发行版之外的文件也保留并提示，只有纯发行版内容的备份才会被清掉（`Get-InstallDirectoryState` / `Test-InstallBackupHasUserContent`）
-- 安装是**完整暂存 + 交换**：把入口、`src`、启动器、标记一起建到 `-staging-` 目录并验证（入口脚本可解析、`src` 与标记都在），再用目录重命名把旧安装移到 `-backup-`、把暂存改名上线；发布失败会把旧安装原样放回（暂存路径必须是目录，指向文件会被拒绝，否则 `Directory.Move` 会把那个文件挪到安装路径上）。重命名走 `Move-OcInstallDirectory` 做有界重试：刚写好的目录可能被杀软/索引器短暂占用，实测会因此抛 `Access ... denied`；「异常但源已消失」按成功处理。**唯一没有动态注入的边界**是「连恢复也失败」——回滚本身再失败时只能保留 `-backup-` 并把路径写进错误信息（这条只经过代码审查，无法确定性注入）。旧目录（`OpenCode-PS`）只在新版本装好之后清理，且同样要过安全检查和安装标记
+- 安装**只在两种目录上继续**：不存在 / 空目录（全新安装），或带 `.topt-install.json` 标记的自家安装（升级）。**已有的、非空的、没有标记的目录默认拒绝安装**并提示你换个目录或加 `-Force`；加了 `-Force` 之后原目录不会被删，而是改名保留成 `<目录名>-backup-<随机数>` 并打印位置
+- 升级时「旧备份能不能删」用**清单**证明，而不是比名字：安装时把整个发行内容写进标记（`.topt-install.json` 的 `manifest`：相对路径 + SHA256，重解析点标成 `reparse-point` 而**不跟着哈希**），升级时把备份与**它自己携带的清单**逐文件比对。顶层看着干净、但用户在 `src\` 里放了文件、或改过 `README.md`，都会被认出来并保留备份；旧版本装的目录**没有清单**，无法证明干净，因此也保留（可自己删）。枚举/哈希失败按「有用户内容」处理（绝不因为读不到就当它是纯发行版）
+- 发布前的重命名走 `Move-OcInstallDirectory`，异常后**不靠「源不见了」当成功**：必须目标存在、并且（发布这一步）目标带安装标记，才算成功；如果不成立就把目标移到 `<备份>-rejected`、把旧安装放回，并把路径写进错误信息（什么都不删）
+- 恢复本身失败的路径是**注入式测试**覆盖的（`Publish-OcInstallDirectory -Mover` 只给测试用）：第二步成功、第三、四步都失败时断言 `ok=false`、`restored=false`、备份仍在且错误信息里有它的路径
+- 安装是**完整暂存 + 交换**：把入口、`src`、启动器、标记一起建到 `-staging-` 目录并验证（入口脚本可解析、`src` 与标记都在），再用目录重命名把旧安装移到 `-backup-`、把暂存改名上线；发布失败会把旧安装原样放回（暂存路径必须是目录，指向文件会被拒绝，否则 `Directory.Move` 会把那个文件挪到安装路径上）。重命名有界重试：刚写好的目录可能被杀软/索引器短暂占用，实测会因此抛 `Access ... denied`。旧目录（`OpenCode-PS`）只在新版本装好之后清理，且同样要过安全检查和安装标记
 - **所有副作用都在 `ShouldProcess` 后面**：`-WhatIf`（或被 `-Confirm` 拒绝）时目录、用户 `PATH`（`[Environment]::SetEnvironmentVariable` 这类 .NET 调用尤其）都不变，只打印计划；预览不会去验证一个根本没创建的暂存目录
 - `bash` 工具的取消/超时只保证结束**这个 runspace 的管道**：它启动的原生子进程（例如 `git`、`npm`）没有被跟踪，卡死的那个可能活过调用。对不可信命令请配合 `-ReadOnly` / 权限 `deny`
 - Web 端**不做**同机进程鉴权（没有启动令牌 / Bearer）：按你的选择保留现状，来源校验只防跨站页面与 DNS rebinding，挡不住同一台机器上其他本地进程伪造 `Host: 127.0.0.1:<port>` 直接调用 API。需要更强的隔离时，用独立 Windows 账户或防火墙限制本机回环访问
@@ -988,7 +993,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 ### 第九轮迭代（2026-12-07）
 
-依据第三轮复审（`topt_review_round3_20261207.html`，基线 `bc3157d`）逐条复核后修复：
+依据第三轮复审（`topt_review_round3_20261207.html`，其审查范围是 `bc3157d` → `c7cc9b9`；本轮的修复提交是 `14671ae`）逐条复核后修复：
 
 | 类型 | 内容 |
 |---|---|
@@ -1002,6 +1007,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 本轮**修好的自伤**：让 `Initialize-OcConfig` 记录来源路径，等于它会**原地修改调用方传进来的 options 哈希表**——测试里「保存 options、finally 还原」的写法因此还原的是被改过的对象，把「显式 `-Config` 传播」用例留下的一个**已被删除的文件路径**带给了后面的并行子任务 worker，让 `agent: parallel tasks` 稳定失败。测试改为保存 / 还原**值**（`Get-OcConfigSourcePath`），并在用例里写清原因。
 
 本轮**未做**（报告归为路线图，非已确认缺陷）：把 Web API worker 换成预热 RunspacePool、企业 profile / GPO 策略锁、`webfetch` SSRF 拦截与 DLP 脱敏管道、Web 启动令牌（仍按你此前选择保留）。
+
+### 第十轮迭代（2026-12-07）
+
+依据第四轮复审（`topt_review_round4_20261207_v2.html`，审查范围 `c7cc9b9` → `14671ae`）逐条复核后修复。报告先确认上一轮三项都已修（含把「第二次发布移动失败」补成真实失败测试），再指出同一策略在不同执行路径上的三处不一致：
+
+| 类型 | 内容 |
+|---|---|
+| 安全 | **并行预检与顺序执行用的不是同一套鉴权**：顺序路径已经遍历全部敏感资源，并行预检却调用单数的 `Get-OcToolSensitiveResource`（返回资源列表第一项，也就是**请求名**），而且用的是 `Get-OcToolPermissionResource` 而不是工具自己的 `-Resource`（glob / grep 是按 pattern 鉴权的）。于是 `alias\.env` → `linktarget-dir\.env`、只 deny 真实名字时：顺序 read 被拒，同一回合 2–4 个只读调用的并行批次却带着 `-SkipPermission` 把文件读走。现在只有一个计划（`Get-OcToolPermissionPlan`）产出「动作 + 展示资源 + 全部敏感资源 + 取最严后的决定」，**顺序执行与并行预检都用它**，任何一个资源不是 allow 就整批退回串行。用例：junction 指向项目内另一个目录（不需要符号链接权限），只 deny 解析后的名字 → 并行批次必须返回空（退回串行）、串行必须拒绝且不泄漏内容；把规则改成显式 allow 后同一批次必须真的并行跑起来（证明拒绝来自鉴权而不是参数形状） |
+| 数据丢失 | **备份只比顶层名字，用户文件藏在 `src\` 里就照删**：`Test-InstallBackupHasUserContent` 只枚举一层，而 `src` 在发行名单里，所以带标记的升级会把 `src\custom-notes.txt`（或改过的 `README.md`）连同备份一起删掉。现在安装时把**完整清单**写进安装标记（`.topt-install.json` 的 `manifest`：相对路径 + SHA256；重解析点标成 `reparse-point` 且**不跟着哈希**），升级时把备份与**它自己携带的清单**逐文件比对：多出文件、内容变了都保留备份；旧版本的目录没有清单、无法证明，**也保留**；枚举或哈希失败按「有用户内容」处理，绝不静默当作纯发行版。用例：`src\` 里加文件、改 `src\Util.ps1`、无清单的旧标记三种情况都必须保留 |
+| 状态契约 | **子 runspace 的真实失败被外层补成成功**：`bash` 的命令在子 runspace 里 `throw` 时，`Invoke-OcPowerShellCommand` 只把 `[error] ...` 拼进正文并正常返回，外层 `Invoke-OcTool` 于是无条件 `Ok=true`，agent 尊重的正是这个错误的成功。现在执行器按 `InvocationStateInfo.State -eq 'Failed'`（`EndInvoke` 抛异常同样落到这里）自己报 `ok=false` / `TOOL_ERROR`，外层**只在没人报告过状态时**才补成功；非终止 `Write-Error` 保持成功语义（部分成功）。顺带让嵌套调用**透明**：子代理内部 read/grep 的状态不再覆盖外层 `task` 的结果，只有子代理整体失败才由 `task` 报错。用例：`-Json` 下让模型真的跑 `throw "probe failure"` 的 bash → `ok=false` + `TOOL_ERROR` 且错误正文仍在；打印精确拒绝句的成功命令仍 `ok=true`；`-ReadOnly` 拒绝仍 `PERMISSION_DENIED` |
+| 可靠性 | **「源不见了」不等于「移动成功」**：`Move-OcInstallDirectory` 现在要求目标存在，并且（发布那一步）目标带安装标记才算成功；不成立就把目标挪到 `<备份>-rejected`、把旧安装放回，并把路径写进错误信息（什么都不删） |
+| 修复 | **无显式 `-Config` 的初始化会留下上一个项目的来源**：同一 runspace 先初始化 A（带显式配置）再初始化 B（`Config = $null`），生效配置已不含 A，`Get-OcConfigSourcePath` 却还返回 A 的文件，会让后续 worker 继承错文件。现在来源在初始化**成功提交时**统一记录（`Set-OcConfigSource -Path $explicitConfig`），没有显式配置就清空；初始化**失败不会**提前覆盖旧来源。用例：连续两次初始化（第二次无配置）后来源必须为空；`-Config` 指向不存在的文件时初始化必须抛错且来源不变 |
+| 测试 | 新增 1 个用例（并行批次鉴权一致性），并在已有用例里补：清单 / 递归备份证明（`src\` 内文件、改过的文件、无清单的旧安装、非目录路径、清单不含标记自身）、**注入式恢复失败**（`Publish-OcInstallDirectory -Mover`：第二步成功、后续失败 → `ok=false`、`restored=false`、备份仍在且错误信息含路径；「移动成功但无法证明」→ 目标被移到 `-rejected`、旧安装放回）、来源清空与失败不覆盖。合计 **157 PowerShell**（5.1 与 7）+ 19 前端 |
+
+本轮**未做**（报告归为路线图或测试建议，非已确认缺陷）：调用级 `ToolResult`（现以「报告优先 + 嵌套透明」达到同等效果，共享 last-status 仍是已知边界）、原生子进程退出码检查、`patch` 的「第二次提交失败但回滚成功 / 回滚也失败」两个注入用例（目前回滚失败分支只有代码审查与既有的真实写失败用例覆盖）、Web 预热 RunspacePool、企业 profile / GPO、`webfetch` SSRF 拦截、Web 启动令牌（仍按你此前选择保留）。
 
 ## 与 opencode 的关系
 
