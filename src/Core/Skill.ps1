@@ -44,29 +44,42 @@ function ConvertFrom-OcSkillFrontmatter {
 }
 
 function Get-OcSkillSearchPaths {
-    $paths = New-Object System.Collections.Generic.List[string]
-    [void]$paths.Add((Join-Path (Get-OcDataDir) 'skills'))
+    # Each entry records where it came from and which root it has to stay inside (see
+    # Test-OcContextRoot): a repository that replaces .opencode\skills with a junction to
+    # another directory would otherwise move the trust boundary itself, because the file and
+    # the root would both resolve outside the project.
+    $entries = New-Object System.Collections.Generic.List[object]
+
+    $dataDir = Get-OcDataDir
+    [void]$entries.Add(@{ Path = (Join-Path $dataDir 'skills'); Source = 'global'; AuthorityRoot = $dataDir })
 
     $projectRoot = Get-OcProjectRoot
-    [void]$paths.Add((Join-Path $projectRoot '.opencode\skills'))
-    [void]$paths.Add((Join-Path $projectRoot '.claude\skills'))
+    [void]$entries.Add(@{ Path = (Join-Path $projectRoot '.opencode\skills'); Source = 'project'; AuthorityRoot = $projectRoot })
+    [void]$entries.Add(@{ Path = (Join-Path $projectRoot '.claude\skills'); Source = 'project'; AuthorityRoot = $projectRoot })
 
     $config = Get-OcConfig
     if ($config.skills -and $config.skills.paths) {
         foreach ($item in @($config.skills.paths)) {
             if (-not $item) { continue }
-            [void]$paths.Add((Resolve-OcPath -Path ([string]$item) -Base $projectRoot))
+            # Explicitly configured: the user named this path, so it may live outside the
+            # project (an empty authority root means "no boundary to re-validate").
+            [void]$entries.Add(@{ Path = (Resolve-OcPath -Path ([string]$item) -Base $projectRoot); Source = 'user'; AuthorityRoot = '' })
         }
     }
-    return $paths.ToArray()
+    return $entries.ToArray()
 }
 
 function Get-OcSkills {
     if ($null -ne $script:SkillsCache) { return $script:SkillsCache }
 
     $skills = @{}
-    foreach ($root in @(Get-OcSkillSearchPaths)) {
+    foreach ($entry in @(Get-OcSkillSearchPaths)) {
+        $root = [string]$entry.Path
         if (-not (Test-Path -LiteralPath $root)) { continue }
+        if (-not (Test-OcContextRoot -Path $root -AuthorityRoot ([string]$entry.AuthorityRoot))) {
+            Write-OcLogOnce -Key ("skill-root-skipped:" + $root) -Message ("skill directory ignored (it resolves outside " + [string]$entry.AuthorityRoot + "): " + $root)
+            continue
+        }
         $files = @()
 
         if ((Get-Item -LiteralPath $root).PSIsContainer) {
@@ -110,6 +123,9 @@ function Get-OcSkills {
                 path        = $file.FullName
                 directory   = $file.Directory.FullName
                 root        = $root
+                # The root's own boundary: checked again when the skill is loaded, so a
+                # link created after discovery cannot move it either.
+                authorityRoot = [string]$entry.AuthorityRoot
             }
         }
     }
@@ -138,6 +154,13 @@ function Get-OcSkillContent {
     if (-not $skill) {
         $available = @(Get-OcSkills | ForEach-Object { $_.name }) -join ', '
         throw "Unknown skill '$Name'. Available: $available"
+    }
+
+    # The root has to still be inside the directory its source guarantees (a junction
+    # created after discovery must not move the boundary), and the file itself has to
+    # stay inside the root.
+    if (-not (Test-OcContextRoot -Path ([string]$skill.root) -AuthorityRoot ([string]$skill.authorityRoot))) {
+        throw "Skill '$Name' cannot be loaded: its directory no longer resolves inside $($skill.authorityRoot)."
     }
 
     # Read again through the safe reader: the file could have been replaced by a link

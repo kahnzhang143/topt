@@ -1,6 +1,7 @@
 // Application bootstrap: wires the transcript, sidebar, composer, settings and SSE stream.
 import { hydrateIcons } from "./icons.js";
 import { t, setLang, getLang, applyI18n } from "./i18n.js";
+import { resolveTurnEvent } from "./turngate.js";
 import { getJson, postJson, connectStream } from "./api.js";
 import { createTranscript } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
@@ -291,6 +292,9 @@ async function refreshState() {
     applyI18n(document);
     if (info.theme) { applyTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
+    // The server owns the identity of the running turn: a reload mid-turn, or a chat
+    // response that arrived before the first event, must pin Stop to the right turn.
+    if (typeof info.turnId === "string") { state.turnId = info.turnId; }
     // A reload during a pending question must bring the card back, and the same
     // holds for a permission card: the turn is blocked until it is answered.
     if (info.question && info.question.id && !transcript.hasQuestion(info.question.id)) {
@@ -366,7 +370,11 @@ function sendMessage(text, images) {
     if (result && result.error) {
       transcript.showError(result.error);
       setBusy(false);
+      return;
     }
+    // The server hands the id of the accepted turn back with the response, so a Stop
+    // clicked during setup pins *this* turn instead of the previous one.
+    if (result && result.turnId) { state.turnId = String(result.turnId); }
   }).catch(function (err) {
     transcript.showError(err.message || t("toast.requestFailed"));
     setBusy(false);
@@ -375,8 +383,14 @@ function sendMessage(text, images) {
 
 function cancelTurn() {
   // The turn id pins the request to the turn the user is looking at: cancelling a turn
-  // that already finished must not unlock the next one.
-  postJson("/api/cancel", { turnId: state.turnId || "" }).catch(function () {});
+  // that already finished must not unlock the next one. A failure is surfaced (the server
+  // answers 409 when the turn it names is no longer running).
+  postJson("/api/cancel", { turnId: state.turnId || "" }).then(function (result) {
+    if (result && result.turnId) { state.turnId = String(result.turnId); }
+  }).catch(function (err) {
+    toastError(err, t("toast.requestFailed"));
+    refreshState();
+  });
 }
 
 function newSession() {
@@ -401,9 +415,11 @@ function openSession(id) {
 /* ---------------- SSE ---------------- */
 
 function handleEvent(event) {
-  // Remember which turn the events belong to (the cancel request uses it, and it is what
-  // keeps a late event from a finished turn away from the current one).
-  if (event.turnId) { state.turnId = String(event.turnId); }
+  // A turn owns its events: a stale event from a finished turn is dropped instead of
+  // clearing the running turn's view or rewriting the id that Stop names (see turngate.js).
+  const decision = resolveTurnEvent(state.turnId, state.busy, event);
+  if (!decision.apply) { return; }
+  state.turnId = decision.turnId;
   switch (event.type) {
     case "ready":
       setConnected(true);

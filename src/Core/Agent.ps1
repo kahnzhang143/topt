@@ -171,8 +171,9 @@ function Start-OpenCode {
     if ($Options.Agent) { $script:CurrentAgent = [string]$Options.Agent }
     if (-not $script:CurrentAgent) { $script:CurrentAgent = 'build' }
 
-    Initialize-OcTools
-    Initialize-OcPlugins
+    # Builtin tools then plugins, in the one place every host uses (see
+    # Initialize-OcHostTools). MCP servers come later in this host, inside the try below.
+    Initialize-OcHostTools
     Invoke-OcPluginHook -Name 'OnSessionStart' -Arguments @($script:Session) | Out-Null
 
     if (-not $Options.Run -and -not $Options.Web) {
@@ -215,7 +216,10 @@ function Invoke-OcRun {
         $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
     }
     catch {
-        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $_.Exception.Message } }
+        # The status has to say what happened: the exit code alone leaves a stale "running"
+        # (or the previous turn's "completed") behind for anything that reads the status.
+        [void](Set-OcTurnStatus -Status 'error' -Message $_.Exception.Message)
+        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $_.Exception.Message; status = 'error' } }
         else { [Console]::Error.WriteLine('error: ' + $_.Exception.Message) }
         return 1
     }
@@ -251,7 +255,8 @@ function Invoke-OcRun {
     catch {
         $message = $_.Exception.Message
         Write-OcLog -Level 'ERROR' -Message "run failed: $message"
-        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $message; status = 'error' } }
+        if ([string](Get-OcTurnStatus).status -eq 'running') { [void](Set-OcTurnStatus -Status 'error' -Message $message) }
+        if ($Json) { Write-OcJsonEvent -Type 'error' -Data @{ message = $message; status = [string](Get-OcTurnStatus).status } }
         else { [Console]::Error.WriteLine('error: ' + $message) }
         return 1
     }
@@ -414,10 +419,22 @@ function Invoke-OcAgentTurn {
         $Attachments = $null
     )
 
-    $config = Get-OcConfig
-    $session = Get-OcSession
-    $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+    # The status is established before anything that can fail, so a failure on the way is
+    # recorded instead of leaving "running" (or the previous turn's "completed") behind.
     [void](Set-OcTurnStatus -Status 'running')
+
+    $config = $null
+    $session = $null
+    $model = $null
+    try {
+        $config = Get-OcConfig
+        $session = Get-OcSession
+        $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+    }
+    catch {
+        [void](Set-OcTurnStatus -Status 'error' -Message $_.Exception.Message)
+        throw
+    }
 
     $processedText = Invoke-OcPluginUserMessage -Text $Text
     if (-not $processedText) { $processedText = $Text }
@@ -470,6 +487,10 @@ function Invoke-OcAgentTurn {
     $partialThinking = New-Object System.Text.StringBuilder
     $cancelSource = New-Object System.Threading.CancellationTokenSource
 
+    # One catch covers the whole turn: an exception that leaves the loop (a provider failure,
+    # a save failure) used to leave the stored status at "running", which the web UI and the
+    # JSON events then reported inconsistently. The exception is re-thrown, so callers keep
+    # their behavior.
     try {
         for ($step = 0; $step -lt $maxSteps; $step++) {
             $messages = @(Invoke-OcCompaction -Messages $messages -Model $model)
@@ -736,6 +757,14 @@ function Invoke-OcAgentTurn {
         else { [Console]::Error.WriteLine($limitMessage) }
         [void](Set-OcTurnStatus -Status 'limit' -Message $limitMessage)
         return ''
+    }
+    catch {
+        # Only a turn that is still "running" failed; a cancellation records its own status
+        # before it returns.
+        if ([string](Get-OcTurnStatus).status -eq 'running') {
+            [void](Set-OcTurnStatus -Status 'error' -Message $_.Exception.Message)
+        }
+        throw
     }
     finally {
         $cancelSource.Dispose()
@@ -1018,7 +1047,7 @@ function Get-OcParallelToolResults {
                     # here used to turn an unattended batch into an unfiltered one.
                     Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                     $script:CurrentAgent = $AgentName
-                    Initialize-OcTools
+                    Initialize-OcHostTools
                     return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
                 }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath)
             $handle = $powerShell.BeginInvoke()

@@ -11,6 +11,7 @@ const markdown = await import(pathToFileURL(path.join(webDir, "markdown.js")).hr
 const i18n = await import(pathToFileURL(path.join(webDir, "i18n.js")).href);
 const icons = await import(pathToFileURL(path.join(webDir, "icons.js")).href);
 const permission = await import(pathToFileURL(path.join(webDir, "permission.js")).href);
+const turngate = await import(pathToFileURL(path.join(webDir, "turngate.js")).href);
 
 let tests = 0;
 let failures = 0;
@@ -212,6 +213,48 @@ test("markdown: a longer closing fence closes the block", () => {
   }
 });
 
+test("markdown: every growing prefix of a tricky document renders identically", () => {
+  // The acceptance criterion of the incremental work is not "this document ends up the
+  // same" but "the incremental renderer equals a full render at *every* prefix length",
+  // for the shapes where the two renderers used to disagree: a NUL placeholder marker in
+  // the input, an info string carrying a backtick, CRLF, a longer closer, an unclosed fence
+  // and a nested fence. The earlier cases only compared the final result.
+  const documents = [
+    "\u0000```\ncode\n\nmore\n```\n\nend",
+    "a\n\n\u0000```\nx\n\ny\n```\n\nend",
+    "```bad`info\nline\n```\nend",
+    "```js\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```\r\nafter",
+    "start\n\n````md\n```js\nnested\n```\n````\n\nend",
+    "unclosed\n\n```js\nconst a = 1;\n\nmore",
+    "run ```\nnot a fence\n``` end"
+  ];
+
+  for (const doc of documents) {
+    const full = markdown.renderMarkdown(doc);
+    let state = null;
+    for (let i = 1; i <= doc.length; i++) {
+      const prefix = doc.slice(0, i);
+      const result = markdown.renderMarkdownIncremental(state, prefix);
+      assertEqual(markdown.renderMarkdown(prefix), result.html,
+        "prefix " + i + " of " + JSON.stringify(prefix) + " renders differently");
+      state = result;
+    }
+    assertEqual(full, state.html, "the final chunked render differs for " + JSON.stringify(doc));
+  }
+});
+
+test("markdown: one normalizer and one fence parser are shared by every entry point", () => {
+  // These helpers are why the full renderer and the incremental one cannot drift apart.
+  assertEqual("a\nb", markdown.normalizeMarkdownText("a\r\nb"), "CRLF is normalized in one place");
+  assertEqual("xCODE", markdown.normalizeMarkdownText("x\u0000CODE"), "the placeholder marker is removed in one place");
+
+  const opener = markdown.classifyFenceLine("```js");
+  assert(opener && opener.fence === "```" && !opener.closing, "a fence with an info string is an opener");
+  const closer = markdown.classifyFenceLine("````  ");
+  assert(closer && closer.closing, "a fence followed by spaces is a closer");
+  assertEqual(null, markdown.classifyFenceLine("```bad`info"), "a backtick info string is not a fence");
+});
+
 /* ---------------- i18n ---------------- */
 
 test("i18n: zh and en expose the same keys", () => {
@@ -361,6 +404,30 @@ test("permission card: a card the user answered is not pending", () => {
       globalThis.fetch = saved;
     }
   });
+});
+
+test("turngate: a stale turn event is dropped and never rewrites the identity", () => {
+  // The browser tracks the turn the user is watching. A slow connection can deliver the
+  // previous turn's events after the next one started; those must not clear the running
+  // turn's view or change the id a Stop request names.
+  const running = true;
+  const idle = false;
+
+  assertEqual(true, turngate.resolveTurnEvent("turn-B", running, { type: "text", turnId: "turn-B" }).apply,
+    "the current turn's own events apply");
+  assertEqual(false, turngate.resolveTurnEvent("turn-B", running, { type: "done", turnId: "turn-A" }).apply,
+    "an event of the previous turn is dropped while the current turn runs");
+  assertEqual("turn-B", turngate.resolveTurnEvent("turn-B", running, { type: "done", turnId: "turn-A" }).turnId,
+    "a stale event cannot rewrite the identity");
+  assertEqual(true, turngate.resolveTurnEvent("", idle, { type: "text", turnId: "turn-A" }).apply,
+    "the first event of a turn establishes it");
+  assertEqual("turn-A", turngate.resolveTurnEvent("", idle, { type: "text", turnId: "turn-A" }).turnId);
+  assertEqual(true, turngate.resolveTurnEvent("turn-B", running, { type: "notice" }).apply,
+    "an event without an id applies and keeps the identity");
+  assertEqual("turn-B", turngate.resolveTurnEvent("turn-B", running, { type: "notice" }).turnId);
+  assertEqual(true, turngate.resolveTurnEvent("turn-A", idle, { type: "user", turnId: "turn-B" }).apply,
+    "a new turn is adopted when nothing is running");
+  assertEqual("turn-B", turngate.resolveTurnEvent("turn-A", idle, { type: "user", turnId: "turn-B" }).turnId);
 });
 
 console.log("");

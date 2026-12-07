@@ -40,6 +40,28 @@ function Read-OcContextFile {
     return $result
 }
 
+function Test-OcContextRoot {
+    # True when a *discovered* root still lives inside the root its source guarantees.
+    # Read-OcContextFile checks that a file stays inside the root it was found under, but a
+    # repository can replace the root itself (.opencode\skills, or .opencode, or
+    # .opencode\commands) with a junction to a directory of its own choosing - then both the
+    # file and the root resolve outside the project and the comparison is true. The trust
+    # boundary therefore cannot be the root that was discovered; it has to be the stable
+    # project (or data) directory the root was derived from.
+    #
+    # An empty authority root means "the user named this path themselves" (an explicit
+    # skills.paths entry): that is a decision to read it, so it is not re-validated.
+    param([string]$Path, [string]$AuthorityRoot)
+
+    if ([string]::IsNullOrEmpty($AuthorityRoot)) { return $true }
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+
+    $target = $null
+    try { $target = Get-OcLinkResolvedPath -Path $Path } catch { $target = $null }
+    if ([string]::IsNullOrEmpty($target)) { return $false }
+    return (Test-OcPathWithin -Path $target -Root $AuthorityRoot)
+}
+
 function Get-OcInstructionsContext {
     $config = Get-OcConfig
     $projectRoot = Get-OcProjectRoot

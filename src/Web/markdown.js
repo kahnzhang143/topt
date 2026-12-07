@@ -201,12 +201,35 @@ function codeBlockHtml(lang, code) {
 
 /* ---------------- incremental rendering ---------------- */
 
+// The one normalizer every entry point uses. The incremental renderer slices the text at
+// offsets that have to be measured in the same coordinates the full renderer works in, so
+// CRLF and the NUL placeholder marker are handled here and nowhere else (normalizing only
+// inside renderMarkdown made stableBoundary cut the *raw* string at offsets computed for
+// another string).
+export function normalizeMarkdownText(text) {
+  return String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
+}
+
+// The one fence classifier the full renderer and the incremental boundary share. An opener
+// has at most three leading spaces, a backtick opener may not carry a backtick in its info
+// string (`` ```bad`info `` is content, not a fence), and a closing fence may only be
+// followed by spaces. Divergence here is what made the two renderers disagree about where
+// a block ends.
+export function classifyFenceLine(line) {
+  const match = /^(?: {0,3})(`{3,}|~{3,})[ \t]*(.*)$/.exec(String(line == null ? "" : line));
+  if (!match) { return null; }
+  const fence = match[1];
+  const info = String(match[2] || "");
+  if (fence[0] === "`" && info.indexOf("`") >= 0) { return null; }
+  return { fence: fence, info: info.trim(), closing: /^[ \t]*$/.test(info) };
+}
+
 // Index of the last block boundary (a blank line) that is not inside a code fence.
 // Everything before it is stable: rendering head and tail separately produces the
 // same blocks as rendering the whole text, so a streaming answer can append to the
 // head and only re-render the still-growing tail.
 export function stableBoundary(text) {
-  const source = String(text == null ? "" : text);
+  const source = normalizeMarkdownText(text);
   const lines = source.split("\n");
   let offset = 0;
   let split = 0;
@@ -234,15 +257,14 @@ export function stableBoundary(text) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    // A closing fence may only be followed by spaces: "```js" inside a block is
-    // content, so treating it as a close would split the block in half.
-    const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    const closer = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    // One classifier for both renderers: a "```js" line inside a block is content (so it
+    // cannot close it), and an opener whose info string carries a backtick is not an opener.
+    const fenceLine = classifyFenceLine(line);
     if (fence) {
-      if (closer && closer[1][0] === fence[0] && closer[1].length >= fence.length) { fence = null; }
+      if (fenceLine && fenceLine.closing && fenceLine.fence[0] === fence[0] && fenceLine.fence.length >= fence.length) { fence = null; }
     }
-    else if (opener) {
-      fence = opener[1];
+    else if (fenceLine) {
+      fence = fenceLine.fence;
     }
 
     const isLast = (i === lines.length - 1);
@@ -272,21 +294,25 @@ export function stableBoundary(text) {
 // full render of the whole text (which the JS tests assert).
 export function renderMarkdownIncremental(previous, text) {
   const state = previous || { headHtml: "", headLength: 0 };
+  // Every offset below is measured in the normalized text, which is exactly what
+  // renderMarkdown renders: mixing the raw stream into the arithmetic shifted the tail by
+  // the characters normalization removes.
+  const source = normalizeMarkdownText(text);
   // The head is append only: a boundary that moved backwards (a blank line that later
   // turned out to continue a list) must not make the tail re-render committed content.
-  const split = Math.max(state.headLength, stableBoundary(text));
+  const split = Math.max(state.headLength, stableBoundary(source));
 
   let headHtml = state.headHtml;
   let headLength = state.headLength;
   if (split > headLength) {
-    const chunk = renderMarkdown(text.slice(headLength, split));
+    const chunk = renderMarkdown(source.slice(headLength, split));
     // Only join when there is something to join: an empty chunk used to append a
     // stray newline, which broke the byte-identical guarantee for blank lines.
     if (chunk) { headHtml = headHtml ? (headHtml + "\n" + chunk) : chunk; }
     headLength = split;
   }
 
-  const tailText = text.slice(split);
+  const tailText = source.slice(split);
   const tailHtml = tailText ? renderMarkdown(tailText) : "";
   const html = tailHtml ? (headHtml ? headHtml + "\n" + tailHtml : tailHtml) : headHtml;
 
@@ -304,21 +330,21 @@ function extractFencedBlocks(source, codes) {
   const kept = [];
   let i = 0;
   while (i < lines.length) {
-    const opener = lines[i].match(/^(?: {0,3})(`{3,}|~{3,})[ \t]*(.*)$/);
-    // A backtick info string may not contain a backtick (the "`js" case is not a fence).
-    if (!opener || (opener[1][0] === "`" && opener[2].indexOf("`") >= 0)) {
+    // The same classifier stableBoundary uses, so the two cannot disagree.
+    const opener = classifyFenceLine(lines[i]);
+    if (!opener) {
       kept.push(lines[i]);
       i++;
       continue;
     }
-    const fence = opener[1];
+    const fence = opener.fence;
     let end = -1;
     for (let j = i + 1; j < lines.length; j++) {
-      const closer = lines[j].match(/^(?: {0,3})(`{3,}|~{3,})[ \t]*$/);
-      if (closer && closer[1][0] === fence[0] && closer[1].length >= fence.length) { end = j; break; }
+      const closer = classifyFenceLine(lines[j]);
+      if (closer && closer.closing && closer.fence[0] === fence[0] && closer.fence.length >= fence.length) { end = j; break; }
     }
     const last = end >= 0 ? end : lines.length;
-    codes.push({ lang: String(opener[2] || "").trim(), code: lines.slice(i + 1, last).join("\n") });
+    codes.push({ lang: String(opener.info || ""), code: lines.slice(i + 1, last).join("\n") });
     kept.push("\u0000CODE" + (codes.length - 1) + "\u0000");
     i = end >= 0 ? end + 1 : lines.length;
   }
@@ -328,8 +354,8 @@ function extractFencedBlocks(source, codes) {
 export function renderMarkdown(text) {
   // NUL is the marker character of the code placeholders, so it is removed from the input:
   // model text must not be able to forge a placeholder (that used to make the renderer
-  // index an undefined block and throw).
-  const source = String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
+  // index an undefined block and throw). CRLF is normalized too, in the one shared helper.
+  const source = normalizeMarkdownText(text);
   const codes = [];
 
   // 1. Pull fenced code blocks out before any escaping.

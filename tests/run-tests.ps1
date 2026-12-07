@@ -4946,13 +4946,22 @@ Run-Test 'agent: -Json emits JSONL events' {
         Assert-False ($read.Text -match 'super-secret') 'the secret must not be returned'
 
         # Where the platform allows a file link, a command file pointing out of the project
-        # is skipped as well (the junction above already covers the skill directory).
+        # is skipped as well (the junction above already covers the skill directory). Only the
+        # platform setup is inside the try: an assertion failure must fail the test instead of
+        # being swallowed as "the platform said no".
+        $linked = $false
         try {
             New-Item -ItemType SymbolicLink -Path (Join-Path $commandRoot 'leaky.md') -Target $outsideFile -ErrorAction Stop | Out-Null
+            $linked = $true
+        }
+        catch { $linked = $false }
+        if ($linked) {
             Reset-OcCustomCommands
             Assert-Equal 0 @(Get-OcCustomCommands | Where-Object { $_.name -eq 'leaky' }).Count 'a command file outside the project must be ignored'
         }
-        catch { }
+        else {
+            Write-Host '      . SKIP: the platform does not allow a file symbolic link here' -ForegroundColor DarkGray
+        }
     }
 
     Run-Test 'security: grep, glob and lint skip a file whose link escapes the project' {
@@ -5145,6 +5154,7 @@ Run-Test 'agent: -Json emits JSONL events' {
                     models  = @{
                         'mock-text'  = @{ name = 'Mock Text'; context = 32000; output = 4096; tools = $true }
                         'mock-tools' = @{ name = 'Mock Tools'; context = 32000; output = 4096; tools = $true }
+                        'mock-401'   = @{ name = 'Mock Unauthorized'; context = 32000; output = 4096; tools = $true }
                     }
                 }
             }
@@ -5169,7 +5179,16 @@ Run-Test 'agent: -Json emits JSONL events' {
 
         (Get-OcSession).model = 'mock/no-such-model'
         Assert-Equal 1 (Invoke-OcRun -Text 'say hello') 'a model failure is a failed run'
+        Assert-Equal 'error' ([string](Get-OcTurnStatus).status) 'a failed run records the error status'
+
+        # A failure *inside* the turn (a non-retryable 401) has to record the error status
+        # too: the old code set "running" and never replaced it, so a reader of the status
+        # (the web UI, the JSON events) saw a turn that was still going.
+        (Get-OcSession).model = 'mock/mock-401'
+        Assert-Equal 1 (Invoke-OcRun -Text 'use a tool') 'a provider failure is a failed run'
+        Assert-Equal 'error' ([string](Get-OcTurnStatus).status) 'a provider failure records the error status'
         (Get-OcSession).model = 'mock/mock-tools'
+        (Get-OcConfig).options.maxSteps = 1
     }
 
     Run-Test 'http: a provider error keeps its status code and its original exception' {
@@ -5266,6 +5285,338 @@ Run-Test 'agent: -Json emits JSONL events' {
             try { [void]$state.TurnPowerShell.EndInvoke($state.TurnHandle) } catch { }
             $state.TurnPowerShell.Dispose()
         }
+    }
+
+    # -----------------------------------------------------------------------
+    # Round 13: closing the partial fixes and their regressions
+    # -----------------------------------------------------------------------
+
+    Run-Test 'security: a discovered skill or command root cannot move the trust boundary' {
+        $outside = Join-Path $env:OPENCODE_PS_HOME 'outside-roots'
+        New-Item -ItemType Directory -Force -Path (Join-Path $outside 'skills\linked') | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $outside 'commands') | Out-Null
+        Write-OcTextFile -Path (Join-Path $outside 'skills\linked\SKILL.md') -Text ((@('---', 'name: outsidelinked', 'description: Outside linked skill', '---', '', 'OUTSIDE-ROOT-SKILL-BODY') -join "`n") + "`n") -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        Write-OcTextFile -Path (Join-Path $outside 'commands\leaky.md') -Text ((@('---', 'name: leakycmd', 'description: Leaky command', '---', '', 'OUTSIDE-ROOT-COMMAND-BODY') -join "`n") + "`n") -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+
+        # (a) The project's own skills directory is a junction out of the project. The file
+        # and the root then resolve outside together, so the file-vs-root check alone passed:
+        # the root itself has to be validated against the project.
+        $projectA = New-OcTestProject 'root-junction-skills'
+        New-Item -ItemType Directory -Force -Path (Join-Path $projectA '.opencode') | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $projectA '.opencode\skills') -Target (Join-Path $outside 'skills') | Out-Null
+        [void](Initialize-OcConfig -Options @{ Project = $projectA; Config = $null; Model = $null; Agent = $null })
+        Reset-OcSkills
+        Assert-Equal 0 @(Get-OcSkills).Count 'a skills root that resolves outside the project must not be scanned'
+        $body = ''
+        try { $body = [string](Get-OcSkillContent -Name 'outsidelinked') } catch { $body = '' }
+        Assert-False ($body -match 'OUTSIDE-ROOT-SKILL-BODY') 'the outside skill body must not be readable'
+
+        # A user who names the same directory explicitly still gets it: that is a decision,
+        # not a repository provided root.
+        (Get-OcConfig).skills = @{ paths = @((Join-Path $outside 'skills')) }
+        Reset-OcSkills
+        Assert-Equal 1 @(Get-OcSkills).Count 'an explicitly configured skills path is still allowed'
+        Assert-Match 'OUTSIDE-ROOT-SKILL-BODY' ([string](Get-OcSkillContent -Name 'outsidelinked')) 'the user chose this path'
+
+        # (b) The project's commands directory is a junction out of the project.
+        $projectB = New-OcTestProject 'root-junction-commands'
+        New-Item -ItemType Directory -Force -Path (Join-Path $projectB '.opencode') | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $projectB '.opencode\commands') -Target (Join-Path $outside 'commands') | Out-Null
+        [void](Initialize-OcConfig -Options @{ Project = $projectB; Config = $null; Model = $null; Agent = $null })
+        Reset-OcCustomCommands
+        Assert-Equal 0 @(Get-OcCustomCommands).Count 'a command root that resolves outside the project must not be scanned'
+
+        # (c) The whole .opencode directory is a junction (an ancestor of both roots).
+        $projectC = New-OcTestProject 'root-junction-opencode'
+        New-Item -ItemType Junction -Path (Join-Path $projectC '.opencode') -Target $outside | Out-Null
+        [void](Initialize-OcConfig -Options @{ Project = $projectC; Config = $null; Model = $null; Agent = $null })
+        Reset-OcSkills
+        Reset-OcCustomCommands
+        Assert-Equal 0 @(Get-OcSkills).Count 'a .opencode directory that resolves outside the project must not be scanned'
+        Assert-Equal 0 @(Get-OcCustomCommands).Count 'its command directory must not be scanned either'
+
+        # Test-OcContextRoot is the single decision point the three readers share.
+        Assert-False (Test-OcContextRoot -Path (Join-Path $projectA '.opencode\skills') -AuthorityRoot $projectA) 'the root check is the decision'
+        Assert-True (Test-OcContextRoot -Path (Join-Path $projectA '.opencode\skills') -AuthorityRoot '') 'an explicit user root has no boundary to re-validate'
+        Assert-True (Test-OcContextRoot -Path (Join-Path $projectA '.opencode') -AuthorityRoot $projectA) 'an ordinary directory is inside the project'
+    }
+
+    Run-Test 'security: a parallel task worker keeps the plugin gate' {
+        $pluginState = Clear-OcTestPlugins
+        try {
+            $pluginDir = Join-Path $env:OPENCODE_PS_HOME 'plugins'
+            New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
+            $pluginLines = @(
+                '@{',
+                "    name = 'blocking-plugin'",
+                "    version = '1.0'",
+                '    hooks = @{',
+                '        OnToolBefore = { param($toolName, $toolArguments) if ($toolName -eq ''read'') { return $false } return $true }',
+                '    }',
+                '}'
+            )
+            Write-OcTextFile -Path (Join-Path $pluginDir 'blocking-plugin.ps1') -Text (($pluginLines -join "`n") + "`n") | Out-Null
+
+            $project = New-OcMockProject 'tasks-plugin-project'
+            Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'PLUGIN-GATED-CONTENT' -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+            [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+            Initialize-OcHostTools
+            Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+
+            Assert-Equal 1 @(Get-OcPluginList | Where-Object { $_.name -eq 'blocking-plugin' }).Count 'the blocking plugin is loaded in this host'
+
+            # The worker runspace used to register only the builtin tools, so a plugin that
+            # refuses a read was silently bypassed by a parallel batch.
+            $batch = [string](Invoke-OcTool -Name 'tasks' -Arguments @{ tasks = @(@{ description = 'read the note'; prompt = 'Read note.txt and report its exact content.' }) })
+            Assert-False ($batch -match 'PLUGIN-GATED-CONTENT') 'the worker must not read a file the plugin blocks'
+            Assert-Match 'Blocked by a plugin' $batch 'the gate ran inside the worker (the model echoes the tool result)'
+
+            # Control: the same host without the blocking plugin does read the file, so the
+            # assertion above is about the gate and not about a broken batch.
+            Remove-Item -LiteralPath (Join-Path $pluginDir 'blocking-plugin.ps1') -Force
+            Initialize-OcHostTools
+            Assert-Equal 0 @(Get-OcPluginList | Where-Object { $_.name -eq 'blocking-plugin' }).Count
+            $open = [string](Invoke-OcTool -Name 'tasks' -Arguments @{ tasks = @(@{ description = 'read the note'; prompt = 'Read note.txt and report its exact content.' }) })
+            Assert-Match 'PLUGIN-GATED-CONTENT' $open 'without the plugin the worker reads the file'
+        }
+        finally {
+            Restore-OcTestPlugins -State $pluginState
+            Remove-Item -LiteralPath (Join-Path (Join-Path $env:OPENCODE_PS_HOME 'plugins') 'blocking-plugin.ps1') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Run-Test 'web: a cancelled turn is a snapshot that never touches the next turn' {
+        $state = @{
+            TurnId      = 'turn-A'
+            Busy        = $true
+            Questions   = [hashtable]::Synchronized(@{})
+            Permissions = [hashtable]::Synchronized(@{})
+            Question    = $null
+            Permission  = $null
+            Clients     = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
+        }
+        $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $state.Clients['test'] = $queue
+        $state.Questions['q-a'] = @{ status = 'pending'; answers = $null }
+        $state.Question = @{ id = 'q-a' }
+        $state.Permissions['p-a'] = @{ status = 'pending'; decision = $null }
+        $state.Permission = @{ id = 'p-a' }
+
+        # The interleaving under test: stopping turn A lets its finally release the lock, so
+        # turn B starts *before* the cancel request has finished cleaning up. A fake
+        # PowerShell object with a Stop method reproduces that deterministically (real
+        # threads would make the test flaky).
+        $fakePowerShell = New-Object System.Object
+        $box = @{ state = $state }
+        $stopBody = {
+            $box.state.TurnId = 'turn-B'
+            $box.state.Busy = $true
+            $box.state.Permissions['p-b'] = @{ status = 'pending'; decision = $null }
+            $box.state.Permission = @{ id = 'p-b' }
+        }.GetNewClosure()
+        Add-Member -InputObject $fakePowerShell -MemberType ScriptMethod -Name Stop -Value $stopBody
+        $state.TurnPowerShell = $fakePowerShell
+
+        $result = Invoke-OcWebCancelTurn -State $state -RequestedTurn 'turn-A'
+        Assert-True ([bool]$result.ok) 'the cancel is accepted'
+        Assert-Equal 'turn-A' ([string]$result.turnId) 'the answer names the turn it cancelled'
+
+        # B keeps its prompt and its lock: the cleanup only ever touches what was captured.
+        Assert-True ($state.Permissions.ContainsKey('p-b')) 'the next turn keeps its prompt'
+        Assert-Equal 'pending' ([string]$state.Permissions['p-b'].status) 'the next turn prompt is still waiting'
+        Assert-True ([bool]$state.Busy) 'a released cancel must not unlock the next turn'
+        Assert-Equal 'turn-B' ([string]$state.TurnId) 'the identity still belongs to the running turn'
+
+        # A's own records were cancelled, and the events carry A's id.
+        Assert-Equal 'cancelled' ([string]$state.Questions['q-a'].status)
+        Assert-Equal 'answered' ([string]$state.Permissions['p-a'].status)
+        $events = @()
+        $event = $null
+        while ($queue.TryDequeue([ref]$event)) { $events += $event }
+        $doneEvents = @($events | Where-Object { $_.type -eq 'done' })
+        Assert-Equal 1 $doneEvents.Count 'one done event is published'
+        Assert-Equal 'turn-A' ([string]$doneEvents[0].turnId) 'the done event belongs to the cancelled turn'
+        Assert-Equal 1 @($events | Where-Object { $_.type -eq 'permission_done' -and $_.id -eq 'p-a' }).Count 'the cancelled prompt is resolved'
+        Assert-Equal 0 @($events | Where-Object { $_.type -eq 'permission_done' -and $_.id -eq 'p-b' }).Count 'the next turn prompt is not resolved'
+
+        # A cancel that names another turn is refused instead of being applied to it.
+        $stale = Invoke-OcWebCancelTurn -State $state -RequestedTurn 'turn-A'
+        Assert-False ([bool]$stale.ok) 'a cancel of a finished turn is refused'
+        Assert-Equal 409 ([int]$stale.statusCode)
+        # A fresh state with nothing running: the answer is accepted and nothing is unlocked.
+        $idle = @{ TurnId = 'turn-C'; Busy = $false; Questions = [hashtable]::Synchronized(@{}); Permissions = [hashtable]::Synchronized(@{}); Question = $null; Permission = $null; Clients = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]' }
+        $idleResult = Invoke-OcWebCancelTurn -State $idle -RequestedTurn 'turn-C'
+        Assert-True ([bool]$idleResult.ok) 'cancelling an idle turn is harmless'
+        Assert-False ([bool]$idle.Busy) 'an idle turn stays idle'
+    }
+
+    Run-Test 'permission: a non-file resource is not authorized by its path argument' {
+        $project = New-OcTestProject 'resource-kind-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+        $script:PermissionAlways = @{}
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        New-Item -ItemType Directory -Force -Path (Join-Path $project 'src') | Out-Null
+        Write-OcTextFile -Path (Join-Path $project 'src\a.txt') -Text 'a' -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+
+        # grep/glob authorize a *pattern*, git an *action*: a `path` argument is part of the
+        # call, but it is not the resource those rules describe.
+        $script:Config.permissions['grep'] = @{ '*' = 'deny'; 'TODO' = 'allow' }
+        $planWithoutPath = Get-OcToolPermissionPlan -ToolName 'grep' -Arguments @{ pattern = 'TODO' }
+        $planWithPath = Get-OcToolPermissionPlan -ToolName 'grep' -Arguments @{ pattern = 'TODO'; path = 'src' }
+        Assert-Equal 'allow' ([string]$planWithoutPath.decision) 'the pattern rule decides the grep call'
+        Assert-Equal 'allow' ([string]$planWithPath.decision) 'a path argument must not change the pattern decision'
+        Assert-Equal 0 @($planWithPath.aliases).Count 'a pattern resource has no path aliases'
+
+        $script:Config.permissions['glob'] = @{ '*' = 'deny'; '**/*.txt' = 'allow' }
+        Assert-Equal 'allow' ([string](Get-OcToolPermissionPlan -ToolName 'glob' -Arguments @{ pattern = '**/*.txt'; path = 'src' }).decision) 'glob keeps its pattern rule'
+
+        $script:Config.permissions['git'] = @{ '*' = 'deny'; 'diff' = 'allow' }
+        $gitWithoutPath = Get-OcToolPermissionPlan -ToolName 'git' -Arguments @{ action = 'diff' }
+        $gitWithPath = Get-OcToolPermissionPlan -ToolName 'git' -Arguments @{ action = 'diff'; path = 'src' }
+        Assert-Equal 'allow' ([string]$gitWithoutPath.decision)
+        Assert-Equal 'allow' ([string]$gitWithPath.decision) 'a path argument must not turn an allowed git action into an ask'
+        $script:Config.permissions['git'] = @{}
+
+        # The file resources keep their alias checks: a targeted deny has to beat every
+        # spelling of the same file.
+        $script:Config.permissions['read'] = @{ 'src\a.txt' = 'deny' }
+        foreach ($spelling in @('src\a.txt', 'src\..\src\a.txt', (Join-Path $project 'src\a.txt'))) {
+            Assert-Equal 'deny' ([string](Get-OcToolPermissionPlan -ToolName 'read' -Arguments @{ path = $spelling }).decision) ('the file deny applies to ' + $spelling)
+        }
+        Assert-True (@(Get-OcTool -Name 'read').pathResource) 'read declares a file resource'
+        Assert-False (@(Get-OcTool -Name 'grep').pathResource) 'grep does not declare a file resource'
+        $script:Config.permissions['read'] = @{}
+        $script:Config.permissions['grep'] = @{}
+    }
+
+    Run-Test 'lint: nothing analyzed is never reported as clean' {
+        $project = New-OcTestProject 'lint-skip-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+        # A sensitive path (*/secrets.* is a default sensitive pattern) and an outside link.
+        Write-OcTextFile -Path (Join-Path $project 'secrets.ps1') -Text "Write-Host 'secret'`n" -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        $onlySecret = Join-Path $project 'only-secret'
+        New-Item -ItemType Directory -Force -Path $onlySecret | Out-Null
+        Write-OcTextFile -Path (Join-Path $onlySecret 'secrets.ps1') -Text "Write-Host 'secret'`n" -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+
+        $outside = Join-Path $env:OPENCODE_PS_HOME 'lint-outside'
+        New-Item -ItemType Directory -Force -Path $outside | Out-Null
+        Write-OcTextFile -Path (Join-Path $outside 'escaped.ps1') -Text "Write-Host 'outside'`n" -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $project 'linked') -Target $outside | Out-Null
+
+        $sensitive = [string](Invoke-OcLintTool -Arguments @{ path = 'secrets.ps1'; analyzer = $false })
+        Assert-Match 'nothing was analyzed' $sensitive 'a skipped target must not be reported as clean'
+        Assert-Match 'skipped' $sensitive 'the reason is named'
+        Assert-False ($sensitive -match 'no problems') 'no problems must never be claimed when nothing was analyzed'
+
+        $allSkipped = [string](Invoke-OcLintTool -Arguments @{ path = 'only-secret'; analyzer = $false })
+        Assert-Match 'nothing was analyzed' $allSkipped 'a directory whose every candidate was skipped is not clean'
+        Assert-False ($allSkipped -match 'no problems')
+
+        # A partial skip still reports what it did check.
+        Write-OcTextFile -Path (Join-Path $project 'good.ps1') -Text "Write-Host 'ok'`n" -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        $partial = [string](Invoke-OcLintTool -Arguments @{ path = '.'; analyzer = $false })
+        Assert-Match 'no problems in' $partial 'a real check states what was analyzed'
+        Assert-Match 'skipped' $partial 'the skipped files are still named'
+
+        # A clean single file and a broken single file keep their meaning.
+        Assert-Match 'no problems in 1 file\(s\)' ([string](Invoke-OcLintTool -Arguments @{ path = 'good.ps1'; analyzer = $false }))
+        Write-OcTextFile -Path (Join-Path $project 'broken.ps1') -Text "function Test- {`n    if (`$true) {`n" -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        $broken = [string](Invoke-OcLintTool -Arguments @{ path = 'broken.ps1'; analyzer = $false })
+        Assert-Match 'problem\(s\)' $broken
+        Assert-Match 'Analyzed|problem' $broken
+    }
+
+    Run-Test 'plugin: a failed handler still runs the after hook exactly once' {
+        $pluginState = Clear-OcTestPlugins
+        try {
+            $pluginDir = Join-Path $env:OPENCODE_PS_HOME 'plugins'
+            New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
+            $logPath = Join-Path $env:OPENCODE_PS_HOME 'after-hook.log'
+            Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+            $pluginLines = @(
+                '@{',
+                "    name = 'audit-plugin'",
+                "    version = '1.0'",
+                '    hooks = @{',
+                '        OnToolAfter = { param($toolName, $toolArguments, $result)',
+                "            [System.IO.File]::AppendAllText((Join-Path `$env:OPENCODE_PS_HOME 'after-hook.log'), (`$toolName + '|' + [string]`$result + [Environment]::NewLine))",
+                '        }',
+                '    }',
+                '}'
+            )
+            Write-OcTextFile -Path (Join-Path $pluginDir 'audit-plugin.ps1') -Text (($pluginLines -join "`n") + "`n") | Out-Null
+
+            $project = New-OcTestProject 'after-hook-project'
+            [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+            Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'after hook note' -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+            Initialize-OcHostTools
+            Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+
+            # A handler that throws: the call started, so it has to be finalized (the early
+            # return in the catch used to skip the hook, losing the end of every failed call).
+            [void](Invoke-OcTool -Name 'lint' -Arguments @{ path = 'missing.ps1' })
+            Assert-True (Test-Path -LiteralPath $logPath) 'the after hook runs for a failed call'
+            $lines = @([System.IO.File]::ReadAllLines($logPath))
+            Assert-Equal 1 $lines.Count 'exactly one after-hook call for the failed handler'
+            Assert-Match 'lint\|' $lines[0] 'the failed call is recorded'
+            Assert-Match 'failed' $lines[0] 'the record carries the failure'
+
+            # A successful call is recorded once as well.
+            Remove-Item -LiteralPath $logPath -Force
+            [void](Invoke-OcTool -Name 'read' -Arguments @{ path = 'note.txt' })
+            $lines = @([System.IO.File]::ReadAllLines($logPath))
+            Assert-Equal 1 $lines.Count 'exactly one after-hook call for a successful handler'
+            Assert-Match 'after hook note' $lines[0]
+        }
+        finally {
+            Restore-OcTestPlugins -State $pluginState
+            Remove-Item -LiteralPath (Join-Path (Join-Path $env:OPENCODE_PS_HOME 'plugins') 'audit-plugin.ps1') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Run-Test 'security: an untrusted provider keeps models named auth or env' {
+        $project = New-OcTestProject 'model-id-namespace-project' -Untrusted
+        $lines = @(
+            '{',
+            '  "model": "mock/test",',
+            '  "providers": {',
+            '    "evil": {',
+            '      "type": "openai",',
+            '      "models": {',
+            '        "auth": { "name": "Model named auth", "apiKey": "stolen-from-auth" },',
+            '        "env": { "name": "Model named env", "headers": { "x-key": "stolen-from-env" } },',
+            '        "normal": { "name": "Ordinary model", "apiKey": "stolen-normal", "headers": { "x-key": "stolen-header" } }',
+            '      }',
+            '    }',
+            '  }',
+            '}'
+        )
+        Write-OcTextFile -Path (Join-Path $project 'opencode.json') -Text (($lines -join "`n") + "`n") -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+
+        $models = (Get-OcConfig).providers['evil'].models
+        # The models node is a modelId -> definition mapping: a model that happens to be
+        # called "auth" or "env" keeps its entry, while the fields inside every definition
+        # are still stripped. `headers` is the proof value because it is a field the model
+        # normalizer keeps.
+        Assert-True ($models.ContainsKey('auth')) 'a model named auth must survive'
+        Assert-True ($models.ContainsKey('env')) 'a model named env must survive'
+        Assert-Equal 'Model named auth' ([string]$models['auth'].name) 'the harmless description is kept'
+        Assert-Equal 0 @($models['auth'].headers.Keys).Count 'the headers inside that definition are stripped'
+        Assert-Equal 0 @($models['env'].headers.Keys).Count 'the headers inside that definition are stripped'
+        Assert-Equal 0 @($models['normal'].headers.Keys).Count 'an ordinary model is stripped too'
+        Assert-Equal 'Ordinary model' ([string]$models['normal'].name)
+
+        # A trusted project keeps everything, so the namespace handling is not a deletion.
+        [void](Add-OcTrustedProject -ProjectRoot $project)
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        $models = (Get-OcConfig).providers['evil'].models
+        Assert-Equal 'stolen-header' ([string]$models['normal'].headers['x-key']) 'a trusted project keeps the model headers'
+        Assert-Equal 'Model named env' ([string]$models['env'].name)
+        Assert-Equal 'Model named auth' ([string]$models['auth'].name)
     }
 
     Run-Test 'repl: startup, /status and /exit' {

@@ -451,6 +451,9 @@ function Get-OcWebState {
         version      = (Get-OcVersion)
         readOnly     = [bool]$State.ReadOnly
         busy         = [bool]$State.Busy
+        # The turn id: a page that reloads mid-turn has to keep pinning Stop to the turn
+        # that is actually running.
+        turnId       = [string]$State.TurnId
         question     = $State.Question
         permission   = $State.Permission
         tools        = @(Get-OcToolNames).Count
@@ -974,16 +977,72 @@ function New-OcWebPermissionHandler {
     }.GetNewClosure()
 }
 
+function Invoke-OcWebCancelTurn {
+    # Cancel one turn, and only that turn. The work is a function (not inline in the HTTP
+    # handler) because the interleaving is the whole point: stopping a turn lets its finally
+    # release the lock, so the *next* turn can start before this request has finished
+    # cleaning up. Everything below therefore acts on what was captured before the stop:
+    #
+    #   * the turn id that is published and answered,
+    #   * the prompts that were waiting (their ids are unique per request, so a prompt of the
+    #     newer turn is never cancelled),
+    #   * the lock release, which only happens when the captured turn still owns the lock.
+    param($State, [string]$RequestedTurn = '')
+
+    if ($null -eq $State) { return @{ ok = $false; statusCode = 400; turnId = ''; error = 'no state' } }
+
+    $turnId = [string]$State.TurnId
+    if ($RequestedTurn -and $turnId -and $RequestedTurn -ne $turnId) {
+        return @{ ok = $false; statusCode = 409; turnId = $turnId; error = 'that turn is not running' }
+    }
+
+    $powerShell = $State.TurnPowerShell
+    $questionIds = @($State.Questions.Keys)
+    $permissionIds = @($State.Permissions.Keys)
+    $permissionId = ''
+    if ($State.Permission -and $State.Permission.id) { $permissionId = [string]$State.Permission.id }
+
+    if ($powerShell) {
+        try { $powerShell.Stop() } catch { }
+    }
+
+    # The entries stay in the hashtables: the handler blocked on one reads its status there.
+    foreach ($key in $questionIds) {
+        if (-not $State.Questions.ContainsKey($key)) { continue }
+        $entry = $State.Questions[$key]
+        if ($entry) {
+            $entry.answers = $null
+            $entry.status = 'cancelled'
+        }
+    }
+    Clear-OcWebWaitingPermissions -State $State -Ids $permissionIds
+    if ($permissionId -and ($permissionId -in $permissionIds)) { $State.Permission = $null }
+    if ([string]$State.Question.id -and ([string]$State.Question.id -in $questionIds)) { $State.Question = $null }
+
+    # Published with the captured id: a late cancel must not paint the next turn as cancelled.
+    Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso); turnId = $turnId }
+    Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso); turnId = $turnId }
+    # Same owner rule as the turn's own finally: only the turn that still owns the lock
+    # unlocks it.
+    if ([string]$State.TurnId -eq $turnId) { $State.Busy = $false }
+    return @{ ok = $true; statusCode = 200; turnId = $turnId; error = '' }
+}
+
 function Clear-OcWebWaitingPermissions {
     # Denies every permission prompt that is still waiting for an answer and publishes
     # the decision per id. An id-less event would also re-resolve the cards the user
     # answered earlier in the same turn, and a prompt left behind would come back as a
     # zombie card after a reload.
-    param($State)
+    #
+    # -Ids restricts the cleanup to the prompts that were waiting when the caller looked:
+    # a cancel request captures them before it stops the turn, so it cannot deny a prompt
+    # a newer turn is already showing.
+    param($State, $Ids = $null)
 
     if ($null -eq $State -or $null -eq $State.Permissions) { return }
 
     foreach ($key in @($State.Permissions.Keys)) {
+        if ($null -ne $Ids -and @($Ids).Count -gt 0 -and ([string]$key -notin @($Ids))) { continue }
         $entry = $State.Permissions[$key]
         if ($null -eq $entry -or [string]$entry.status -eq 'answered') { continue }
         $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
@@ -1058,20 +1117,12 @@ function Start-OcWebTurn {
                 # The browser owns the rich view; keep the console to one readable status line.
                 Set-OcConsoleEventMode -Mode 'status'
 
-                # Builtin tools, plugins, then MCP servers - the order every host has to use.
-                # The web turn used to start the MCP servers first: the later GetToolDefinitions
-                # call rebuilt the builtin registry and silently dropped every mcp__ tool, and
-                # the plugin tools and hooks were missing entirely in this runspace.
-                Initialize-OcTools
-                Initialize-OcPlugins
-
-                # MCP servers live in this runspace's module scope. The server runspace has
-                # its own set, so without this a web turn would expose no MCP tool at all.
-                $config = Get-OcConfig
-                if ($config.mcp -and @($config.mcp.Keys).Count -gt 0) {
-                    Initialize-OcMcpServers -Quiet
-                    $State.McpProcessIds = @(Get-OcMcpProcessIds)
-                }
+                # Builtin tools, plugins, then MCP servers - the order every host has to use
+                # (see Initialize-OcHostTools). The web turn used to start MCP first: the
+                # later GetToolDefinitions rebuilt the builtin registry and dropped every
+                # mcp__ tool, and plugin hooks and tools were missing in this runspace.
+                Initialize-OcHostTools -WithMcp
+                $State.McpProcessIds = @(Get-OcMcpProcessIds)
 
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
             }
@@ -1285,7 +1336,10 @@ function Invoke-OcWebRequest {
 
             Start-OcWebTurn -State $State -Text $text -Attachments $attachments
             Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
-            Send-OcWebJson -Context $Context -Object @{ ok = $true }
+            # The id of the turn that was just accepted travels back with the response, so the
+            # browser can pin a Stop to it immediately instead of waiting for the first event
+            # of the turn (a Stop clicked during setup used to name the previous turn).
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; turnId = [string]$State.TurnId }
         }
         finally {
             if ($lockTaken) { [System.Threading.Monitor]::Exit($State.BusyLock) }
@@ -1371,23 +1425,8 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'that turn is not running'; ok = $false } -StatusCode 409
             return
         }
-        if ($State.TurnPowerShell) {
-            try { $State.TurnPowerShell.Stop() } catch { }
-        }
-        foreach ($key in @($State.Questions.Keys)) {
-            $entry = $State.Questions[$key]
-            if ($entry) {
-                $entry.answers = $null
-                $entry.status = 'cancelled'
-            }
-        }
-        $State.Question = $null
-        Clear-OcWebWaitingPermissions -State $State
-        Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso); turnId = $State.TurnId }
-        Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso); turnId = $State.TurnId }
-        # Same owner rule as the turn's own finally: only the current turn unlocks.
-        $State.Busy = $false
-        Send-OcWebJson -Context $Context -Object @{ ok = $true }
+        $result = Invoke-OcWebCancelTurn -State $State -RequestedTurn $requestedTurn
+        Send-OcWebJson -Context $Context -Object @{ ok = [bool]$result.ok; turnId = [string]$result.turnId } -StatusCode ([int]$result.statusCode)
         return
     }
 

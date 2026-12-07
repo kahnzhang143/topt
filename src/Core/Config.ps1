@@ -881,20 +881,29 @@ function Remove-OcUntrustedProjectFields {
 }
 
 function Remove-OcUntrustedProviderFields {
-    # Removes baseURL/host/profile/tokenEnv/auth/headers/apiKey/apiKeyEnv/env at any depth
-    # of an untrusted provider definition and returns the cleaned copy. The recursion is
-    # depth bounded: the provider shape only has two or three levels, a deeper one is not
-    # understood and is not worth trusting either.
-    param($Definition, [string]$Path = 'providers', [ref]$Skipped = $null, [int]$Depth = 0)
+    # Removes baseURL/host/profile/tokenEnv/auth/headers/apiKey/apiKeyEnv/env from an
+    # untrusted provider definition and returns the cleaned copy. The recursion is schema
+    # aware: a provider definition holds *fields*, but its `models` node is a
+    # modelId -> definition mapping, so a model that happens to be called "auth" or "env"
+    # keeps its entry (only the fields inside its definition are stripped).
+    #
+    # The recursion is depth bounded. A deeper shape is not understood, and "not understood"
+    # is not trusted: the subtree is dropped (fail closed) instead of being returned as-is.
+    param($Definition, [string]$Path = 'providers', [ref]$Skipped = $null, [int]$Depth = 0, [switch]$KeysAreIds)
 
     if ($null -eq $Definition) { return $null }
-    if ($Depth -gt 5) { return $Definition }
+    if ($Depth -gt 5) {
+        if ($Skipped) { $Skipped.Value += ($Path + ' (deeper than the supported provider shape; removed)') }
+        return $null
+    }
 
     if ($Definition -is [System.Collections.IEnumerable] -and -not ($Definition -is [string]) -and $Definition -isnot [System.Collections.IDictionary]) {
         $items = New-Object System.Collections.ArrayList
         $index = 0
         foreach ($item in $Definition) {
-            [void]$items.Add((Remove-OcUntrustedProviderFields -Definition $item -Path ($Path + '[' + $index + ']') -Skipped $Skipped -Depth ($Depth + 1)))
+            $stripped = Remove-OcUntrustedProviderFields -Definition $item -Path ($Path + '[' + $index + ']') -Skipped $Skipped -Depth ($Depth + 1)
+            # A refused (over deep) or empty item is dropped rather than kept as null.
+            if ($null -ne $stripped) { [void]$items.Add($stripped) }
             $index++
         }
         return , $items.ToArray()
@@ -903,10 +912,12 @@ function Remove-OcUntrustedProviderFields {
     $canonical = ConvertTo-OcHashtable -InputObject $Definition
     if ($canonical -isnot [System.Collections.IDictionary]) { return $canonical }
 
-    foreach ($field in @('baseURL', 'host', 'profile', 'tokenEnv', 'auth', 'headers', 'apiKey', 'apiKeyEnv', 'env')) {
-        if ($canonical.Contains($field)) {
-            $canonical.Remove($field)
-            if ($Skipped) { $Skipped.Value += ($Path + '.' + $field) }
+    if (-not $KeysAreIds) {
+        foreach ($field in @('baseURL', 'host', 'profile', 'tokenEnv', 'auth', 'headers', 'apiKey', 'apiKeyEnv', 'env')) {
+            if ($canonical.Contains($field)) {
+                $canonical.Remove($field)
+                if ($Skipped) { $Skipped.Value += ($Path + '.' + $field) }
+            }
         }
     }
 
@@ -914,7 +925,16 @@ function Remove-OcUntrustedProviderFields {
         $value = $canonical[$key]
         if ($null -eq $value) { continue }
         if ($value -is [System.Collections.IDictionary] -or ($value -is [System.Collections.IEnumerable] -and -not ($value -is [string]))) {
-            $canonical[$key] = Remove-OcUntrustedProviderFields -Definition $value -Path ($Path + '.' + [string]$key) -Skipped $Skipped -Depth ($Depth + 1)
+            # The mapping node keeps its keys; everything below is a definition again.
+            $childKeysAreIds = ([string]$key -eq 'models')
+            $cleaned = Remove-OcUntrustedProviderFields -Definition $value -Path ($Path + '.' + [string]$key) -Skipped $Skipped -Depth ($Depth + 1) -KeysAreIds:$childKeysAreIds
+            if ($null -eq $cleaned) {
+                # Depth overflow: the subtree was refused rather than kept.
+                $canonical.Remove($key)
+            }
+            else {
+                $canonical[$key] = $cleaned
+            }
         }
     }
     return $canonical

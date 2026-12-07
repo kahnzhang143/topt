@@ -1026,6 +1026,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 本轮**未做**（报告归为路线图或测试建议，非已确认缺陷）：调用级 `ToolResult`（现以「报告优先 + 嵌套透明」达到同等效果，共享 last-status 仍是已知边界）、原生子进程退出码检查、`patch` 的「第二次提交失败但回滚成功 / 回滚也失败」两个注入用例（目前回滚失败分支只有代码审查与既有的真实写失败用例覆盖）、Web 预热 RunspacePool、企业 profile / GPO、`webfetch` SSRF 拦截、Web 启动令牌（仍按你此前选择保留）。
 
+### 第十三轮迭代（2026-12-07）
+
+固定版本闭环复审（`topt_system_recheck_ab2e34a_20261207.html`，基线 `44c4c9a` → 当前 `ab2e34a`）确认原 27 项中 15 项已修、3 项部分修复、9 项延期，并新增 7 项回归/测试/状态缺口（N01–N07）。本轮先把 3 项「修复未闭环」与 7 项新增全部收掉；延期项如实留在下面。
+
+| ID | 内容 |
+|---|---|
+| F02-R（P1） | **自动发现的技能/命令根目录本身可以把信任边界搬到外面**：`Read-OcContextFile` 比较的是「文件 vs 它被发现的根」，把 `project\.opencode\skills`（或 `.opencode` 祖先、`.opencode\commands`）换成指向外部目录的 Junction 后，文件与根**一起**解析到外部，比较为真（原用例只链接了根里的子目录）。新增 `Test-OcContextRoot`：发现根记录 `Path + Source + AuthorityRoot`，项目自动根对**稳定的项目目录**校验、全局根对数据目录校验、用户显式 `skills.paths` 不校验（那是用户自己的选择）；技能条目另存 `authorityRoot`，加载时再校验一次；命令根同样处理 |
+| F06-R（P1） | **parallel tasks worker 不加载插件，仍绕过 read 拦截**：worker 是全新 runspace，只 `Initialize-OcTools`，`$script:PluginHooks` 为空，父插件拒 read 却被 tasks 绕过。新增 `Initialize-OcHostTools`（builtin tools → plugins → 可选 MCP），tasks worker、CLI 主机、并行工具 worker、Web 回合四处统一使用（CLI 的 MCP 启动时机保持不变） |
+| F08-R（P1） | **取消清理仍可打到新回合，前端也不过过滤旧 turn 事件**：取消在 `Stop()` **之后**才读 `$State.TurnId`，而 Stop 会让回合 finally 解锁，B 可在清理前启动；于是取消清掉 B 的提问/审批、以 B 的 id 发 `done` 并无条件解锁。现在取消逻辑抽成 `Invoke-OcWebCancelTurn`（可单测）：进入时先快照 turnId / PowerShell / 提问与审批 id，清理只动快照内的记录（条目保留，阻塞中的 handler 仍能读到状态），事件只带快照 id，只有 `State.TurnId` 仍等于快照时才解锁；`/api/chat` 返回 `turnId`、`/api/state` 暴露 `turnId`；前端新增 `turngate.js` 单点规则（当前回合运行中丢弃别的回合事件，空闲时才采纳新 id），取消失败也不再静默吞掉 |
+| N01（P2） | **别名检查误用于非文件资源**：只要参数里有 `path` 就把别名按工具自身动作判定，于是 grep 的 pattern、git 的 action 被路径规则污染（`src=deny` 会连 `pattern=src` 一起拒；`git diff -- path` 由 allow 变 ask）。注册表现在显式声明 `-PathResource`（read/write/edit/list/lint），只有文件资源才做别名展开 |
+| N02（P2） | **lint 全部跳过仍报 clean**：`Count=0` 时提前返回「no problems」，`Skipped` 提示永不显示。现在返回 `Analyzed/Skipped/Candidates` 并分四种输出：真有问题、部分跳过、**nothing was analyzed**（显式目标被拒或整目录跳过）、真正干净（`no problems in N file(s)`） |
+| N03（P3） | **全量/增量 Markdown 不再共享规范化与围栏规则**：`renderMarkdown` 去 NUL / 归一 CRLF，而 `stableBoundary`、`renderMarkdownIncremental` 用**原文**算偏移；围栏判定也各写一份（`` ```bad`info `` 被增量侧当 opener）。现在统一 `normalizeMarkdownText` + `classifyFenceLine`，三个入口共用；前端新增「逐前缀」属性测试（7 类文档、每个长度都必须全量 == 增量） |
+| N04（P2） | **handler 抛错时 OnToolAfter 不再调用**：catch 里的 `return` 早于 hook，做审计/统计的插件丢失每次失败调用的结束记录。现在失败也走完整收尾（限长 → 提示 → after 恰好一次，且带失败结果），hook 自己抛错也不会覆盖工具结果 |
+| N05（P3） | **递归字段剥离误删名为 auth/env 的模型条目**：`models` 是 modelId→定义 的映射，键是名字不是字段。剥离改为 schema 感知（映射节点保留键、定义节点才剥字段），并且深度超过上限时**整体丢弃**（fail closed），不再原样返回 |
+| N06（P2） | **测试 catch-all 吞掉断言失败**（我上一轮新增的符号链接用例）：平台准备放 try，断言移到外面，权限不足时显式 SKIP；全文件同类构造已复查 |
+| N07（P2） | **回合异常时 `Get-OcTurnStatus` 仍是 running 或上次 completed**：回合入口先置 running，前置（配置/会话/模型）失败、循环内异常（如 provider 401）、`Invoke-OcRun` 前置失败全部记录 error 并保留原异常；退出码语义不变 |
+
+**文档校准**（复审指出的表述歧义，已改正）：F18 新增的是 `New-OcProviderError`（原 `New-OcHttpError` 仍在，负责构造传输异常）；递归剥离的深度上限现在是 fail closed，不再写「任意深度」；`Undo-OcAllSnapshots` 返回的是汇总（恢复数 + 失败路径 + 原因），不是逐项明细；F05 现在用 `Get-OcAgentToolPolicy` 的 `Restricted` 标志（不是「空数组判断」——PowerShell 管道会把 `return @()` 变成 `$null`）。
+
+**本轮测试**：新增/扩展 PowerShell 用例——发现根 Junction（skills / commands / `.opencode` 祖先三条路径 + 用户显式路径仍可用 + `Test-OcContextRoot` 单点判定）、tasks worker 的插件门禁（拦截生效 + 去掉插件后同一批能读到内容的对照）、取消的快照语义（假 PowerShell 的 `Stop` 在停止期间启动 B：B 的审批保留、B 仍 busy、事件仍属 A、命名 A 的取消 409、空闲取消无害）、非文件资源的授权一致性（grep/glob pattern 与 git action 带不带 path 结论一致，文件资源仍按别名 deny）、lint 四种输出、after hook 恰好一次（失败与成功各一）、模型名 auth/env 的命名空间（未受信剥离字段 / 信任后保留）、回合错误状态（模型解析失败与 provider 401）。前端新增：逐前缀等价性、共享规范化与围栏分类、turngate 陈旧事件规则。合计 **178 PowerShell**（5.1 与 7）+ **24 前端**。
+
+**仍未修（延期，如实保留，未算作新增）**：F09（运行中会话变更的串行化与版本校验）、F11（跨 runspace/进程持久化事务）、F14（摘要链与 fallback 事实、单回合预算）、F16（模型流的完成标志与可停止读取）、F17（SSE/MCP/请求体的分层预算）、F19（MCP isError 与 git 退出状态的结构化上报 + 持久化重放）、F20（MCP HTTP id 关联与 stdio 超时悬挂读）、F21（MCP 名称碰撞与重启差量注销）、F23（刷新时审批卡与历史重建竞态）、R01–R07（导出/undo TOCTOU、安装枚举与 Junction、取消传播、原子替换故障矩阵、保留边界与 profile、schema 诊断、前端断线恢复）。这些需要协调器/事务层/协议层，不与安全补丁混在一个提交。
+
 ### 第十二轮迭代（2026-12-07）
 
 固定版本系统审查（`topt_system_audit_44c4c9a_20261207.html`，审查提交 `44c4c9a`）列出 27 项发现（8 P1 / 16 P2 / 3 P3）。逐条复核后分成「本轮修复」与「明确留待下一轮」，不再只报「剩三项」：

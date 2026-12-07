@@ -7,12 +7,18 @@ function Reset-OcCustomCommands {
 }
 
 function Get-OcCustomCommandRoots {
-    $roots = New-Object System.Collections.Generic.List[string]
-    $globalRoot = Join-Path (Get-OcDataDir) 'commands'
-    if (Test-Path -LiteralPath $globalRoot) { [void]$roots.Add($globalRoot) }
+    # Same shape as the skill search paths: the project's own .opencode\commands directory
+    # has to stay inside the project even when it is a junction (see Test-OcContextRoot),
+    # while the data directory root is validated against the data directory.
+    $roots = New-Object System.Collections.Generic.List[object]
 
-    $projectRoot = Join-Path (Get-OcProjectRoot) '.opencode\commands'
-    if (Test-Path -LiteralPath $projectRoot) { [void]$roots.Add($projectRoot) }
+    $dataDir = Get-OcDataDir
+    $globalRoot = Join-Path $dataDir 'commands'
+    if (Test-Path -LiteralPath $globalRoot) { [void]$roots.Add(@{ Path = $globalRoot; AuthorityRoot = $dataDir }) }
+
+    $projectRoot = Get-OcProjectRoot
+    $projectCommands = Join-Path $projectRoot '.opencode\commands'
+    if (Test-Path -LiteralPath $projectCommands) { [void]$roots.Add(@{ Path = $projectCommands; AuthorityRoot = $projectRoot }) }
 
     return $roots.ToArray()
 }
@@ -21,7 +27,12 @@ function Get-OcCustomCommands {
     if ($null -ne $script:CustomCommandsCache) { return $script:CustomCommandsCache }
 
     $commands = @{}
-    foreach ($root in @(Get-OcCustomCommandRoots)) {
+    foreach ($entry in @(Get-OcCustomCommandRoots)) {
+        $root = [string]$entry.Path
+        if (-not (Test-OcContextRoot -Path $root -AuthorityRoot ([string]$entry.AuthorityRoot))) {
+            Write-OcLogOnce -Key ("command-root-skipped:" + $root) -Message ("command directory ignored (it resolves outside " + [string]$entry.AuthorityRoot + "): " + $root)
+            continue
+        }
         foreach ($file in @(Get-ChildItem -LiteralPath $root -Filter '*.md' -File -ErrorAction SilentlyContinue)) {
             # A command file is expanded into the conversation automatically, so the same
             # rules as instructions and skills apply.

@@ -20,7 +20,12 @@ function Register-OcTool {
         [string]$Permission = '',
         [scriptblock]$Resource = $null,
         [string]$Source = 'builtin',
-        [bool]$Hidden = $false
+        [bool]$Hidden = $false,
+        # True when the tool's permission resource *is* a file path. Only those tools get the
+        # alias checks (see Get-OcToolPermissionPlan): a pattern (grep/glob) or a git action
+        # is authorized by its own rule, and applying a file path to it changed decisions -
+        # a deny on "src" would have denied the pattern "src" of an unrelated search.
+        [bool]$PathResource = $false
     )
 
     if (-not $Permission) { $Permission = $Name }
@@ -29,14 +34,15 @@ function Register-OcTool {
     if (-not $Parameters.properties) { $Parameters.properties = @{} }
 
     $script:Tools[$Name] = @{
-        name        = $Name
-        description = $Description
-        parameters  = $Parameters
-        handler     = $Handler
-        permission  = $Permission
-        resource    = $Resource
-        source      = $Source
-        hidden      = $Hidden
+        name         = $Name
+        description  = $Description
+        parameters   = $Parameters
+        handler      = $Handler
+        permission   = $Permission
+        resource     = $Resource
+        source       = $Source
+        hidden       = $Hidden
+        pathResource = $PathResource
     }
 }
 
@@ -426,20 +432,30 @@ function Invoke-OcToolCore {
     $spinnerState = $null
     if ($Spinner) { $spinnerState = Start-OcSpinner -Label $Name }
 
+    # A handler that started executing gets its OnToolAfter exactly once, failure included:
+    # the old early return in the catch skipped the hook, so an audit or statistics plugin
+    # lost the end of every failed call.
+    $failed = $false
+    $failureMessage = ''
     try {
         $result = & $tool.handler $argsHash
     }
     catch {
-        Write-OcLog -Level 'ERROR' -Message "tool $Name failed: $($_.Exception.Message)"
+        $failed = $true
+        $failureMessage = $_.Exception.Message
+        Write-OcLog -Level 'ERROR' -Message "tool $Name failed: $failureMessage"
         [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
-        return "Tool '$Name' failed: $($_.Exception.Message)"
+        $result = $null
     }
     finally {
         Stop-OcSpinner -Spinner $spinnerState
     }
 
     $text = ''
-    if ($null -eq $result) {
+    if ($failed) {
+        $text = "Tool '$Name' failed: $failureMessage"
+    }
+    elseif ($null -eq $result) {
         $text = '(no output)'
     }
     elseif ($result -is [string]) {
@@ -495,8 +511,10 @@ function Invoke-OcToolCore {
     $hint = Get-OcOutputHint -Text $text
     if ($hint) { $text += "`n$hint" }
 
-    # The matching OnToolAfter hook (see the before hook above).
-    Invoke-OcPluginToolAfter -ToolName $Name -Arguments $argsHash -Result $text
+    # The matching OnToolAfter hook (see the before hook above). It runs for every call whose
+    # handler started, and a hook that throws never replaces the tool's own result.
+    try { Invoke-OcPluginToolAfter -ToolName $Name -Arguments $argsHash -Result $text }
+    catch { Write-OcLog -Level 'WARN' -Message ("plugin OnToolAfter hook failed for {0}: {1}" -f $Name, $_.Exception.Message) }
 
     # The handler may already have reported an outcome of its own (a child runspace whose
     # command ended in a terminating error). Only default to success when nothing was
@@ -510,6 +528,31 @@ function Initialize-OcTools {
     $script:Tools = @{}
     Register-OcBuiltinTools
     $script:ToolsInitialized = $true
+}
+
+function Initialize-OcHostTools {
+    # The one place that stands up a runspace for an agent: builtin tools, then plugins,
+    # then (when asked) MCP servers. Every fresh runspace has to use it, because hand written
+    # orders drifted: the parallel task worker never loaded plugins (so a plugin that blocks
+    # a read was bypassed by tasks), and the web turn started MCP before the builtin registry
+    # and lost every mcp__ tool on the first definitions call.
+    #
+    # -WithMcp is for hosts that expose MCP tools to the model (the CLI and the web turn).
+    param([switch]$WithMcp)
+
+    Initialize-OcTools
+    Initialize-OcPlugins
+
+    if (-not $WithMcp) { return }
+
+    $config = $null
+    try { $config = Get-OcConfig } catch { $config = $null }
+    if ($null -eq $config -or $null -eq $config.mcp -or @($config.mcp.Keys).Count -eq 0) { return }
+
+    try { Initialize-OcMcpServers -Quiet }
+    catch {
+        Write-OcLogOnce -Key 'host-mcp-init' -Message ('MCP servers were not started: ' + $_.Exception.Message)
+    }
 }
 
 function Register-OcBuiltinTools {
@@ -530,7 +573,7 @@ function Register-OcBuiltinTools {
             limit  = @{ type = 'integer'; description = $readLimitHint }
         }
         required = @('path')
-    } -Handler { param($a) Invoke-OcReadTool -Arguments $a }
+    } -Handler { param($a) Invoke-OcReadTool -Arguments $a } -PathResource $true
 
     Register-OcTool -Name 'write' -Description 'Create or completely replace a text file. Creates missing parent directories. Prefer edit for small changes.' -Permission 'edit' -Parameters @{
         type = 'object'
@@ -539,7 +582,7 @@ function Register-OcBuiltinTools {
             content = @{ type = 'string'; description = 'Full file content.' }
         }
         required = @('path', 'content')
-    } -Handler { param($a) Invoke-OcWriteTool -Arguments $a }
+    } -Handler { param($a) Invoke-OcWriteTool -Arguments $a } -PathResource $true
 
     Register-OcTool -Name 'edit' -Description 'Replace an exact string in a file. oldString must match once unless replaceAll is true. Read the file first.' -Permission 'edit' -Parameters @{
         type = 'object'
@@ -550,7 +593,7 @@ function Register-OcBuiltinTools {
             replaceAll = @{ type = 'boolean'; description = 'Replace every occurrence.' }
         }
         required = @('path', 'oldString', 'newString')
-    } -Handler { param($a) Invoke-OcEditTool -Arguments $a }
+    } -Handler { param($a) Invoke-OcEditTool -Arguments $a } -PathResource $true
 
     Register-OcTool -Name 'list' -Description 'List the entries of a directory (non-recursive).' -Permission 'list' -Parameters @{
         type = 'object'
@@ -558,7 +601,7 @@ function Register-OcBuiltinTools {
             path = @{ type = 'string'; description = 'Directory path relative to the project root.' }
         }
         required = @()
-    } -Handler { param($a) Invoke-OcListTool -Arguments $a }
+    } -Handler { param($a) Invoke-OcListTool -Arguments $a } -PathResource $true
 
     Register-OcTool -Name 'glob' -Description 'Find files by a glob pattern such as **/*.ps1. Searches the project root unless path is set.' -Permission 'glob' -Parameters @{
         type = 'object'
@@ -623,7 +666,7 @@ function Register-OcBuiltinTools {
             limit    = @{ type = 'integer'; description = 'Maximum findings (default 100).' }
         }
         required = @()
-    } -Handler { param($a) Invoke-OcLintTool -Arguments $a }
+    } -Handler { param($a) Invoke-OcLintTool -Arguments $a } -PathResource $true
 
     Register-OcTool -Name 'git' -Description 'Inspect git status, diff, log, show or branch, and commit staged changes. This tool does not run git add.' -Permission 'git' -Parameters @{
         type = 'object'
@@ -1656,6 +1699,8 @@ function Invoke-OcScriptAnalyzer {
 
     Import-Module PSScriptAnalyzer -ErrorAction Stop
     $targets = @()
+    $candidates = 0
+    $skipped = 0
     if (Test-Path -LiteralPath $Path -PathType Container) {
         # Analyzer messages can quote the offending source line, so a file whose real
         # target leaves the project (or is sensitive) is not analyzed.
@@ -1663,12 +1708,14 @@ function Invoke-OcScriptAnalyzer {
         foreach ($file in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Include '*.ps1', '*.psm1' -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -notmatch '\\\.git\\' } |
                 Select-Object -First 500)) {
-            if (Test-OcSensitivePath -Path $file.FullName -FollowLinks) { continue }
-            if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $projectRoot)) { continue }
+            $candidates++
+            if (Test-OcSensitivePath -Path $file.FullName -FollowLinks) { $skipped++; continue }
+            if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $projectRoot)) { $skipped++; continue }
             $targets += $file.FullName
         }
     }
     else {
+        $candidates = 1
         if (Test-OcSensitivePath -Path $Path -FollowLinks) {
             throw 'This file is sensitive, so it is not analyzed.'
         }
@@ -1677,7 +1724,9 @@ function Invoke-OcScriptAnalyzer {
         }
         $targets += $Path
     }
-    if ($targets.Count -eq 0) { return @{ Count = 0; Lines = @() } }
+    if ($targets.Count -eq 0) {
+        return @{ Count = 0; Lines = @(); Analyzed = 0; Skipped = $skipped; Candidates = $candidates }
+    }
 
     $lines = @()
     $count = 0
@@ -1690,8 +1739,11 @@ function Invoke-OcScriptAnalyzer {
         }
     }
     return @{
-        Count = $count
-        Lines = $lines
+        Count     = $count
+        Lines     = $lines
+        Analyzed  = $targets.Count
+        Skipped   = $skipped
+        Candidates = $candidates
     }
 }
 
@@ -1713,6 +1765,7 @@ function Get-OcSyntaxCheckLines {
     $lines = @()
     $count = 0
     $skipped = 0
+    $candidates = $files.Count
     foreach ($file in $files) {
         $label = Format-OcPath -Path $file.FullName -Root $projectRoot
         # A syntax error message quotes the line it came from, so the same rule as grep
@@ -1728,9 +1781,11 @@ function Get-OcSyntaxCheckLines {
         }
     }
     return @{
-        Count = $count
-        Lines = $lines
-        Skipped = $skipped
+        Count      = $count
+        Lines      = $lines
+        Skipped    = $skipped
+        Analyzed   = $files.Count - $skipped
+        Candidates = $candidates
     }
 }
 
@@ -1772,23 +1827,42 @@ function Invoke-OcLintTool {
         $result = Get-OcSyntaxCheckLines -Target $target -Limit $limit
     }
 
+    $skipped = 0
+    if ($result.ContainsKey('Skipped')) { $skipped = [int]$result.Skipped }
+    $analyzed = 0
+    if ($result.ContainsKey('Analyzed')) { $analyzed = [int]$result.Analyzed }
+    elseif ($result.Count -gt 0) { $analyzed = 1 }
+
     $header = 'Lint {0} ({1}): {2} problem(s)' -f $relative, $engine, $result.Count
-    if ($result.Count -eq 0) {
-        if ($engine -eq 'syntax') {
-            return ('Lint {0} (syntax check): no problems. Install PSScriptAnalyzer for rule-based findings.' -f $relative)
+    if ($result.Count -gt 0) {
+        $lines = @($header)
+        foreach ($line in $result.Lines) { $lines += ('  ' + $line) }
+        if ($result.Count -gt $result.Lines.Count) {
+            $lines += ('  ... ' + ($result.Count - $result.Lines.Count) + ' more')
         }
-        return ($header + "`n(no findings)")
+        if ($skipped -gt 0) {
+            $lines += ('  ... ' + $skipped + ' file(s) skipped (sensitive, or resolving outside the project)')
+        }
+        return ($lines -join "`n")
     }
 
-    $lines = @($header)
-    foreach ($line in $result.Lines) { $lines += ('  ' + $line) }
-    if ($result.Count -gt $result.Lines.Count) {
-        $lines += ('  ... ' + ($result.Count - $result.Lines.Count) + ' more')
+    # Nothing was analyzed: saying "no problems" would claim a check that never ran. This
+    # happens for an explicit file that is sensitive or resolves outside the project, and for
+    # a directory whose every candidate was skipped.
+    if ($analyzed -eq 0) {
+        $message = 'Lint {0} ({1}): nothing was analyzed - no file could be checked' -f $relative, $engine
+        if ($skipped -gt 0) {
+            $message += (' ({0} file(s) skipped: sensitive, or resolving outside the project)' -f $skipped)
+        }
+        return $message
     }
-    if ($result.ContainsKey('Skipped') -and [int]$result.Skipped -gt 0) {
-        $lines += ('  ... ' + [int]$result.Skipped + ' file(s) skipped (sensitive, or resolving outside the project)')
+
+    $clean = 'Lint {0} ({1}): no problems in {2} file(s)' -f $relative, $engine, $analyzed
+    if ($engine -eq 'syntax') { $clean += '. Install PSScriptAnalyzer for rule-based findings.' }
+    if ($skipped -gt 0) {
+        $clean += "`n" + ('  ... ' + $skipped + ' file(s) skipped (sensitive, or resolving outside the project)')
     }
-    return ($lines -join "`n")
+    return $clean
 }
 
 function Get-OcLintHint {
@@ -2302,7 +2376,10 @@ function Invoke-OcParallelTasks {
                         [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
                         [void](Set-OcConfigSource -Path $ConfigPath)
                         Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
-                        Initialize-OcTools
+                        # Builtin tools *and* plugins: a worker that only registers the builtin
+                        # ones silently loses the plugin gate (a plugin that blocks read was
+                        # bypassed by parallel tasks).
+                        Initialize-OcHostTools
                         $answer = [string](Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName)
                         $status = Get-OcLastToolStatus
                         $outcome.text = $answer

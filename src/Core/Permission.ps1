@@ -246,12 +246,19 @@ function Get-OcToolPermissionPlan {
 
     $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $ToolName -Arguments $Arguments)
 
-    # A file argument has more than one name (see Get-OcPathResourceAliases): the raw
+    # A *file* argument has more than one name (see Get-OcPathResourceAliases): the raw
     # spelling, the canonical project relative path and the resolved target of a link. The
     # tool's own rules are applied to all of them, so a targeted deny cannot be bypassed by
     # writing the path differently.
+    #
+    # Only a tool whose resource *is* a file path gets this treatment. grep/glob authorize a
+    # pattern and git an action; they happen to take a `path` argument as well, and turning
+    # that into a resource of the tool's action changed decisions that have nothing to do
+    # with a file rule (a deny on the directory "src" used to deny the pattern "src" of a
+    # search, and every "git diff -- path" turned an allow into an ask).
     $aliasResources = @()
-    if ($Arguments -is [System.Collections.IDictionary] -and $Arguments.Contains('path') -and $Arguments['path']) {
+    $usesPathResource = ($tool -and $tool.ContainsKey('pathResource') -and [bool]$tool.pathResource)
+    if ($usesPathResource -and $Arguments -is [System.Collections.IDictionary] -and $Arguments.Contains('path') -and $Arguments['path']) {
         $allAliases = @(Get-OcPathResourceAliases -Path ([string]$Arguments['path']))
         # The display resource is already checked below, so it is not repeated here.
         $aliasResources = @($allAliases | Where-Object { $_ -and [string]$_ -ne $resource })
