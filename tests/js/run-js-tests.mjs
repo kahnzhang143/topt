@@ -430,6 +430,72 @@ test("turngate: a stale turn event is dropped and never rewrites the identity", 
   assertEqual("turn-B", turngate.resolveTurnEvent("turn-A", idle, { type: "user", turnId: "turn-B" }).turnId);
 });
 
+test("turngate: events that arrive before the accepted id are held, then replayed", () => {
+  // The two channels (POST answer and SSE) have no guaranteed order. When the new turn's
+  // events arrive first, they must be held until the answer names the turn - dropping them
+  // loses the whole answer.
+  const gate = turngate.createGate();
+  gate.turnId = "turn-A";
+  gate.busy = true;
+  turngate.beginRequest(gate);
+  // The previous turn's late done is a leftover: dropped, not applied to the new view.
+  assertEqual("drop", turngate.gateEvent(gate, { type: "done", turnId: "turn-A" }).action,
+    "a late event of the finished turn is dropped while the new turn starts");
+  assertEqual("buffer", turngate.gateEvent(gate, { type: "text", turnId: "turn-B" }).action,
+    "the new turn's text is held until its id is known");
+  assertEqual("buffer", turngate.gateEvent(gate, { type: "done", turnId: "turn-B" }).action,
+    "the new turn's done is held too");
+  const replayed = turngate.adoptTurn(gate, "turn-B");
+  assertEqual(2, replayed.length, "both held events are released");
+  assertEqual("turn-B", replayed[0].turnId, "the released events keep their turn id");
+  assertEqual("turn-B", gate.turnId, "the accepted id is adopted");
+  assertEqual(false, gate.pending, "the request is no longer pending");
+  assertEqual(0, gate.buffered.length, "the buffer is emptied");
+  assertEqual("apply", turngate.gateEvent(gate, { type: "done", turnId: "turn-B" }).action,
+    "the same event applies when it arrives live afterwards");
+  assertEqual("turn-B", gate.turnId, "an applied event keeps the identity");
+});
+
+test("turngate: the accepted id first, then the events, applies directly", () => {
+  const gate = turngate.createGate();
+  gate.turnId = "turn-A";
+  gate.busy = true;
+  turngate.beginRequest(gate);
+  assertEqual(0, turngate.adoptTurn(gate, "turn-B").length, "nothing was held before the answer");
+  assertEqual("turn-B", gate.turnId);
+  assertEqual("apply", turngate.gateEvent(gate, { type: "text", turnId: "turn-B" }).action,
+    "a live event of the accepted turn applies");
+  assertEqual("apply", turngate.gateEvent(gate, { type: "done", turnId: "turn-B" }).action);
+  assertEqual("drop", turngate.gateEvent(gate, { type: "done", turnId: "turn-A" }).action,
+    "a late event of the previous turn is still dropped while the new turn runs");
+});
+
+test("turngate: a failed send drops what it held", () => {
+  const gate = turngate.createGate();
+  gate.turnId = "turn-A";
+  turngate.beginRequest(gate);
+  turngate.gateEvent(gate, { type: "text", turnId: "turn-Z" });
+  assertEqual(1, gate.buffered.length, "the candidate event was held");
+  turngate.endRequest(gate);
+  assertEqual(false, gate.pending, "the gate stops waiting");
+  assertEqual(0, gate.buffered.length, "a failed send keeps nothing");
+});
+
+test("turngate: a late cancel answer never rolls the identity back", () => {
+  const gate = turngate.createGate();
+  gate.turnId = "turn-B";
+  gate.busy = true;
+  turngate.adoptCancelAnswer(gate, "turn-A", "turn-A");
+  assertEqual("turn-B", gate.turnId, "a late cancel answer of an older turn is ignored");
+  gate.turnId = "turn-A";
+  turngate.adoptCancelAnswer(gate, "turn-A", "turn-A");
+  assertEqual("turn-A", gate.turnId, "an answer for the current turn keeps its id");
+  gate.turnId = "turn-A";
+  turngate.beginRequest(gate);
+  turngate.adoptCancelAnswer(gate, "turn-A", "turn-A");
+  assertEqual("turn-A", gate.turnId, "a pending request is left alone by a cancel answer");
+});
+
 console.log("");
 console.log("JS tests: " + tests + "  Failed: " + failures);
 process.exit(failures === 0 ? 0 : 1);

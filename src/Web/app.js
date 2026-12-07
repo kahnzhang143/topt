@@ -1,7 +1,7 @@
 // Application bootstrap: wires the transcript, sidebar, composer, settings and SSE stream.
 import { hydrateIcons } from "./icons.js";
 import { t, setLang, getLang, applyI18n } from "./i18n.js";
-import { resolveTurnEvent } from "./turngate.js";
+import { gateEvent, beginRequest, endRequest, adoptTurn, adoptCancelAnswer } from "./turngate.js";
 import { getJson, postJson, connectStream } from "./api.js";
 import { createTranscript } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
@@ -75,7 +75,12 @@ const state = {
   connected: false,
   snapshot: null,
   lastUsage: null,
-  sessionIdentity: ""
+  sessionIdentity: "",
+  // Turn gate (see turngate.js): the turn the view follows, whether a sent message is still
+  // waiting for its accepted id, and the events held in that window.
+  turnId: "",
+  pending: false,
+  buffered: []
 };
 
 hydrateIcons();
@@ -293,8 +298,10 @@ async function refreshState() {
     if (info.theme) { applyTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
     // The server owns the identity of the running turn: a reload mid-turn, or a chat
-    // response that arrived before the first event, must pin Stop to the right turn.
-    if (typeof info.turnId === "string") { state.turnId = info.turnId; }
+    // response that arrived before the first event, must pin Stop to the right turn. A
+    // snapshot is authoritative, so it also releases any events held while a sent message
+    // was waiting for its id; they are replayed once the id is known.
+    if (typeof info.turnId === "string") { replayEvents(adoptTurn(state, info.turnId)); }
     // A reload during a pending question must bring the card back, and the same
     // holds for a permission card: the turn is blocked until it is answered.
     if (info.question && info.question.id && !transcript.hasQuestion(info.question.id)) {
@@ -360,6 +367,9 @@ function sendMessage(text, images) {
   transcript.beginTurn(text, images ? images.length : 0);
   setBusy(true);
   setActivity(t("activity.waiting"));
+  // The accepted id is not known yet: the new turn's events may already be arriving, so they
+  // are held instead of being read as stale (see turngate.js).
+  beginRequest(state);
   const body = { text: text };
   if (images && images.length) {
     body.images = images.map(function (image) {
@@ -369,14 +379,17 @@ function sendMessage(text, images) {
   postJson("/api/chat", body).then(function (result) {
     if (result && result.error) {
       transcript.showError(result.error);
+      endRequest(state);
       setBusy(false);
       return;
     }
     // The server hands the id of the accepted turn back with the response, so a Stop
-    // clicked during setup pins *this* turn instead of the previous one.
-    if (result && result.turnId) { state.turnId = String(result.turnId); }
+    // clicked during setup pins *this* turn instead of the previous one. Adopting it also
+    // releases the events that arrived before this answer; they are replayed in order.
+    replayEvents(adoptTurn(state, result && result.turnId));
   }).catch(function (err) {
     transcript.showError(err.message || t("toast.requestFailed"));
+    endRequest(state);
     setBusy(false);
   });
 }
@@ -384,9 +397,12 @@ function sendMessage(text, images) {
 function cancelTurn() {
   // The turn id pins the request to the turn the user is looking at: cancelling a turn
   // that already finished must not unlock the next one. A failure is surfaced (the server
-  // answers 409 when the turn it names is no longer running).
-  postJson("/api/cancel", { turnId: state.turnId || "" }).then(function (result) {
-    if (result && result.turnId) { state.turnId = String(result.turnId); }
+  // answers 409 when the turn it names is no longer running). The answer only rebinds the
+  // view when the turn it named is still the current one - a late answer must not roll the
+  // identity back while a newer turn runs.
+  const requested = state.turnId || "";
+  postJson("/api/cancel", { turnId: requested }).then(function (result) {
+    adoptCancelAnswer(state, requested, result && result.turnId);
   }).catch(function (err) {
     toastError(err, t("toast.requestFailed"));
     refreshState();
@@ -414,11 +430,19 @@ function openSession(id) {
 
 /* ---------------- SSE ---------------- */
 
+function replayEvents(events) {
+  // A held event goes through the same path as a live one: by now the accepted id is known,
+  // so it is applied (or dropped if it belongs to another turn).
+  for (let index = 0; index < events.length; index++) { handleEvent(events[index]); }
+}
+
 function handleEvent(event) {
   // A turn owns its events: a stale event from a finished turn is dropped instead of
-  // clearing the running turn's view or rewriting the id that Stop names (see turngate.js).
-  const decision = resolveTurnEvent(state.turnId, state.busy, event);
-  if (!decision.apply) { return; }
+  // clearing the running turn's view or rewriting the id that Stop names. While a sent
+  // message waits for its accepted id, events of an unknown turn are held, not dropped (see
+  // turngate.js).
+  const decision = gateEvent(state, event);
+  if (decision.action !== "apply") { return; }
   state.turnId = decision.turnId;
   switch (event.type) {
     case "ready":
