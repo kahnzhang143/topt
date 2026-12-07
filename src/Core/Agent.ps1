@@ -137,6 +137,7 @@ function Start-OpenCode {
     param($Options)
 
     $script:AppOptions = $Options
+    [void](Set-OcConfigSource -Path ([string]$Options.Config))
     $projectRoot = (Get-Location).Path
     if ($Options.Project) {
         $projectRoot = Resolve-OcPath -Path $Options.Project -Base (Get-Location).Path
@@ -647,6 +648,7 @@ function Invoke-OcAgentTurn {
                         $allowed = Invoke-OcPluginToolBefore -ToolName $toolName -Arguments $toolArguments
                         if (-not $allowed) {
                             $toolResult = 'Blocked by a plugin.'
+                            [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
                         }
                         else {
                             # The question tool owns the terminal, so it never gets a spinner.
@@ -657,9 +659,14 @@ function Invoke-OcAgentTurn {
                     }
                 }
 
-                $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) -InvalidArguments:([bool]$argumentError)
+                # The executor reports the real status; the text classifier is only the
+                # fallback (a plugin result, a replayed session, a parallel batch).
+                $toolStatus = Get-OcLastToolStatus
+                if ($argumentError) { $toolStatus = @{ ok = $false; errorCode = 'ARGUMENT_ERROR' } }
+                elseif ($toolStatus.ok) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
                 $toolOk = [bool]$toolStatus.ok
                 $toolErrorCode = [string]$toolStatus.errorCode
+                [void](Get-OcLastToolStatus -Reset)
                 $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
 
                 if (-not $Quiet) {
@@ -971,8 +978,7 @@ function Get-OcParallelToolResults {
         $autoYes = [bool]$parentOptions.Yes
         $nonInteractive = [bool]$parentOptions.NonInteractive
     }
-    $configPath = ''
-    if ($script:AppOptions -and $script:AppOptions.Config) { $configPath = [string]$script:AppOptions.Config }
+    $configPath = Get-OcConfigSourcePath
     try {
         foreach ($item in $items) {
             $powerShell = [powershell]::Create()
@@ -983,6 +989,7 @@ function Get-OcParallelToolResults {
                     # configuration would drop a gateway or policy file that is not in
                     # the standard locations.
                     [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $AgentName })
+                    [void](Set-OcConfigSource -Path $ConfigPath)
                     # Keep the parent's real permission state: forcing Yes/ReadOnly=$false
                     # here used to turn an unattended batch into an unfiltered one.
                     Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }

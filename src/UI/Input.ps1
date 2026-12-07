@@ -310,7 +310,11 @@ function Expand-OcFileMentions {
 
         if (Test-OcSensitivePath -Path $path -FollowLinks) {
             $relativeSensitive = Format-OcPath -Path $path -Root $projectRoot
-            $permission = Request-OcToolPermission -Action 'sensitive' -Resource $relativeSensitive -ToolName 'attach' -Arguments @{ path = $relativeSensitive }
+            # The visible name and the resolved target are both authorized, so a deny on
+            # the real file applies when it is reached through a link.
+            $sensitiveResources = @(Get-OcSensitivePathResources -Path $path -Root $projectRoot)
+            $permission = Request-OcToolPermission -Action 'sensitive' -Resource $relativeSensitive -ToolName 'attach' `
+                -Arguments @{ path = $relativeSensitive } -ExtraChecks @($sensitiveResources | ForEach-Object { @{ Action = 'sensitive'; Resource = $_ } })
             if (-not $permission.Allowed) {
                 Write-OcWarning (Get-OcText 'Skipped sensitive file: {0}' $relativeSensitive)
                 continue

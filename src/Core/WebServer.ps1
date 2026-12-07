@@ -537,7 +537,10 @@ function Get-OcWebTurns {
         foreach ($block in @($turn.blocks)) {
             if ($block.type -ne 'tool') { continue }
             if ($null -eq $block.result) { $block.result = ''; continue }
-            if ($block.result -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Blocked by permission|Denied|Missing required)") { $block.ok = $false }
+            # A replayed session only has the text, so classify it with the same anchored
+            # rules the live loop falls back to.
+            $status = Get-OcToolResultStatus -Result ([string]$block.result)
+            if (-not $status.ok) { $block.ok = $false }
         }
     }
 
@@ -1001,6 +1004,9 @@ function Start-OcWebTurn {
 
             Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
         [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
+        # Record the source in this runspace too: a tasks call started from here has
+        # to hand the same file to its own workers.
+        [void](Set-OcConfigSource -Path $ConfigPath)
 
             $prompt = $false
             try { $prompt = [bool](Get-OcConfig).ui.webPermissionPrompt } catch { $prompt = $false }
@@ -1796,9 +1802,6 @@ function Start-OcWebServer {
         # file has to travel with them: re-discovering configuration would silently lose
         # a gateway or policy file that is not in the standard locations.
         ConfigPath     = $(if ($script:AppOptions -and $script:AppOptions.Config) { [string]$script:AppOptions.Config } else { '' })
-        # The policy snapshot the runspaces were started with, so a running turn is not
-        # affected by a later settings change.
-        PolicyRevision = 0
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
         # A web turn runs in its own runspace, so it cannot see this runspace's MCP
         # child processes. It records their ids here and they are reaped when the
@@ -1914,6 +1917,8 @@ function Start-OcWebServer {
                     try {
                         Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                     [void](Initialize-OcConfig -Options @{ Project = $State.Project; Config = $ConfigPath; Model = $null; Agent = $null })
+                    # A workspace switch from this worker has to keep the same source.
+                    [void](Set-OcConfigSource -Path $ConfigPath)
                         Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = [bool]$State.ReadOnly; NonInteractive = $true }
                         # A recorded session can be gone (deleted by another tab): fall back
                         # to a new one here, and remember it so every request does not create

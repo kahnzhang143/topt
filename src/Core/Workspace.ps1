@@ -165,8 +165,10 @@ function Switch-OcWorkspace {
 
     # Everything below depends on the project root, so rebuild it from scratch.
     $configOptions = @{ Project = $target; Config = $null; Model = $null; Agent = $null }
-    if ($script:AppOptions -and $script:AppOptions.Config) { $configOptions.Config = $script:AppOptions.Config }
+    $sourcePath = Get-OcConfigSourcePath
+    if ($sourcePath) { $configOptions.Config = $sourcePath }
     [void](Initialize-OcConfig -Options $configOptions)
+    [void](Set-OcConfigSource -Path $sourcePath)
 
     $sessionOptions = @{ Project = $target; Config = $null; Model = $null; Agent = $null; Continue = $true }
     if ($SessionId) { $sessionOptions.Session = $SessionId }

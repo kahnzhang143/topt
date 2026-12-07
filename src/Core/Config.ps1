@@ -919,6 +919,26 @@ function Remove-OcUntrustedProjectFields {
     return $skipped
 }
 
+function Set-OcConfigSource {
+    # Remembers where the configuration came from (the -Config file, if any). Every
+    # runspace that initializes the config records it, so a tool that starts another
+    # runspace (a parallel task, a workspace switch) can hand the source on instead of
+    # silently re-discovering the configuration.
+    param([string]$Path = '')
+
+    if ($null -eq $script:AppOptions -or $script:AppOptions -isnot [System.Collections.IDictionary]) {
+        $script:AppOptions = @{}
+    }
+    if ($Path) { $script:AppOptions.Config = [string]$Path }
+    elseif (-not $script:AppOptions.Contains('Config')) { $script:AppOptions.Config = $null }
+    return (Get-OcConfigSourcePath)
+}
+
+function Get-OcConfigSourcePath {
+    if ($script:AppOptions -and $script:AppOptions.Config) { return [string]$script:AppOptions.Config }
+    return ''
+}
+
 function Initialize-OcConfig {
     param($Options)
 

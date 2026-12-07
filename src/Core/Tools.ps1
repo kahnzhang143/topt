@@ -76,21 +76,46 @@ function Get-OcToolDefinitions {
 }
 
 function Get-OcToolResultStatus {
-    # Classifies a tool result for the event stream: ok plus an error code. A refusal
-    # ("Permission denied by user for tool 'read'") used to fall through the old regex
-    # and the event said the call succeeded.
+    # Classifies a tool *result string*. The executor records the real status
+    # (Get-OcLastToolStatus) and that is what the agent loop uses; this text classifier
+    # is the fallback for results that arrive as text only (a replayed session, a
+    # plugin, a parallel batch). The patterns are anchored to the exact framework
+    # messages, so a file that merely mentions "Permission denied" is not misreported
+    # as a failed call.
     param([string]$Result, [switch]$InvalidArguments)
 
     $status = @{ ok = $true; errorCode = '' }
     if ($InvalidArguments) { return @{ ok = $false; errorCode = 'ARGUMENT_ERROR' } }
     if ([string]::IsNullOrEmpty($Result)) { return $status }
 
-    if ($Result -match 'Permission denied|Blocked by permission') {
+    $text = $Result.Trim()
+    if ($text -match "^Permission denied by user for tool '[^']+'\.?$") {
         return @{ ok = $false; errorCode = 'PERMISSION_DENIED' }
     }
-    if ($Result -match "^(Unknown tool:|Tool '.*' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Denied|Missing required)") {
+    if ($text -match '^Blocked by permission') {
+        return @{ ok = $false; errorCode = 'PERMISSION_DENIED' }
+    }
+    if ($text -match "^(Unknown tool:|Tool '[^']+' (failed|is missing)|Invalid JSON arguments|Blocked by a plugin|Missing required)") {
         return @{ ok = $false; errorCode = 'TOOL_ERROR' }
     }
+    return $status
+}
+
+function Set-OcLastToolStatus {
+    # The executor reports what happened here; the agent loop reads it instead of
+    # pattern matching the returned text.
+    param([string]$ErrorCode = '', [bool]$Ok = $true)
+
+    $script:OcLastToolErrorCode = [string]$ErrorCode
+    $script:OcLastToolOk = [bool]$Ok
+    return @{ ok = [bool]$Ok; errorCode = [string]$ErrorCode }
+}
+
+function Get-OcLastToolStatus {
+    param([switch]$Reset)
+
+    $status = @{ ok = [bool]$script:OcLastToolOk; errorCode = [string]$script:OcLastToolErrorCode }
+    if ($Reset) { [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true) }
     return $status
 }
 
@@ -103,21 +128,49 @@ function Get-OcToolSensitiveResource {
     return [string]$resources[0]
 }
 
+function Get-OcSensitivePathResources {
+    # The resources a path has to be authorized against: the path the caller asked for
+    # and, when it is (or goes through) a link, the resolved target. A rule that denies
+    # .env must apply when the file is reached through a link named notes.txt, so both
+    # names are checked rather than only the sensitive one being used as a boolean.
+    param([string]$Path, [string]$Root = '')
+
+    $resources = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrEmpty($Path)) { return $resources }
+    if (-not $Root) { $Root = Get-OcProjectRoot }
+
+    $requested = $Path
+    $canonical = $null
+    try { $canonical = Get-OcLinkResolvedPath -Path $Path } catch { $canonical = $null }
+
+    foreach ($item in @($requested, $canonical)) {
+        if ([string]::IsNullOrEmpty($item)) { continue }
+        $label = ''
+        try { $label = Format-OcPath -Path $item -Root $Root } catch { $label = $item }
+        if ($label -and -not $resources.Contains($label)) { [void]$resources.Add($label) }
+    }
+    return $resources
+}
+
 function Get-OcToolSensitiveResources {
     # Every sensitive resource a call touches, '' when nothing matches the sensitive
     # patterns. Returning all of them matters for a batch: patch used to authorize only
     # the first sensitive file, so a later denied one never reached the permission check.
-    # Each path is resolved through links first, so a symlink alias to .env is caught.
+    # A sensitive path contributes both its visible name and its resolved target, so a
+    # targeted deny on the real file is honoured through a link too.
     param([string]$ToolName, $Arguments)
 
     $resources = New-Object System.Collections.Generic.List[string]
     if ($null -eq $Arguments -or $Arguments -isnot [System.Collections.IDictionary]) { return $resources }
 
+    $root = Get-OcProjectRoot
     if ($Arguments.Contains('path') -and $Arguments['path']) {
         try {
-            $candidatePath = Resolve-OcPath -Path ([string]$Arguments['path']) -Base (Get-OcProjectRoot)
+            $candidatePath = Resolve-OcPath -Path ([string]$Arguments['path']) -Base $root
             if (Test-OcSensitivePath -Path $candidatePath -FollowLinks) {
-                [void]$resources.Add((Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)))
+                foreach ($item in @(Get-OcSensitivePathResources -Path $candidatePath -Root $root)) {
+                    if (-not $resources.Contains($item)) { [void]$resources.Add($item) }
+                }
             }
         }
         catch { }
@@ -127,10 +180,11 @@ function Get-OcToolSensitiveResources {
         foreach ($edit in @($Arguments['edits'])) {
             if ($null -eq $edit -or -not $edit.path) { continue }
             try {
-                $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base (Get-OcProjectRoot)
-                $label = Format-OcPath -Path $candidatePath -Root (Get-OcProjectRoot)
+                $candidatePath = Resolve-OcPath -Path ([string]$edit.path) -Base $root
                 if (Test-OcSensitivePath -Path $candidatePath -FollowLinks) {
-                    if (-not $resources.Contains($label)) { [void]$resources.Add($label) }
+                    foreach ($item in @(Get-OcSensitivePathResources -Path $candidatePath -Root $root)) {
+                        if (-not $resources.Contains($item)) { [void]$resources.Add($item) }
+                    }
                 }
             }
             catch { }
@@ -200,8 +254,11 @@ function Invoke-OcTool {
         [switch]$Spinner
     )
 
+    [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true)
+
     $tool = Get-OcTool -Name $Name
     if ($null -eq $tool) {
+        [void](Set-OcLastToolStatus -ErrorCode 'ARGUMENT_ERROR' -Ok $false)
         return "Unknown tool: $Name"
     }
 
@@ -212,6 +269,7 @@ function Invoke-OcTool {
     if ($tool.parameters.required) { $required = @($tool.parameters.required) }
     foreach ($key in $required) {
         if (-not $argsHash.Contains($key) -or $null -eq $argsHash[$key]) {
+            [void](Set-OcLastToolStatus -ErrorCode 'ARGUMENT_ERROR' -Ok $false)
             return "Tool '$Name' is missing required argument '$key'."
         }
     }
@@ -235,6 +293,7 @@ function Invoke-OcTool {
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash `
             -SensitiveResources $sensitiveResources -ExtraChecks $extraChecks
         if (-not $permission.Allowed) {
+            [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
             return "Permission denied by user for tool '$Name'."
         }
         if ($permission.EditedCommand) {
@@ -252,6 +311,7 @@ function Invoke-OcTool {
     }
     catch {
         Write-OcLog -Level 'ERROR' -Message "tool $Name failed: $($_.Exception.Message)"
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
         return "Tool '$Name' failed: $($_.Exception.Message)"
     }
     finally {
@@ -960,34 +1020,46 @@ function Receive-OcStreamRecords {
     # not grow while the command runs. Errors keep at most MaxErrors lines; host output
     # goes through the same character budget as the pipeline output.
     #
-    # Count and the indexer are used instead of enumeration: a PSDataCollection yields a
-    # blocking enumerator while the pipeline is still running, which made the caller wait
-    # for the whole command and silently disabled the timeout.
+    # Each record is taken with the indexer and then removed by position, never with
+    # Clear(): a snapshot count followed by Clear() drops records the command appended
+    # in between. Count/index/RemoveAt is also the only form that does not block -
+    # enumerating a PSDataCollection yields a blocking enumerator while the pipeline is
+    # still running, which would silently disable the caller's timeout.
     param($PowerShell, $ErrorLines, $InfoBuilder, [int]$MaxErrors = 200, [int]$MaxChars = 200000)
 
     $dropped = $false
     try {
         $errorStream = $PowerShell.Streams.Error
-        $errorCount = $errorStream.Count
-        for ($index = 0; $index -lt $errorCount; $index++) {
-            $record = $errorStream[$index]
+        $guard = 0
+        while ($errorStream.Count -gt 0 -and $guard -lt 100000) {
+            $guard++
+            $record = $null
+            try {
+                $record = $errorStream[0]
+                $errorStream.RemoveAt(0)
+            }
+            catch { break }
             if ($null -eq $record) { continue }
             if ($ErrorLines.Count -lt $MaxErrors) { [void]$ErrorLines.Add($record.ToString()) }
             else { $dropped = $true }
         }
-        if ($errorCount -gt 0) { $errorStream.Clear() }
     }
     catch { }
 
     try {
         $infoStream = $PowerShell.Streams.Information
-        $infoCount = $infoStream.Count
-        for ($index = 0; $index -lt $infoCount; $index++) {
-            $record = $infoStream[$index]
+        $guard = 0
+        while ($infoStream.Count -gt 0 -and $guard -lt 100000) {
+            $guard++
+            $record = $null
+            try {
+                $record = $infoStream[0]
+                $infoStream.RemoveAt(0)
+            }
+            catch { break }
             if ($null -eq $record -or $null -eq $record.MessageData) { continue }
             if (Add-OcBoundedText -Builder $InfoBuilder -Text ($record.MessageData.ToString() + "`n") -MaxChars $MaxChars) { $dropped = $true }
         }
-        if ($infoCount -gt 0) { $infoStream.Clear() }
     }
     catch { }
 
@@ -1983,8 +2055,7 @@ function Invoke-OcParallelTasks {
         $nonInteractive = [bool]$parentOptions.NonInteractive
     }
 
-    $configPath = ''
-    if ($script:AppOptions -and $script:AppOptions.Config) { $configPath = [string]$script:AppOptions.Config }
+    $configPath = Get-OcConfigSourcePath
 
     foreach ($task in $tasks) {
         if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
@@ -2000,6 +2071,7 @@ function Invoke-OcParallelTasks {
                 # The parent's -Config file travels with the worker (see the source in the
                 # parent runspace); otherwise the worker silently uses the discovered files.
                 [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
+                [void](Set-OcConfigSource -Path $ConfigPath)
                 Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                 Initialize-OcTools
                 Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName

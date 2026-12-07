@@ -727,12 +727,6 @@ Run-Test 'security: a sensitive file is recognized through a link' {
         Assert-True (Test-OcSensitivePath -Path $throughLink -FollowLinks) 'the resolved path has to be tested'
         Assert-False (Test-OcSensitivePath -Path $throughLink) 'without -FollowLinks only the visible path is tested'
 
-        # A read of a sensitive file reached through the junction is a sensitive read.
-        $script:Config.security.sensitivePatterns = @('**/.env', '**/secrets.*')
-        Write-OcTextFile -Path (Join-Path $outside '.env') -Text 'OUTSIDE_TOKEN=x' -Encoding ([System.Text.UTF8Encoding]::new($false))
-        $resources = @(Get-OcToolSensitiveResources -ToolName 'read' -Arguments @{ path = 'docs\.env' })
-        Assert-True ($resources.Count -ge 1) 'read through the junction must be treated as a sensitive read'
-
         # A file symlink hides the name of the file itself; needs developer mode or
         # elevation, so the host may not allow it.
         $alias = Join-Path $project 'notes.txt'
@@ -752,13 +746,29 @@ Run-Test 'security: a sensitive file is recognized through a link' {
             $grepCache = @{}
             Assert-True (Test-OcGrepSensitivePath -Path $alias -Cache $grepCache -LinkCache @{}) 'grep must skip the alias too'
 
+            # The resource list has to carry both names, so a rule aimed at the real file
+            # applies even when it is reached through the alias.
+            $aliasResources = @(Get-OcToolSensitiveResources -ToolName 'read' -Arguments @{ path = 'notes.txt' })
+            Assert-True ($aliasResources -contains 'notes.txt') ('the requested path must be a resource: ' + ($aliasResources -join ', '))
+            Assert-True ($aliasResources -contains '.env') ('the resolved target must be a resource: ' + ($aliasResources -join ', '))
+
             Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
             $script:PermissionAlways = @{}
             $script:CurrentAgent = 'build'
-            $script:Config.permissions['sensitive'] = @{ 'notes.txt' = 'deny' }
-            $result = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'notes.txt' })
-            Assert-Match 'Permission denied' $result
-            Assert-False ($result -match 'TOPT_TEST_SECRET') 'the secret must not be returned'
+
+            # A deny aimed at the real file only (not at the alias) has to block both the
+            # direct read and the read through the link.
+            $script:Config.permissions['sensitive'] = @{ '**/.env' = 'allow'; '**/secrets.*' = 'allow'; '**/notes.txt' = 'allow'; '.env' = 'deny' }
+            $direct = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = '.env' })
+            Assert-Match 'Permission denied' $direct
+            $throughAlias = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'notes.txt' })
+            Assert-Match 'Permission denied' $throughAlias 'a deny on the target must apply through the link'
+            Assert-False ($throughAlias -match 'TOPT_TEST_SECRET') 'the secret must not be returned'
+
+            # And a deny aimed at the alias alone still blocks the alias.
+            $script:Config.permissions['sensitive'] = @{ '.env' = 'allow'; 'notes.txt' = 'deny' }
+            $aliasOnly = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'notes.txt' })
+            Assert-Match 'Permission denied' $aliasOnly
             $script:Config.permissions['sensitive'] = @{}
             Remove-Item -LiteralPath $alias -Force -ErrorAction SilentlyContinue
         }
@@ -772,7 +782,7 @@ Run-Test 'security: a sensitive file is recognized through a link' {
     }
 }
 
-Run-Test 'tools: a patch write failure rolls the failing file back too' {
+Run-Test 'tools: patch commits several files and rolls back a failed write' {
     $project = New-OcTestProject 'patch-rollback-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
     $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
@@ -784,22 +794,14 @@ Run-Test 'tools: a patch write failure rolls the failing file back too' {
     Write-OcTextFile -Path $first -Text 'alpha' -Encoding ([System.Text.UTF8Encoding]::new($false))
     Write-OcTextFile -Path $second -Text 'beta' -Encoding ([System.Text.UTF8Encoding]::new($false))
 
-    # The read of the original content already happened for every file before the writes,
-    # so the rollback data exists; the point is that the file that fails is registered.
-    $states = @{}
-    $original = 'beta'
-    $states[$second] = @{ Path = $second; Original = $original; Current = 'beta-changed' }
-
-    Assert-Equal 'beta' $states[$second].Original
-
-    # A staged write never leaves a truncated target behind.
+    # A staged write never leaves a truncated target behind and cleans its temporary file.
     $atomicTarget = Join-Path $project 'atomic.txt'
     Write-OcTextFile -Path $atomicTarget -Text 'before' -Encoding ([System.Text.UTF8Encoding]::new($false))
     Write-OcTextFileAtomic -Path $atomicTarget -Text 'after' -Encoding ([System.Text.UTF8Encoding]::new($false))
     Assert-Equal 'after' ([System.IO.File]::ReadAllText($atomicTarget))
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $project -Filter '*.tmp' -Force -ErrorAction SilentlyContinue).Count 'no temporary file may be left behind'
 
-    # And a real patch through the tool still commits both files.
+    # A successful multi file patch commits every file.
     $result = [string](Invoke-OcTool -Name 'patch' -Arguments @{
             edits = @(
                 @{ path = $first; oldString = 'alpha'; newString = 'alpha2' },
@@ -809,6 +811,33 @@ Run-Test 'tools: a patch write failure rolls the failing file back too' {
     Assert-Match 'Patched 2 file' $result
     Assert-Equal 'alpha2' ([System.IO.File]::ReadAllText($first))
     Assert-Equal 'beta2' ([System.IO.File]::ReadAllText($second))
+
+    # Now inject a write failure on the *second* file: a read-only target makes the staged
+    # replace fail. The first file must be restored and the failure reported with the file
+    # that could not be put back.
+    $secondItem = Get-Item -LiteralPath $second
+    $secondItem.IsReadOnly = $true
+    try {
+        $failed = [string](Invoke-OcTool -Name 'patch' -Arguments @{
+                edits = @(
+                    @{ path = $first; oldString = 'alpha2'; newString = 'alpha3' },
+                    @{ path = $second; oldString = 'beta2'; newString = 'beta3' }
+                )
+            })
+        Assert-Match 'failed' $failed 'the write failure has to be reported'
+        Assert-Equal 'alpha2' ([System.IO.File]::ReadAllText($first)) 'the first file has to be rolled back'
+        Assert-Equal 'beta2' ([System.IO.File]::ReadAllText($second)) 'the failing file keeps its content'
+
+        $status = Get-OcLastToolStatus -Reset
+        Assert-False ([bool]$status.ok) 'a rolled back patch is a failed call'
+        Assert-Equal 'TOOL_ERROR' ([string]$status.errorCode)
+    }
+    finally {
+        $secondItem.IsReadOnly = $false
+    }
+
+    # The failure was reported to the caller, and the staged writes left nothing behind.
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $project -Filter '*topt-*.tmp*' -Force -ErrorAction SilentlyContinue).Count 'no staged file may be left behind after a failure'
 }
 
 Run-Test 'install: the install directory guards reject dangerous targets' {
@@ -864,6 +893,63 @@ Run-Test 'install: the install directory guards reject dangerous targets' {
     Assert-True (Test-Path -LiteralPath $plain) 'the refused directory must still exist'
 }
 
+Run-Test 'install: -WhatIf and a failed publish leave nothing behind' {
+    $installScript = Join-Path $root 'install.ps1'
+    $stdout = Join-Path $env:OPENCODE_PS_HOME 'install-side-out.txt'
+    $stderr = Join-Path $env:OPENCODE_PS_HOME 'install-side-err.txt'
+
+    function Invoke-InstallSideProbe {
+        param([string[]]$ScriptArguments)
+        $errorText = ''
+        $outputText = ''
+        $process = Start-Process -FilePath 'powershell' -ArgumentList (@(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installScript
+            ) + $ScriptArguments) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if (Test-Path -LiteralPath $stderr) { $errorText = [System.IO.File]::ReadAllText($stderr) }
+        if (Test-Path -LiteralPath $stdout) { $outputText = [System.IO.File]::ReadAllText($stdout) }
+        return @{ ExitCode = $process.ExitCode; Error = $errorText; Out = $outputText }
+    }
+
+    $target = Join-Path $env:OPENCODE_PS_HOME 'install-side-target'
+    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+
+    # -WhatIf: the plan is reported, nothing on disk or in the user PATH changes, and the
+    # preview must not fail on a staging directory that was never created.
+    $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target, '-AddToPath', '-WhatIf')
+    Assert-Equal 0 $probe.ExitCode ('a preview must succeed: ' + $probe.Error)
+    Assert-Match 'Nothing was changed' $probe.Out
+    Assert-False (Test-Path -LiteralPath $target) 'a preview must not create the install directory'
+    Assert-Equal $pathBefore ([Environment]::GetEnvironmentVariable('Path', 'User')) 'a preview must not touch the user PATH'
+
+    try {
+        # A real install, then a second one while a file of the live install is locked:
+        # the previous install has to stay complete.
+        $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target)
+        Assert-Equal 0 $probe.ExitCode ('the install must succeed: ' + $probe.Error)
+        Assert-True (Test-Path -LiteralPath (Join-Path $target '.topt-install.json')) 'the install marker must be written'
+
+        $locked = Join-Path $target 'locked.txt'
+        [System.IO.File]::WriteAllText($locked, 'x')
+        $handle = [System.IO.File]::Open($locked, 'Open', 'ReadWrite', 'None')
+        try {
+            $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target)
+            Assert-True ($probe.ExitCode -ne 0) 'a blocked publish must fail'
+            Assert-Match 'in use' $probe.Error
+            # Nothing was renamed away: the previous install is still exactly there.
+            Assert-True (Test-Path -LiteralPath (Join-Path $target '.topt-install.json')) 'the previous install must keep its marker'
+            Assert-True (Test-Path -LiteralPath (Join-Path $target 'src\Core\Util.ps1')) 'the previous install must keep its files'
+            Assert-True (Test-Path -LiteralPath (Join-Path $target 'topt.cmd')) 'the previous install must keep its launcher'
+        }
+        finally { $handle.Dispose() }
+
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-side-target-*' -Directory -ErrorAction SilentlyContinue).Count 'no staging or backup directory may be left behind'
+    }
+    finally {
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-side-target-*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
 Run-Test 'tools: a chatty command is capped while it runs' {
     $project = New-OcTestProject 'bounded-output-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -3646,6 +3732,60 @@ try {
             $script:AppOptions = $previousOptions
             Remove-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    Run-Test 'config: a web turn runspace passes the config on to its tasks workers' {
+        # The Web turn (and every API worker) runs in its own runspace, so a tasks call
+        # started from there is a second hop. Only the mock provider in the external file
+        # can serve the model, so the subagent has to actually reach it.
+        $project = New-OcTestProject 'config-multihop-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        $external = Join-Path $env:OPENCODE_PS_HOME 'config-multihop.json'
+        $externalConfig = @{
+            model     = 'mock/mock-tools'
+            providers = @{
+                mock = @{
+                    type    = 'openai'
+                    baseURL = "http://127.0.0.1:$($mockServer.Port)/v1"
+                    apiKey  = 'test-key'
+                    models  = @{ 'mock-tools' = @{ name = 'Mock Tools'; context = 32000; output = 4096; tools = $true } }
+                }
+            }
+        }
+        Write-OcTextFile -Path $external -Text (ConvertTo-OcJson -InputObject $externalConfig -Pretty) -Encoding ([System.Text.UTF8Encoding]::new($false))
+
+        $moduleRoot = $script:ModuleRoot
+        $powerShell = [powershell]::Create()
+        [void]$powerShell.AddScript({
+                param($ModuleRoot, $ProjectRoot, $ConfigPath)
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                # Exactly what Start-OcWebTurn does.
+                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
+                [void](Set-OcConfigSource -Path $ConfigPath)
+                Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+                $script:CurrentAgent = 'build'
+                Initialize-OcTools
+                $source = Get-OcConfigSourcePath
+                $text = [string](Invoke-OcTool -Name 'tasks' -Arguments @{
+                        tasks = @(@{ description = 'hop'; prompt = 'read note.txt'; agent = 'explore' })
+                    } -SkipPermission)
+                return @{ Source = $source; Text = $text }
+            }).AddArgument($moduleRoot).AddArgument($project).AddArgument($external)
+        try {
+            $handle = $powerShell.BeginInvoke()
+            if (-not $handle.AsyncWaitHandle.WaitOne(120000)) { throw 'the worker runspace did not finish' }
+            $result = @($powerShell.EndInvoke($handle))
+        }
+        finally {
+            $powerShell.Dispose()
+            Remove-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
+        }
+
+        Assert-Equal 1 $result.Count
+        Assert-Equal $external ([string]$result[0].Source) 'the worker runspace has to remember the config source'
+        Assert-Match '### hop' ([string]$result[0].Text)
+        Assert-Match 'MOCK_TOOL_OK' ([string]$result[0].Text) 'the nested tasks worker must reach the mock provider'
+        Assert-False ([string]$result[0].Text -match 'No provider') 'the nested worker must inherit the config file'
     }
 
     Run-Test 'agent: parallel tasks' {

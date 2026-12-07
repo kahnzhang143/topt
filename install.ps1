@@ -129,6 +129,9 @@ function Add-UserPath {
         Write-InstallOk ('PATH already contains ' + $Directory)
         return
     }
+    # A .NET call is not covered by the caller's ShouldProcess, so the gate is explicit:
+    # without it -WhatIf (or a declined -Confirm) would still edit the user PATH.
+    if (-not $PSCmdlet.ShouldProcess($Directory, 'Add to the user PATH')) { return }
     $updated = (@($entries) + $Directory) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
     Write-InstallOk ('Added to user PATH: ' + $Directory)
@@ -138,8 +141,10 @@ function Add-UserPath {
 function Remove-UserPath {
     param([string]$Directory)
 
-    $entries = @(Get-UserPathEntries | Where-Object { $_ -ne $Directory })
-    $updated = $entries -join ';'
+    $entries = @(Get-UserPathEntries)
+    if ($entries -notcontains $Directory) { return }
+    if (-not $PSCmdlet.ShouldProcess($Directory, 'Remove from the user PATH')) { return }
+    $updated = @($entries | Where-Object { $_ -ne $Directory }) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
     Write-InstallOk ('Removed from user PATH: ' + $Directory)
 }
@@ -181,27 +186,24 @@ if (-not $safety.Safe) {
     throw ('Refusing to install: ' + $safety.Reason + '.')
 }
 
-# Remove a previous install that lived under a different name.
-$legacyInstallDir = Join-Path $env:LOCALAPPDATA 'OpenCode-PS'
-$legacyNormalized = Get-NormalizedDirectory -Path $legacyInstallDir
-if ($legacyNormalized -ne (Get-NormalizedDirectory -Path $InstallDir) -and (Test-Path -LiteralPath $legacyInstallDir)) {
-    $legacySafety = Test-SafeInstallDir -Directory $legacyInstallDir -SourceRoot $PSScriptRoot
-    if ($legacySafety.Safe) {
-        Remove-UserPath -Directory $legacyInstallDir
-        Remove-InstallDirectory -Directory $legacyInstallDir
-    }
-    else {
-        Write-InstallNote ('Kept legacy directory: ' + $legacySafety.Reason)
-    }
+# One gate for the whole install: with -WhatIf (or a declined -Confirm) nothing on disk
+# or in the user PATH changes, and the plan is only reported.
+if (-not $PSCmdlet.ShouldProcess($InstallDir, 'Install topt')) {
+    Write-InstallNote 'Nothing was changed (preview or declined).'
+    return
 }
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
+$installFull = Get-NormalizedDirectory -Path $InstallDir
+$installParent = [System.IO.Path]::GetDirectoryName($installFull)
+if (-not $installParent) { $installParent = $installFull }
+$installName = [System.IO.Path]::GetFileName($installFull)
+$stagingDir = Join-Path $installParent ($installName + '-staging-' + (Get-Random))
+$backupDir = Join-Path $installParent ($installName + '-backup-' + (Get-Random))
 $items = @($entryName, 'README.md', 'opencode.example.json', 'src')
 
-# Stage first, verify, then publish: the live install is only touched once the copy is
-# complete, so a failed copy cannot leave a half updated (unusable) directory behind.
-$stagingDir = Join-Path ([System.IO.Path]::GetDirectoryName((Get-NormalizedDirectory -Path $InstallDir))) ([System.IO.Path]::GetFileName((Get-NormalizedDirectory -Path $InstallDir)) + '-staging-' + (Get-Random))
+# Stage a complete install (scripts, launchers, marker), verify it, and only then swap it
+# in. The live directory is renamed aside rather than emptied, so a failure while
+# publishing restores exactly what was there before.
 Write-InstallStep ('Staging into ' + $stagingDir)
 try {
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
@@ -210,6 +212,26 @@ try {
         if (-not (Test-Path -LiteralPath $sourceItem)) { continue }
         Copy-Item -LiteralPath $sourceItem -Destination (Join-Path $stagingDir $item) -Recurse -Force
     }
+
+    $launcherCmd = @'
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershell_Terminal.ps1" %*
+'@
+    Set-Content -LiteralPath (Join-Path $stagingDir 'topt.cmd') -Value $launcherCmd -Encoding ASCII -Force
+
+    $launcherPs1 = @'
+#requires -Version 5.1
+& (Join-Path $PSScriptRoot 'True_Opencode_Powershell_Terminal.ps1') @args
+'@
+    Set-Content -LiteralPath (Join-Path $stagingDir 'topt.ps1') -Value $launcherPs1 -Encoding UTF8 -Force
+
+    $marker = @{
+        product     = 'topt'
+        version     = 1
+        sourceRoot  = (Get-NormalizedDirectory -Path $sourceRoot)
+        installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    } | ConvertTo-Json -Depth 5
+    Set-Content -LiteralPath (Join-Path $stagingDir $installMarkerName) -Value $marker -Encoding UTF8 -Force
 
     $stagedEntry = Join-Path $stagingDir $entryName
     if (-not (Test-Path -LiteralPath $stagedEntry)) {
@@ -221,59 +243,82 @@ try {
     if ($parseErrors -and @($parseErrors).Count -gt 0) {
         throw ('The staged entry script has ' + @($parseErrors).Count + ' syntax error(s); nothing was installed.')
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $stagingDir 'src'))) {
+        throw 'The staged copy is missing src.'
+    }
+    if (-not (Test-InstallMarker -Directory $stagingDir)) {
+        throw 'The staged copy is missing its install marker.'
+    }
     Write-InstallOk 'Staged copy verified'
 
-    foreach ($item in $items) {
-        $stagedItem = Join-Path $stagingDir $item
-        if (-not (Test-Path -LiteralPath $stagedItem)) { continue }
-        $targetItem = Join-Path $InstallDir $item
-        if (Test-Path -LiteralPath $targetItem) {
-            Remove-Item -LiteralPath $targetItem -Recurse -Force
+    $hadLive = Test-Path -LiteralPath $installFull
+    if ($hadLive) {
+        try {
+            # A rename, not a copy: Directory.Move is atomic on one volume and fails
+            # outright when a file inside is in use, where Move-Item silently fell back to
+            # copy-and-delete and scattered the previous install across both paths.
+            [System.IO.Directory]::Move($installFull, $backupDir)
         }
-        Copy-Item -LiteralPath $stagedItem -Destination $targetItem -Recurse -Force
-        Write-InstallOk ('Copied ' + $item)
+        catch {
+            throw ('Could not move the previous install aside (a file in ' + $installFull + ' is in use, so it may be running): ' + $_.Exception.Message)
+        }
+        Write-InstallOk ('Moved the previous install aside: ' + $backupDir)
     }
 
-    $markerPath = Join-Path $InstallDir $installMarkerName
-    $marker = @{
-        product     = 'topt'
-        version     = 1
-        sourceRoot  = (Get-NormalizedDirectory -Path $sourceRoot)
-        installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    } | ConvertTo-Json -Depth 5
-    Set-Content -LiteralPath $markerPath -Value $marker -Encoding UTF8 -Force
-    Write-InstallOk ('Wrote ' + $markerPath)
+    try {
+        [System.IO.Directory]::Move($stagingDir, $installFull)
+    }
+    catch {
+        $publishError = $_
+        if ($hadLive -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $installFull)) {
+            try {
+                [System.IO.Directory]::Move($backupDir, $installFull)
+                Write-InstallNote 'The publish failed; the previous install was restored.'
+            }
+            catch {
+                Write-InstallNote ('The publish failed AND the previous install could not be restored automatically. It is still at ' + $backupDir)
+            }
+        }
+        throw $publishError
+    }
+
+    Write-InstallOk ('Published ' + $installFull)
+    if ($hadLive -and (Test-Path -LiteralPath $backupDir)) {
+        try { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction Stop }
+        catch { Write-InstallNote ('Could not remove the old install at ' + $backupDir + ' (a file may be in use): ' + $_.Exception.Message) }
+    }
+
+    # Only now, with a verified new install in place, look at leftovers.
+    foreach ($legacy in @('opencode-ps.cmd', 'opencode-ps.ps1')) {
+        $legacyPath = Join-Path $installFull $legacy
+        if (Test-Path -LiteralPath $legacyPath) {
+            Remove-Item -LiteralPath $legacyPath -Force
+            Write-InstallOk ('Removed legacy launcher ' + $legacy)
+        }
+    }
+
+    $legacyInstallDir = Join-Path $env:LOCALAPPDATA 'OpenCode-PS'
+    $legacyNormalized = Get-NormalizedDirectory -Path $legacyInstallDir
+    if ($legacyNormalized -and $legacyNormalized -ne $installFull -and (Test-Path -LiteralPath $legacyInstallDir)) {
+        $legacySafety = Test-SafeInstallDir -Directory $legacyInstallDir -SourceRoot $PSScriptRoot
+        if (-not $legacySafety.Safe) {
+            Write-InstallNote ('Kept legacy directory: ' + $legacySafety.Reason)
+        }
+        elseif (-not (Test-InstallMarker -Directory $legacyInstallDir)) {
+            Write-InstallNote ('Kept ' + $legacyInstallDir + ': it has no topt install marker (remove it yourself if it is a leftover from an older version).')
+        }
+        elseif ($PSCmdlet.ShouldProcess($legacyInstallDir, 'Remove the legacy install directory')) {
+            Remove-UserPath -Directory $legacyInstallDir
+            Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force
+            Write-InstallOk ('Removed legacy install ' + $legacyInstallDir)
+        }
+    }
 }
 finally {
     if (Test-Path -LiteralPath $stagingDir) {
         Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-
-# Remove launchers written by older installs.
-foreach ($legacy in @('opencode-ps.cmd', 'opencode-ps.ps1')) {
-    $legacyPath = Join-Path $InstallDir $legacy
-    if (Test-Path -LiteralPath $legacyPath) {
-        Remove-Item -LiteralPath $legacyPath -Force
-        Write-InstallOk ('Removed legacy launcher ' + $legacy)
-    }
-}
-
-$launcherCmd = @'
-@echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershell_Terminal.ps1" %*
-'@
-$cmdPath = Join-Path $InstallDir 'topt.cmd'
-Set-Content -LiteralPath $cmdPath -Value $launcherCmd -Encoding ASCII -Force
-Write-InstallOk ('Wrote ' + $cmdPath)
-
-$launcherPs1 = @'
-#requires -Version 5.1
-& (Join-Path $PSScriptRoot 'True_Opencode_Powershell_Terminal.ps1') @args
-'@
-$ps1Path = Join-Path $InstallDir 'topt.ps1'
-Set-Content -LiteralPath $ps1Path -Value $launcherPs1 -Encoding UTF8 -Force
-Write-InstallOk ('Wrote ' + $ps1Path)
 
 if ($AddToPath) { [void](Add-UserPath -Directory $InstallDir) }
 
