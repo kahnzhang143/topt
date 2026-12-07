@@ -727,6 +727,38 @@ Run-Test 'security: a sensitive file is recognized through a link' {
         Assert-True (Test-OcSensitivePath -Path $throughLink -FollowLinks) 'the resolved path has to be tested'
         Assert-False (Test-OcSensitivePath -Path $throughLink) 'without -FollowLinks only the visible path is tested'
 
+        # Back to the default patterns. The outside directory holds a .env as well, so the
+        # same junction gives a sensitive file whose rule can be aimed at the resolved
+        # name only - no file symlink privilege needed for this part.
+        $defaultPatterns = @('**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/id_rsa', '**/id_rsa.*', '**/.git-credentials', '**/*.pfx', '**/*.p12', '**/secrets.*')
+        $script:Config.security.sensitivePatterns = $defaultPatterns
+        Write-OcTextFile -Path (Join-Path $outside '.env') -Text 'OUTSIDE_TOKEN=x' -Encoding ([System.Text.UTF8Encoding]::new($false))
+
+        $linkedSecret = Join-Path $junction '.env'
+        $resolvedSecret = Get-OcLinkResolvedPath -Path $linkedSecret
+        Assert-True (Test-OcSensitivePath -Path $linkedSecret -FollowLinks) 'the file through the junction is sensitive'
+
+        # Both names are resources: the requested one and the resolved target.
+        $linkedResources = @(Get-OcToolSensitiveResources -ToolName 'read' -Arguments @{ path = 'docs\.env' })
+        Assert-True ($linkedResources.Count -ge 2) ('both names have to be resources: ' + ($linkedResources -join ', '))
+        Assert-True (@($linkedResources | Where-Object { $_ -like '*docs*' }).Count -ge 1) ('the requested path must be a resource: ' + ($linkedResources -join ', '))
+        Assert-True (@($linkedResources | Where-Object { $_ -like '*sensitive-link-outside*' }).Count -ge 1) ('the resolved target must be a resource: ' + ($linkedResources -join ', '))
+
+        Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+        $script:PermissionAlways = @{}
+        $script:CurrentAgent = 'build'
+        try {
+            # A deny that matches only the resolved name must block the read: this is the
+            # gap where only the boolean result was used and the targeted deny was lost.
+            $script:Config.permissions['sensitive'] = @{ '*' = 'allow'; '*sensitive-link-outside*' = 'deny' }
+            $deniedByTarget = [string](Invoke-OcTool -Name 'read' -Arguments @{ path = 'docs\.env' })
+            Assert-Match 'Permission denied' $deniedByTarget 'a deny on the resolved target must apply'
+            Assert-False ($deniedByTarget -match 'OUTSIDE_TOKEN') 'the content must not be returned'
+        }
+        finally {
+            $script:Config.permissions['sensitive'] = @{}
+        }
+
         # A file symlink hides the name of the file itself; needs developer mode or
         # elevation, so the host may not allow it.
         $alias = Join-Path $project 'notes.txt'
@@ -750,7 +782,7 @@ Run-Test 'security: a sensitive file is recognized through a link' {
             # applies even when it is reached through the alias.
             $aliasResources = @(Get-OcToolSensitiveResources -ToolName 'read' -Arguments @{ path = 'notes.txt' })
             Assert-True ($aliasResources -contains 'notes.txt') ('the requested path must be a resource: ' + ($aliasResources -join ', '))
-            Assert-True ($aliasResources -contains '.env') ('the resolved target must be a resource: ' + ($aliasResources -join ', '))
+            Assert-True (@($aliasResources | Where-Object { $_ -like '*.env' }).Count -ge 1) ('the resolved target must be a resource: ' + ($aliasResources -join ', '))
 
             Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
             $script:PermissionAlways = @{}
