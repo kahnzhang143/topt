@@ -28,7 +28,7 @@
 - `tasks` 的结果是**逐项状态**：每个子任务在自己的 runspace 里返回结构化的 `ok` / `errorCode`，父进程据此汇总——**全部失败**时整个调用报 `ok=false` / `TOOL_ERROR`，**部分失败**时保持 `ok=true` 并在正文里加一行 `[N of M task(s) failed]`，失败项的标题写成 `### <描述> [failed: <错误码>]`（模型能自己看出是哪一项失败、要不要重试）。所有子任务参数在**启动任何 worker 之前**校验，启动失败也不会漏掉已启动 runspace 的回收
 - 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
-- `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
+- `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器。**SSE 流式响应是分层的**：按块读取并自行切分 CR / LF / CRLF，单行上限 1 MB、单条流上限 64 MB，超限**报错**而不是静默截断（`Read-OcSseStream`）；这些上限远高于真实 provider 的增量消息
 - 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖。这类检查**不做缓存**——缓存「这个目录没有链接」就是 TOCTOU 漏洞（bash 执行完再创建联接即可绕过），而且会在长会话里无限增长
 - OneDrive Files On-Demand 的云占位文件、NTFS 去重、WCI 等**非跳转重解析点**同样带 `ReparsePoint` 属性但**不存路径**：它们被当作「不是链接」继续向上遍历，而不是 fail-closed（否则整个 OneDrive 工作区里的每个路径检查都会失败，工具全部不可用）。只有 `SymbolicLink` / `Junction` 才需要读目标，读不到才按「项目外」处理（`Get-OcReparseLinkTarget`）
 - **硬链接（HardLink）别名不解析**：它根本不是重解析点（`ReparsePoint` 属性都不带），要发现它就得对每个文件都调一次 `Get-Item`，代价远大于收益。所以「仓库里放一个硬链接把敏感文件改名」这种手法不在防护范围内（要挡住它请用文件系统 ACL 或禁止此类仓库）

@@ -26,9 +26,11 @@ function Read-OcMemoryStore {
         $data = Read-OcJsonFile -Path $path
     }
     catch {
-        # The store could not be parsed: preserve it instead of reading it as empty, so a
-        # later save cannot silently destroy the user's memories.
-        Backup-OcCorruptFile -Path $path
+        # The store could not be parsed: preserve it instead of reading it as empty. If the
+        # backup itself fails, refuse to proceed - a later save would destroy the data.
+        if (-not (Backup-OcCorruptFile -Path $path)) {
+            throw "The memory store '$path' is corrupt and could not be backed up; refusing to treat it as empty."
+        }
         return @()
     }
     if ($null -eq $data) { return @() }
@@ -293,12 +295,19 @@ function Invoke-OcMemoryAction {
             $id = [string]$Arguments.id
             $removed = $false
             foreach ($scopeName in @('project', 'global')) {
-                $items = @(Read-OcMemoryStore -Scope $scopeName)
-                $kept = @($items | Where-Object { $_.id -ne $id })
-                if ($kept.Count -ne $items.Count) {
-                    Save-OcMemoryStore -Scope $scopeName -Items $kept
-                    $removed = $true
+                # Read-modify-write under the store lock: a concurrent add must not be lost
+                # when forget rewrites the store from an older snapshot.
+                $path = Get-OcMemoryStorePath -Scope $scopeName
+                $didRemove = Invoke-OcFileTransaction -Path $path -Action {
+                    $items = @(Read-OcMemoryStore -Scope $scopeName)
+                    $kept = @($items | Where-Object { $_.id -ne $id })
+                    if ($kept.Count -ne $items.Count) {
+                        Save-OcMemoryStore -Scope $scopeName -Items $kept
+                        return $true
+                    }
+                    return $false
                 }
+                if ($didRemove) { $removed = $true }
             }
             if ($removed) { return "Forgot memory $id" }
             return "Memory not found: $id"

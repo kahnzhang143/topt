@@ -791,11 +791,23 @@ function Invoke-OcWebCommand {
             return @{ ok = $true; kind = 'notice'; markdown = ('Restored `' + (ConvertTo-OcRelativePath -Path $entry.path) + '`'); data = @{ path = [string]$entry.path } }
         }
         'compact' {
-            $before = @($script:Session.messages).Count
-            $messages = Invoke-OcCompaction -Messages $script:Session.messages -Force
-            $script:Session.messages = $messages
-            Save-OcSession
-            $after = @($script:Session.messages).Count
+            # Re-read under the caller's lock (the /api/command route wraps this in
+            # Invoke-OcWebSessionChange). This runspace's $script:Session is a snapshot, so
+            # compacting it and saving it whole would drop a rename written since it was
+            # loaded; only the messages this command owns are written.
+            $sessionId = [string]$State.SessionId
+            $sessionPath = $null
+            try { $sessionPath = Find-OcSessionFile -ProjectRoot (Get-OcProjectRoot) -IdPrefix $sessionId } catch { }
+            if (-not $sessionPath) { return @{ ok = $false; kind = 'error'; error = 'There is no session to compact.' } }
+            $data = Read-OcJsonFile -Path $sessionPath
+            if (-not $data) { return @{ ok = $false; kind = 'error'; error = 'The session could not be read.' } }
+            $before = @($data.messages).Count
+            $messages = Invoke-OcCompaction -Messages @($data.messages) -Force
+            $data.messages = $messages
+            $data.updatedAt = Get-OcNowIso
+            Write-OcTextFileAtomic -Path $sessionPath -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+            if ($script:Session -and [string]$script:Session.id -eq [string]$data.id) { $script:Session.messages = @($messages) }
+            $after = @($messages).Count
             Publish-OcWebEvent -State $State -Event @{ type = 'state'; at = (Get-OcNowIso) }
             return @{ ok = $true; kind = 'notice'; markdown = ("Compacted the conversation ($before -> $after messages)."); data = @{ before = $before; after = $after } }
         }
@@ -1136,21 +1148,29 @@ function Invoke-OcWebCancelTurn {
     # Only the captured prompts: an empty captured set clears *nothing* (the helper treats a
     # bound -Ids as a snapshot), so a prompt the newer turn already shows is preserved.
     Clear-OcWebWaitingPermissions -State $State -Ids $permissionIds
-    # The visible pointers may already belong to a newer turn; only clear the ones this
-    # cancel captured, and only while they are still what is on screen.
-    $currentPermissionId = ''
-    if ($State.Permission -and $State.Permission.id) { $currentPermissionId = [string]$State.Permission.id }
-    if ($permissionId -and $currentPermissionId -eq $permissionId) { $State.Permission = $null }
-    $currentQuestionId = ''
-    if ($State.Question -and $State.Question.id) { $currentQuestionId = [string]$State.Question.id }
-    if ($currentQuestionId -and ($currentQuestionId -in @($questionIds))) { $State.Question = $null }
-
     # Published with the captured id: a late cancel must not paint the next turn as cancelled.
     Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso); turnId = $turnId }
     Publish-OcWebEvent -State $State -Event @{ type = 'done'; at = (Get-OcNowIso); turnId = $turnId }
-    # Same owner rule as the turn's own finally: only the turn that still owns the lock
-    # unlocks it.
-    if ([string]$State.TurnId -eq $turnId) { $State.Busy = $false }
+
+    # The pointer clears and the unlock are compare-then-write: the Stop above released the
+    # lock, so a new turn can start in between. Run them under State.BusyLock, or a newer
+    # turn could have its pointer cleared (showing no card) or its lock released by this
+    # cancel. Same owner rule as the turn's own finally: only the turn that still owns the
+    # lock unlocks it.
+    $lockObject = $State.BusyLock
+    if ($null -ne $lockObject) { [System.Threading.Monitor]::Enter($lockObject) }
+    try {
+        $currentPermissionId = ''
+        if ($State.Permission -and $State.Permission.id) { $currentPermissionId = [string]$State.Permission.id }
+        if ($permissionId -and $currentPermissionId -eq $permissionId) { $State.Permission = $null }
+        $currentQuestionId = ''
+        if ($State.Question -and $State.Question.id) { $currentQuestionId = [string]$State.Question.id }
+        if ($currentQuestionId -and ($currentQuestionId -in @($questionIds))) { $State.Question = $null }
+        if ([string]$State.TurnId -eq $turnId) { $State.Busy = $false }
+    }
+    finally {
+        if ($null -ne $lockObject) { [System.Threading.Monitor]::Exit($lockObject) }
+    }
     return @{ ok = $true; statusCode = 200; turnId = $turnId; error = '' }
 }
 
@@ -1283,7 +1303,18 @@ function Start-OcWebTurn {
                 Write-OcJsonEvent -Type 'done'
                 # Only the turn that owns the lock may release it: a late finally (or a
                 # cancel of an older turn) must not unlock a turn that is already running.
-                if ([string]$State.TurnId -eq [string]$TurnId) { $State.Busy = $false }
+                # The compare and the clear run under State.BusyLock, so a turn that started
+                # in between cannot be unlocked by this one's finally.
+                $busyLock = $State.BusyLock
+                if ($null -ne $busyLock) { [System.Threading.Monitor]::Enter($busyLock) }
+                try {
+                    if ([string]$State.TurnId -eq [string]$TurnId) { $State.Busy = $false }
+                    # The turn appended to the session, so any change built from a version
+                    # read before it is stale and must be refused rather than applied on
+                    # top of the turn's writes.
+                    $State.SessionVersion = [int]$State.SessionVersion + 1
+                }
+                finally { if ($null -ne $busyLock) { [System.Threading.Monitor]::Exit($busyLock) } }
             }
         }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($sessionId).AddArgument($Text).AddArgument($readOnly).AddArgument($State).AddArgument($agentName).AddArgument($Attachments).AddArgument([string]$State.ConfigPath).AddArgument($turnId)
 
@@ -1751,23 +1782,16 @@ function Invoke-OcWebRequest {
         $version = -1
         if ($null -ne $body.version) { $version = [int]$body.version }
         $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
-            $session = $script:Session
-            $messages = @($session.messages)
-            $userIndexes = @()
-            for ($index = 0; $index -lt $messages.Count; $index++) {
-                if ([string]$messages[$index].role -eq 'user') { $userIndexes += $index }
+            # Re-read the session under the lock (Remove-OcSessionTurns does): this runspace's
+            # $script:Session is a snapshot, and saving it whole after a rewind would drop a
+            # rename (or any other change) written since it was loaded.
+            $sessionId = [string]$State.SessionId
+            if (-not $sessionId) { return @{ removed = ''; remaining = 0 } }
+            $rewound = Remove-OcSessionTurns -ProjectRoot (Get-OcProjectRoot) -SessionId $sessionId -KeepUserTurns $keep
+            if ($script:Session -and (Split-Path -Leaf $rewound.path) -eq "$([string]$script:Session.id).json") {
+                $script:Session.messages = @($rewound.messages)
             }
-            $removedText = ''
-            if ($keep -lt $userIndexes.Count) {
-                $cut = $userIndexes[$keep]
-                $removed = $messages[$cut]
-                $removedText = [string]$removed.display
-                if (-not $removedText) { $removedText = [string]$removed.content }
-                if ($cut -le 0) { $session.messages = @() }
-                else { $session.messages = @($messages[0..($cut - 1)]) }
-                Save-OcSession
-            }
-            @{ removed = $removedText; remaining = @($session.messages).Count }
+            @{ removed = $rewound.removed; remaining = $rewound.remaining }
         }
         if (-not $change.ok) { Send-OcWebJson -Context $Context -Object @{ error = $change.error } -StatusCode ([int]$change.statusCode); return }
         $payload = $change.payload
@@ -1826,9 +1850,19 @@ function Invoke-OcWebRequest {
                 $model = Resolve-OcModel -Reference $reference
                 $script:Config.model = $model.display
                 [void](Save-OcUserConfig -Patch @{ model = $model.display })
-                if ($script:Session) {
-                    $script:Session.model = $model.display
-                    Save-OcSession
+                # Re-read the session under the lock and patch only the model. This runspace's
+                # $script:Session is a snapshot that can predate a rename (or anything else
+                # written meanwhile), and saving it whole would write that snapshot back over
+                # the file - a lost update. Only the one field this request owns is written.
+                $sessionId = [string]$State.SessionId
+                if ($sessionId) {
+                    try {
+                        $sessionPath = Set-OcSessionModel -ProjectRoot (Get-OcProjectRoot) -SessionId $sessionId -Model $model.display
+                        if ($script:Session -and (Split-Path -Leaf $sessionPath) -eq "$([string]$script:Session.id).json") { $script:Session.model = $model.display }
+                    }
+                    catch {
+                        Write-OcLogOnce -Key 'web-model-session' -Message "web model: session not updated: $($_.Exception.Message)"
+                    }
                 }
                 @{ model = $model.display }
             }

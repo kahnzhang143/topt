@@ -1,7 +1,7 @@
 // Slash-command metadata, palette widget and client dispatcher.
 import { iconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
-import { getJson, postJson } from "./api.js";
+import { getJson, postJson, postSessionChange } from "./api.js";
 
 let commands = [
   { name: "/help", description: "Show commands and tips" },
@@ -178,7 +178,7 @@ export function createDispatcher(services) {
       }
       case "/model":
         if (!args) { services.openSettingsTab("general"); return true; }
-        await postJson("/api/model", { model: args });
+        await postSessionChange("/api/model", { model: args });
         services.refreshState();
         services.toast(t("meta.model") + ": " + args, "success");
         return true;
@@ -219,7 +219,7 @@ export function createDispatcher(services) {
       }
       case "/agent":
         if (!args) { services.openSettingsTab("general"); return true; }
-        await postJson("/api/agent", { agent: args });
+        await postSessionChange("/api/agent", { agent: args });
         services.refreshState();
         services.toast(t("meta.agent") + ": " + args, "success");
         return true;
@@ -241,7 +241,7 @@ export function createDispatcher(services) {
 
     if (SERVER_COMMANDS.indexOf(name) >= 0) {
       try {
-        const result = await postJson("/api/command", { name: name, args: args });
+        const result = await postSessionChange("/api/command", { name: name, args: args });
         services.showNotice(result.markdown || "", result.kind || "info");
         if (name === "/export" && result.path) {
           // The file is written into the workspace; tell the user where.

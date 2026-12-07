@@ -266,12 +266,26 @@ function Register-OcMcpToolSet {
     foreach ($tool in @($Tools)) {
         if ($null -eq $tool) { continue }
         if (-not $tool.name) { continue }
-        $toolName = ConvertTo-OcMcpToolName -ServerName $Name -ToolName ([string]$tool.name)
-        # Cleaning replaces punctuation, so a-b and a_b (or two servers whose names clean to
-        # the same string) collide. Disambiguate with a short hash of the real identity
-        # instead of silently overwriting whatever was registered first.
+        $baseName = ConvertTo-OcMcpToolName -ServerName $Name -ToolName ([string]$tool.name)
+        $toolName = $baseName
         if ($script:Tools.ContainsKey($toolName)) {
-            $toolName = $toolName + '__' + (Get-OcStringHash -Text ($Name + '/' + [string]$tool.name) -Length 8)
+            # Cleaning replaces punctuation, so a-b and a_b (or two servers whose names clean
+            # to the same string) collide. Disambiguate with a stable hash of the real
+            # identity, then RE-CHECK: a legal name can equal the generated one (raw
+            # "a_b__<hash>"), so keep looking until the name is truly free, and refuse
+            # (never overwrite) when none is. This is independent of registration order.
+            $suffix = '__' + (Get-OcStringHash -Text ($Name + '/' + [string]$tool.name) -Length 8)
+            $toolName = $baseName + $suffix
+            $attempt = 1
+            while ($script:Tools.ContainsKey($toolName)) {
+                if ($attempt -ge 16) { break }
+                $toolName = $baseName + $suffix + '_' + $attempt
+                $attempt++
+            }
+            if ($script:Tools.ContainsKey($toolName)) {
+                Write-OcWarning "MCP tool '$($tool.name)' on server '$Name' could not get a unique name; skipped."
+                continue
+            }
         }
         $parameters = $tool.inputSchema
         if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }

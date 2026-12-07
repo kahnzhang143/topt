@@ -6095,6 +6095,263 @@ Run-Test 'agent: -Json emits JSONL events' {
         $markdown = [System.IO.File]::ReadAllText($exported[0].FullName)
         Assert-Match 'no messages in this session yet' $markdown
     }
+
+    Run-Test 'agent: a second compaction carries the previous summary forward' {
+        # F14 (round 18): the previous summary was searched for inside the *filtered* system
+        # messages, and the filter removes exactly those messages - so the second compaction
+        # never saw the first one's facts. The old summary is now captured before filtering and
+        # fed to the new one.
+        $project = New-OcMockProject 'compaction-chain-project'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        Add-OcSessionMessage -Message @{ role = 'system'; content = "<conversation_summary>`nGOAL-MARKER-42: finish the migration`n</conversation_summary>" } | Out-Null
+        for ($index = 0; $index -lt 20; $index++) {
+            Add-OcSessionMessage -Message @{ role = 'user'; content = "question $index" } | Out-Null
+            Add-OcSessionMessage -Message @{ role = 'assistant'; content = "answer $index" } | Out-Null
+        }
+        # The summary call echoes its own input, so whatever the compaction fed it ends up in
+        # the new summary: the previous summary's facts have to be part of that input.
+        function Invoke-OcChat {
+            param($Provider, $Model, $Messages, $Tools, $Options)
+            $user = @($Messages | Where-Object { $_.role -eq 'user' })
+            return @{ text = [string]$user[-1].content }
+        }
+        $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+        $compacted = @(Invoke-OcCompaction -Messages (Get-OcSession).messages -Model $model -Force)
+        $summary = @($compacted | Where-Object { $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>' })
+        Assert-Equal 1 $summary.Count 'the new summary replaces the old one'
+        Assert-Match 'GOAL-MARKER-42' ([string]$summary[0].content) 'the previous summary travels into the new one'
+        Assert-Match 'previous_summary' ([string]$summary[0].content) 'the new summary is told where the old one came from'
+    }
+
+    Run-Test 'agent: the fallback compaction keeps the previous summary' {
+        # F14 (round 18): the fallback (a summary call that failed) replaced the old summary
+        # with just a truncation note, so the facts it held were lost on the next turn.
+        $project = New-OcMockProject 'compaction-fallback-chain-project'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        Add-OcSessionMessage -Message @{ role = 'system'; content = "<conversation_summary>`nGOAL-MARKER-43: keep the invariant`n</conversation_summary>" } | Out-Null
+        for ($index = 0; $index -lt 20; $index++) {
+            Add-OcSessionMessage -Message @{ role = 'user'; content = "question $index" } | Out-Null
+            Add-OcSessionMessage -Message @{ role = 'assistant'; content = "answer $index" } | Out-Null
+        }
+        function Invoke-OcChat { throw 'injected summary failure' }
+        $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
+        $compacted = @(Invoke-OcCompaction -Messages (Get-OcSession).messages -Model $model -Force)
+        $summary = @($compacted | Where-Object { $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>' })
+        Assert-Equal 1 $summary.Count 'the fallback writes exactly one summary'
+        Assert-Match 'GOAL-MARKER-43' ([string]$summary[0].content) 'the fallback keeps the previous summary text'
+        Assert-Match 'truncated' ([string]$summary[0].content) 'the fallback still says the older turns were dropped'
+        Assert-False (([string]$summary[0].content) -match '<conversation_summary>`s*<conversation_summary>') 'the wrapper is not nested'
+    }
+
+    Run-Test 'agent: a conversation with nothing to cut reports the budget' {
+        # F14 (round 18): the oversized check ran only after the "nothing older to cut"
+        # early returns, so a single oversized turn was sent to the model regardless of the
+        # window. Both early returns now report the budget instead.
+        $project = New-OcMockProject 'compaction-budget-project'
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        Add-OcSessionMessage -Message @{ role = 'user'; content = ('x' * 200000) } | Out-Null
+        Add-OcSessionMessage -Message @{ role = 'assistant'; content = 'ok' } | Out-Null
+        $definition = Get-OcCurrentModel -AgentName $script:CurrentAgent
+        $model = @{
+            providerConfig = $definition.providerConfig
+            key            = $definition.key
+            display        = $definition.display
+            context        = 1024
+            output         = 512
+        }
+        $errorRecord = $null
+        try { Invoke-OcCompaction -Messages (Get-OcSession).messages -Model $model -Force | Out-Null }
+        catch { $errorRecord = $_ }
+        Assert-True ($null -ne $errorRecord) 'an oversized conversation has to be reported'
+        Assert-Match 'exceeds' ([string]$errorRecord.Exception.Message) 'the message names the budget'
+        Assert-Match 'larger context window' ([string]$errorRecord.Exception.Message) 'the message says what to do'
+    }
+
+    Run-Test 'memory: a forget keeps an add that lands meanwhile' {
+        # F11 (round 18): forget was still a bare read-modify-write outside the store lock, so
+        # an add that committed between its read and its write was erased by the rewrite. Both
+        # sides now go through the same transaction.
+        $project = New-OcTestProject 'memory-forget-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        $store = Get-OcMemoryStorePath -Scope 'global'
+        Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
+        $old = Add-OcMemory -Title 'old' -Content 'to forget' -Scope global
+        Add-OcMemory -Title 'keep' -Content 'stays' -Scope global | Out-Null
+        $forget = [powershell]::Create()
+        [void]$forget.AddScript({
+                param($ModuleRoot, $Id)
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                Invoke-OcMemoryAction -Arguments @{ action = 'forget'; id = $Id } | Out-Null
+            }).AddArgument($script:ModuleRoot).AddArgument([string]$old.id)
+        $add = [powershell]::Create()
+        [void]$add.AddScript({
+                param($ModuleRoot)
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                Add-OcMemory -Title 'new' -Content 'added meanwhile' -Scope global | Out-Null
+            }).AddArgument($script:ModuleRoot)
+        $forgetHandle = $forget.BeginInvoke()
+        $addHandle = $add.BeginInvoke()
+        foreach ($pair in @(@{ ps = $add; handle = $addHandle }, @{ ps = $forget; handle = $forgetHandle })) {
+            try { $pair.ps.EndInvoke($pair.handle) } catch { }
+            $pair.ps.Dispose()
+        }
+        $items = @(Read-OcMemoryStore -Scope 'global')
+        Assert-Equal 0 @($items | Where-Object { $_.id -eq [string]$old.id }).Count 'the forgotten entry is gone'
+        Assert-Equal 1 @($items | Where-Object { $_.title -eq 'new' }).Count 'the concurrent add survives the forget rewrite'
+        Assert-Equal 1 @($items | Where-Object { $_.title -eq 'keep' }).Count 'the untouched entry is kept'
+        Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
+    }
+
+    Run-Test 'mcp: a disambiguated name never collides, in any order' {
+        # F21 (round 18): one hash suffix was appended and never re-checked, so a tool whose
+        # raw name already equals "a_b__<hash>" collided with the generated name (the loser was
+        # silently dropped) and the outcome depended on the registration order. The name is now
+        # re-checked (extra suffixes), and the registration order no longer decides the winner.
+        Initialize-OcTools
+        $orders = @(
+            @(@{ name = 'a-b' }, @{ name = 'a_b' }, @{ name = 'a_b__5125f722' }),
+            @(@{ name = 'a_b__5125f722' }, @{ name = 'a_b' }, @{ name = 'a-b' }),
+            @(@{ name = 'a_b' }, @{ name = 'a-b' }, @{ name = 'a_b__5125f722' })
+        )
+        foreach ($tools in $orders) {
+            Initialize-OcTools
+            $server = @{ Name = 'srv'; Tools = @(); Transport = 'stdio'; Process = $null }
+            $provided = @()
+            foreach ($tool in $tools) { $provided += @{ name = $tool.name; description = $tool.name; inputSchema = @{ type = 'object' } } }
+            Register-OcMcpToolSet -Server $server -Name 'srv' -Tools $provided
+            $registered = @($server.Tools)
+            Assert-Equal 3 $registered.Count 'every tool keeps a name'
+            Assert-Equal 3 @($registered | Sort-Object -Unique).Count 'the names are distinct'
+            foreach ($toolName in $registered) { Assert-True ($script:Tools.ContainsKey([string]$toolName)) ('registered: ' + $toolName) }
+            $script:McpServers['srv'] = $server
+            Stop-OcMcpServer -Name 'srv'
+            foreach ($toolName in $registered) { Assert-False ($script:Tools.ContainsKey([string]$toolName)) ('deregistered: ' + $toolName) }
+        }
+        Initialize-OcTools
+    }
+
+    Run-Test 'http: the sse reader is chunked, budgeted and terminator-aware' {
+        # F17 (round 18): ReadLineAsync allocated a line of any length before the caller could
+        # look at it, and there was no per-line or per-stream budget. The reader now assembles
+        # lines from chunks with both budgets, and still understands CR, LF and CRLF.
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+
+        function New-FakeSseResponse {
+            param([string]$Text)
+            $content = New-Object System.Net.Http.StreamContent((New-Object System.IO.MemoryStream(, [System.Text.Encoding]::UTF8.GetBytes($Text))))
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('text/event-stream')
+            $response = New-Object System.Net.Http.HttpResponseMessage ([System.Net.HttpStatusCode]::OK)
+            $response.Content = $content
+            return $response
+        }
+        function Get-FakeSseEvents {
+            param($Response, [hashtable]$Options = @{})
+            $sink = New-Object System.Collections.Generic.List[object]
+            $params = @{ Response = $Response; OnEvent = { param($payload) [void]$sink.Add($payload) } }
+            foreach ($key in $Options.Keys) { $params[$key] = $Options[$key] }
+            Read-OcSseStream @params
+            return ,$sink
+        }
+
+        # LF, CRLF and a lone CR all end a line; a comment is kept out of the payload.
+        $events = Get-FakeSseEvents -Response (New-FakeSseResponse "event: a`ndata: one`r`ndata: two`r`r: keep-alive`ndata: three`n`n")
+        Assert-Equal 2 $events.Count 'two events are delivered'
+        Assert-Equal 'a' ([string]$events[0].event) 'the event name is kept'
+        Assert-Equal "one`ntwo" ([string]$events[0].data) 'CRLF and a lone CR both end a data line'
+        Assert-Equal 'three' ([string]$events[1].data) 'a comment line is skipped, not concatenated'
+
+        # A stream that ends without a blank line still delivers its last event.
+        $tail = Get-FakeSseEvents -Response (New-FakeSseResponse 'data: last')
+        Assert-Equal 1 $tail.Count 'a stream with no trailing newline still delivers'
+        Assert-Equal 'last' ([string]$tail[0].data)
+
+        # One line over the budget is an error, not a silent truncation.
+        $long = 'data: ' + ('x' * 100) + "`n`n"
+        $threw = $false
+        try { Get-FakeSseEvents -Response (New-FakeSseResponse $long) -Options @{ MaxLineChars = 50 } | Out-Null }
+        catch { $threw = $true }
+        Assert-True $threw 'a line over the per-line budget throws'
+
+        # So is a stream that keeps producing lines beyond the stream budget.
+        $threwTotal = $false
+        try { Get-FakeSseEvents -Response (New-FakeSseResponse "data: aaaaaaaa`n`ndata: bbbbbbbb`n`n") -Options @{ MaxTotalChars = 8 } | Out-Null }
+        catch { $threwTotal = $true }
+        Assert-True $threwTotal 'a stream over the total budget throws'
+    }
+
+    Run-Test 'files: the in-process lock is shared by every runspace' {
+        # The fallback (in-process) lock lived in a $script variable, and a module instance is
+        # per runspace, so two runspaces each locked their own copy and did not serialize at
+        # all. It now lives in AppDomain data, which every runspace of the process shares.
+        $project = New-OcTestProject 'file-lock-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        $target = Join-Path $project 'locked.txt'
+        Write-OcTextFile -Path $target -Text 'start' -Encoding ([System.Text.UTF8Encoding]::new($false))
+        Invoke-OcFileTransaction -Path $target -Action { Write-OcTextFile -Path $target -Text 'first' -Encoding ([System.Text.UTF8Encoding]::new($false)) } | Out-Null
+        $key = ([System.IO.Path]::GetFullPath($target)).ToLowerInvariant()
+        $store = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
+        Assert-True ($null -ne $store) 'the lock store lives in AppDomain data'
+        Assert-True ([bool]$store.ContainsKey($key)) 'the file has a lock entry'
+        $localHash = $store[$key].GetHashCode()
+
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+                param($ModuleRoot, $Path, $Key)
+                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                $done = Invoke-OcFileTransaction -Path $Path -Action { 'locked' }
+                $theirStore = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
+                $hash = 0
+                if ($theirStore -and $theirStore.ContainsKey($Key)) { $hash = $theirStore[$Key].GetHashCode() }
+                "$hash|$done"
+            }).AddArgument($script:ModuleRoot).AddArgument($target).AddArgument($key)
+        $output = @()
+        try { $output = @($ps.Invoke()) } finally { $ps.Dispose() }
+        $text = [string]($output | Select-Object -Last 1)
+        $parts = $text -split '\|'
+        Assert-Equal 'locked' ([string]$parts[1]) 'the other runspace ran the action'
+        Assert-Equal $localHash ([int]$parts[0]) 'both runspaces lock the same object'
+    }
+
+    Run-Test 'session: a model switch and a rewind keep a rename made meanwhile' {
+        # F09 (round 18): the model and rewind actions wrote this runspace's $script:Session
+        # back whole, so a rename (or anything else) written since that snapshot was loaded
+        # was silently dropped. Both re-read the file under the lock and write one field.
+        $project = New-OcTestProject 'session-snapshot-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+        $sessionPath = Get-OcSessionPath -ProjectRoot $project -Id $session.id
+        Set-OcSession -Session $session -Path $sessionPath
+        Add-OcSessionMessage -Message @{ role = 'user'; content = 'q1' } | Out-Null
+        Add-OcSessionMessage -Message @{ role = 'assistant'; content = 'a1' } | Out-Null
+        Add-OcSessionMessage -Message @{ role = 'user'; content = 'q2' } | Out-Null
+        Add-OcSessionMessage -Message @{ role = 'assistant'; content = 'a2' } | Out-Null
+        Save-OcSession
+
+        # Another runspace renames the session: the in-memory snapshot above still has the old
+        # title, which is exactly the stale state the two actions used to write back.
+        $data = Read-OcJsonFile -Path $sessionPath
+        $data.title = 'renamed while the turn ran'
+        Write-OcTextFileAtomic -Path $sessionPath -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+
+        Assert-Equal 'renamed while the turn ran' ([string](Read-OcJsonFile -Path $sessionPath).title) 'the rename is on disk'
+        Set-OcSessionModel -ProjectRoot $project -SessionId $session.id -Model 'mock/mock-tools' | Out-Null
+        $afterModel = Read-OcJsonFile -Path $sessionPath
+        Assert-Equal 'mock/mock-tools' ([string]$afterModel.model) 'the model is switched'
+        Assert-Equal 'renamed while the turn ran' ([string]$afterModel.title) 'the rename survives the model switch'
+        Assert-Equal 4 @($afterModel.messages).Count 'the messages survive the model switch'
+
+        $rewound = Remove-OcSessionTurns -ProjectRoot $project -SessionId $session.id -KeepUserTurns 1
+        $afterRewind = Read-OcJsonFile -Path $sessionPath
+        Assert-Equal 2 @($afterRewind.messages).Count 'the rewind cuts the later turns'
+        Assert-Equal 'a1' ([string]$afterRewind.messages[-1].content) 'the kept tail ends at the first turn'
+        Assert-Equal 'renamed while the turn ran' ([string]$afterRewind.title) 'the rename survives the rewind'
+        Assert-Equal 'mock/mock-tools' ([string]$afterRewind.model) 'the model switch survives the rewind'
+        Assert-Equal 2 ([int]$rewound.remaining) 'the rewind reports what is left'
+        Assert-Equal 'q2' ([string]$rewound.removed) 'the rewind reports what it removed'
+    }
 }
 finally {
     Stop-OcMockServer -Server $mockServer

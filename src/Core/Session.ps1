@@ -120,6 +120,52 @@ function Find-OcSessionFile {
     return $files[0].FullName
 }
 
+function Set-OcSessionModel {
+    # Patch one field of the session file. The caller holds the session lock (see
+    # Invoke-OcWebSessionChange); the file is re-read here so a change another runspace
+    # already wrote - a rename, a new turn - is never overwritten by a stale snapshot.
+    param([string]$ProjectRoot, [string]$SessionId, [string]$Model)
+
+    if (-not $ProjectRoot) { $ProjectRoot = Get-OcProjectRoot }
+    $path = Find-OcSessionFile -ProjectRoot $ProjectRoot -IdPrefix $SessionId
+    $data = Read-OcJsonFile -Path $path
+    if (-not $data) { throw "Session '$SessionId' could not be read." }
+    $data.model = $Model
+    $data.updatedAt = Get-OcNowIso
+    Write-OcTextFileAtomic -Path $path -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+    return $path
+}
+
+function Remove-OcSessionTurns {
+    # Drop every turn from the Nth user turn on, in the file, and report what went. The caller
+    # holds the session lock, and the file is re-read here for the same reason as
+    # Set-OcSessionModel: a rewind built on a snapshot must not resurrect what a rename (or a
+    # finished turn) has since replaced.
+    param([string]$ProjectRoot, [string]$SessionId, [int]$KeepUserTurns)
+
+    if (-not $ProjectRoot) { $ProjectRoot = Get-OcProjectRoot }
+    $path = Find-OcSessionFile -ProjectRoot $ProjectRoot -IdPrefix $SessionId
+    $data = Read-OcJsonFile -Path $path
+    if (-not $data) { throw "Session '$SessionId' could not be read." }
+    $messages = @($data.messages)
+    $userIndexes = @()
+    for ($index = 0; $index -lt $messages.Count; $index++) {
+        if ([string]$messages[$index].role -eq 'user') { $userIndexes += $index }
+    }
+    $removedText = ''
+    if ($KeepUserTurns -lt $userIndexes.Count) {
+        $cut = $userIndexes[$KeepUserTurns]
+        $removed = $messages[$cut]
+        $removedText = [string]$removed.display
+        if (-not $removedText) { $removedText = [string]$removed.content }
+        if ($cut -le 0) { $data.messages = @() }
+        else { $data.messages = @($messages[0..($cut - 1)]) }
+        $data.updatedAt = Get-OcNowIso
+        Write-OcTextFileAtomic -Path $path -Text ((ConvertTo-OcJson -InputObject $data -Pretty) + [Environment]::NewLine) -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $false
+    }
+    return @{ path = $path; removed = $removedText; remaining = @($data.messages).Count; messages = @($data.messages) }
+}
+
 function Open-OcSessionFile {
     param([string]$Path)
 

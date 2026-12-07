@@ -3,6 +3,8 @@
 用**纯 Windows PowerShell** 重构的编码 agent，参考 [opencode](https://github.com/anomalyco/opencode) 的能力模型与配置习惯，但**不调用 opencode.exe，也不依赖 node/npm**。
 
 > 非官方项目，与 opencode 团队无隶属关系。
+>
+> **定位**：零额外 agent 运行时、便于审计与 Windows 环境纳管，提供只读模式与权限审批，适用于**受控开发环境**。它**不宣称**自动满足所在单位的 GPO / 应用控制策略，不宣称沙箱化恶意代码，不宣称同机零信任，也不宣称绝对无数据外发；风险取舍与威胁模型见 [安全](docs/security.md)，逐项状态见 [修复记录](docs/repair-log.md)。
 
 ## 特性
 
@@ -77,7 +79,7 @@ topt -Web -WebPort 8080   # 换端口
 | [`docs/security.md`](docs/security.md) | 信任边界、敏感文件、链接解析与安装保护 |
 | [`docs/testing.md`](docs/testing.md) | 测试覆盖与运行方式 |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | 已知限制与故障排查 |
-| [`docs/repair-log.md`](docs/repair-log.md) | 历次代码审查与逐轮修复记录 |
+| [`docs/repair-log.md`](docs/repair-log.md) | 历次代码审查与逐轮修复记录，含「已修 / 已知未修 / 有意接受 / 可选增强」四种状态 |
 
 ## Web 界面
 

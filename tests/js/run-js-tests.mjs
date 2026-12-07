@@ -496,6 +496,57 @@ test("turngate: a late cancel answer never rolls the identity back", () => {
   assertEqual("turn-A", gate.turnId, "a pending request is left alone by a cancel answer");
 });
 
+/* ---------------- api (session version) ---------------- */
+
+let testAsync = async function (name, body) {
+  tests++;
+  try {
+    await body();
+    console.log("PASS  " + name);
+  } catch (err) {
+    failures++;
+    console.log("FAIL  " + name);
+    console.log("      " + (err && err.message ? err.message : err));
+  }
+};
+
+const api = await import(pathToFileURL(path.join(webDir, "api.js")).href);
+
+await testAsync("api: a session change carries the version and retries once on a conflict", async () => {
+  const calls = [];
+  let reloads = 0;
+  globalThis.fetch = async (url, init) => {
+    calls.push(JSON.parse(init.body));
+    if (calls.length === 1) {
+      return { ok: false, status: 409, text: async () => JSON.stringify({ error: "the session changed; reload and retry" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  api.setSessionVersion(7);
+  api.setStaleSessionHandler(async () => { reloads++; api.setSessionVersion(9); });
+  const result = await api.postSessionChange("/api/model", { model: "m" });
+  assertEqual(true, result.ok, "the retry succeeds");
+  assertEqual(2, calls.length, "the request is retried once");
+  assertEqual(7, calls[0].version, "the version the view was built from is sent");
+  assertEqual(9, calls[1].version, "the retry uses the refreshed version");
+  assertEqual("m", calls[1].model, "the body is kept across the retry");
+  assertEqual(1, reloads, "the view is reloaded once");
+});
+
+await testAsync("api: an unknown version is left out and a non-conflict is not retried", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push(JSON.parse(init.body));
+    return { ok: false, status: 500, text: async () => "boom" };
+  };
+  api.setSessionVersion(-1);
+  let failed = false;
+  try { await api.postSessionChange("/api/agent", { agent: "build" }); } catch (err) { failed = true; }
+  assert(failed, "a 500 is reported to the caller");
+  assertEqual(1, calls.length, "only a conflict is retried");
+  assertEqual(undefined, calls[0].version, "an unknown version is not sent");
+});
+
 console.log("");
 console.log("JS tests: " + tests + "  Failed: " + failures);
 process.exit(failures === 0 ? 0 : 1);

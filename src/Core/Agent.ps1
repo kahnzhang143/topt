@@ -887,12 +887,31 @@ function Invoke-OcCompaction {
         return $working
     }
 
+    # The prior summary is an input to the next one: facts that only exist in the old summary
+    # would otherwise be dropped on the second compaction (and the fallback would lose them).
+    # Capture it from the working set BEFORE the system messages are filtered, because the
+    # filter removes exactly the summary messages - searching the filtered array finds nothing.
+    $priorSummary = ''
+    foreach ($message in $working) {
+        if ($message.role -eq 'system' -and ([string]$message.content) -match '^(<conversation_summary>|\[Earlier conversation)') {
+            $priorSummary = [string]$message.content
+            break
+        }
+    }
+
     $systemMessages = @($working | Where-Object {
             $_.role -eq 'system' -and ([string]$_.content) -notmatch '^(<conversation_summary>|\[Earlier conversation)'
         })
     $nonSystem = @($working | Where-Object { $_.role -ne 'system' })
     $recentCount = 12
-    if ($nonSystem.Count -le $recentCount) { return $working }
+    if ($nonSystem.Count -le $recentCount) {
+        # There is no older turn to cut: if what remains already exceeds the model window
+        # (a single oversized user message), say so instead of sending an oversized request.
+        if ($afterShrinkTokens -gt $limit) {
+            throw "This conversation already exceeds the model's $limit-token context (about $afterShrinkTokens tokens) and has no older turn to compact. Start a new session, or use a model with a larger context window."
+        }
+        return $working
+    }
 
     $cut = $nonSystem.Count - $recentCount
     # The kept tail must start at a user turn. A leading 'tool' result would lose the
@@ -910,13 +929,6 @@ function Invoke-OcCompaction {
     }
     $older = @($nonSystem[0..($cut - 1)])
     $recent = @($nonSystem[$cut..($nonSystem.Count - 1)])
-
-    # The prior summary is an input to the new one: facts that only exist in the old summary
-    # would otherwise be dropped on the second compaction.
-    $priorSummary = ''
-    foreach ($message in $systemMessages) {
-        if ([string]$message.content -match '^<conversation_summary>') { $priorSummary = [string]$message.content; break }
-    }
 
     $summaryInput = New-Object System.Text.StringBuilder
     foreach ($message in $older) {
@@ -988,9 +1000,16 @@ Rules: keep file paths, command names and error text verbatim; keep unresolved p
 
     $fallback = New-Object System.Collections.Generic.List[object]
     foreach ($message in $systemMessages) { [void]$fallback.Add($message) }
-    # Same persisted type as a real summary: the next turn restores <conversation_summary>
-    # system messages, so a fallback truncation uses it too, or its facts vanish next turn.
-    $truncatedBody = "<conversation_summary>`n[Earlier conversation was truncated to fit the context window. Details remain in the session export.]`n</conversation_summary>"
+    # Same persisted type as a real summary (the next turn restores <conversation_summary>
+    # system messages), and it carries the prior summary's facts, so a failed summary does
+    # not drop the free text the old summary held.
+    $priorInner = $priorSummary
+    if ($priorInner -match '<conversation_summary>\s*(.*?)\s*</conversation_summary>') { $priorInner = $Matches[1] }
+    elseif ($priorInner -match '^\[Earlier conversation') { $priorInner = '' }
+    $truncatedLines = @()
+    if ($priorInner) { $truncatedLines += $priorInner }
+    $truncatedLines += '[Earlier conversation was truncated to fit the context window. Details remain in the session export.]'
+    $truncatedBody = "<conversation_summary>`n" + ($truncatedLines -join "`n") + "`n</conversation_summary>"
     if ($facts) { $truncatedBody += "`n`n<session_facts>`n$facts`n</session_facts>" }
     [void]$fallback.Add(@{ role = 'system'; content = $truncatedBody })
     foreach ($message in $recent) { [void]$fallback.Add($message) }

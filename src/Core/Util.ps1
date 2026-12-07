@@ -466,11 +466,21 @@ function Invoke-OcFileTransaction {
     if ([string]::IsNullOrWhiteSpace($Path)) { return (& $Action) }
     $key = [System.IO.Path]::GetFullPath($Path).ToLowerInvariant()
 
-    if (-not $script:OcFileLocks) { $script:OcFileLocks = [hashtable]::Synchronized(@{}) }
-    $monitor = $script:OcFileLocks[$key]
+    # The in-process locks live in AppDomain data, not a $script variable: a module instance
+    # is per runspace, so a script-scoped dictionary would hand each runspace its own lock
+    # and give no mutual exclusion at all. AppDomain data is shared by every runspace of
+    # this process. Cross-process safety comes from the named mutex below; on a platform
+    # where that cannot be created (no named mutexes), only this process's runspaces are
+    # serialized - the caller must not promise more than that.
+    $lockStore = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
+    if ($null -eq $lockStore) {
+        $lockStore = [hashtable]::Synchronized(@{})
+        [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLocks', $lockStore)
+    }
+    $monitor = $lockStore[$key]
     if ($null -eq $monitor) {
         $monitor = New-Object object
-        $script:OcFileLocks[$key] = $monitor
+        $lockStore[$key] = $monitor
     }
 
     $mutex = $null
@@ -485,7 +495,9 @@ function Invoke-OcFileTransaction {
         [System.Threading.Monitor]::Enter($monitor)
         $monitorTaken = $true
         if ($mutex) {
-            try { $mutexTaken = $mutex.WaitOne(30000) } catch { $mutexTaken = $false }
+            try { $mutexTaken = $mutex.WaitOne(30000) }
+            catch [System.Threading.AbandonedMutexException] { $mutexTaken = $true }  # a previous holder died; we own it now
+            catch { $mutexTaken = $false }
             if (-not $mutexTaken) { throw "Timed out waiting for the lock on $Path." }
         }
         return (& $Action)
@@ -498,16 +510,21 @@ function Invoke-OcFileTransaction {
 }
 
 function Backup-OcCorruptFile {
-    # Preserves a file that could not be parsed, so a later save cannot silently overwrite
-    # it and the corrupt content stays available for inspection.
+    # Preserves a file that could not be parsed. Returns $true only when the content is
+    # certainly preserved: a caller that would otherwise overwrite the file must not treat a
+    # failed backup as "safe to proceed".
     param([string]$Path)
     try {
-        if (-not (Test-Path -LiteralPath $Path)) { return }
+        if (-not (Test-Path -LiteralPath $Path)) { return $true }
         $target = $Path + '.corrupt-' + (Get-Date).ToString('yyyyMMddHHmmssfff')
         Copy-Item -LiteralPath $Path -Destination $target -Force -ErrorAction Stop
         Write-OcLog -Level 'WARN' -Message "unreadable JSON preserved at $target"
+        return $true
     }
-    catch { }
+    catch {
+        Write-OcLog -Level 'ERROR' -Message "could not preserve unreadable JSON at $($Path): $($_.Exception.Message)"
+        return $false
+    }
 }
 
 function Get-OcProjectHash {
@@ -811,9 +828,14 @@ function Write-OcTextFileAtomic {
         }
     }
     finally {
+        # A failed replace can leave a handle on the temp (or its backup) for a moment, so the
+        # cleanup retries briefly: leaving the file behind would make the next write see a
+        # stray neighbour, and a caller that scans the directory would report it as debris.
         foreach ($leftover in @($tempPath, $backupPath)) {
-            if (Test-Path -LiteralPath $leftover) {
-                try { Remove-Item -LiteralPath $leftover -Force } catch { }
+            for ($attempt = 0; $attempt -lt 3; $attempt++) {
+                if (-not (Test-Path -LiteralPath $leftover)) { break }
+                try { Remove-Item -LiteralPath $leftover -Force -ErrorAction Stop }
+                catch { Start-Sleep -Milliseconds 50 }
             }
         }
     }

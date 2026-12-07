@@ -219,7 +219,13 @@ function Read-OcSseStream {
         # A provider sends a completion marker ([DONE] / message_stop) before it closes the
         # connection, and some keep the connection open afterwards. The flag lets the reader
         # stop as soon as the marker is seen instead of waiting for the chunk timeout.
-        [scriptblock]$ShouldStop = $null
+        [scriptblock]$ShouldStop = $null,
+        # Layered budgets: one line and the whole stream are each bounded, so a broken (or
+        # hostile) provider cannot make the client allocate without limit. Both are far above
+        # any real provider message - one delta per line - and exceeding one is an error the
+        # caller reports, never silently dropped data.
+        [int]$MaxLineChars = 1048576,
+        [long]$MaxTotalChars = 67108864
     )
 
     $stream = $null
@@ -228,11 +234,64 @@ function Read-OcSseStream {
         $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
         $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
 
-        $eventName = ''
-        $dataLines = New-Object System.Collections.Generic.List[string]
+        # The SSE state lives in a hashtable so the scriptblock below can update it: a plain
+        # variable assigned inside `& { }` would only touch the scriptblock's own scope.
+        $sse = @{
+            event = ''
+            lines = New-Object System.Collections.Generic.List[string]
+        }
 
-        while ($true) {
-            $readTask = $reader.ReadLineAsync()
+        # One SSE field line, shared by every line terminator below. Returns $true when the
+        # reader should stop (the completion marker was handled).
+        $handleLine = {
+            param([string]$text)
+            if ($text.Length -eq 0) {
+                if ($sse.lines.Count -gt 0) {
+                    $payload = @{ event = $sse.event; data = ($sse.lines -join "`n") }
+                    $sse.event = ''
+                    $sse.lines.Clear()
+                    if ($OnEvent) { & $OnEvent $payload }
+                    # The completion marker was handled: stop reading instead of waiting for
+                    # the connection to close (a gateway may hold it open).
+                    if ($ShouldStop -and (& $ShouldStop)) { return $true }
+                }
+                else { $sse.event = '' }
+                return $false
+            }
+            # A line that begins with a colon is a comment (a keep-alive).
+            if ($text.StartsWith(':')) { return $false }
+
+            $colon = $text.IndexOf(':')
+            if ($colon -lt 0) {
+                $field = $text
+                $value = ''
+            }
+            else {
+                $field = $text.Substring(0, $colon)
+                $value = $text.Substring($colon + 1)
+                if ($value.StartsWith(' ')) { $value = $value.Substring(1) }
+            }
+
+            switch ($field) {
+                'event' { $sse.event = $value }
+                'data' { [void]$sse.lines.Add($value) }
+                # 'id' and 'retry' are recognised and ignored (no reconnect state to keep).
+            }
+            return $false
+        }
+
+        # Read in chunks and split the lines here rather than with ReadLineAsync: ReadLine
+        # allocates a line of any length before the caller can look at it, so a provider that
+        # never sends a newline could grow the string without limit. The chunked reader
+        # enforces the per-line budget while the line is being built.
+        $buffer = [char[]]::new(8192)
+        $builder = New-Object System.Text.StringBuilder
+        $totalChars = [long]0
+        $pendingCr = $false
+        $stop = $false
+
+        while (-not $stop) {
+            $readTask = $reader.ReadAsync($buffer, 0, $buffer.Length)
             try {
                 $completed = $readTask.Wait([Math]::Max(1, $ChunkTimeout) * 1000, $CancellationToken)
             }
@@ -245,53 +304,46 @@ function Read-OcSseStream {
             if (-not $completed) {
                 throw "Stream timed out after $ChunkTimeout seconds without new data."
             }
-            $line = $readTask.GetAwaiter().GetResult()
-            if ($null -eq $line) { break }
+            $count = $readTask.GetAwaiter().GetResult()
+            if ($count -le 0) { break }   # the provider closed the connection
 
-            if ($line.Length -eq 0) {
-                if ($dataLines.Count -gt 0) {
-                    $payload = @{
-                        event = $eventName
-                        data  = ($dataLines -join "`n")
+            $totalChars += $count
+            if ($totalChars -gt $MaxTotalChars) {
+                throw "The event stream exceeded the $MaxTotalChars character budget for one response."
+            }
+
+            for ($index = 0; $index -lt $count; $index++) {
+                $ch = $buffer[$index]
+                if ($ch -eq "`r") {
+                    # CR ends a line; a following LF belongs to the same terminator.
+                    $stop = & $handleLine $builder.ToString()
+                    [void]$builder.Clear()
+                    $pendingCr = $true
+                }
+                elseif ($ch -eq "`n") {
+                    if ($pendingCr) { $pendingCr = $false }
+                    else {
+                        $stop = & $handleLine $builder.ToString()
+                        [void]$builder.Clear()
                     }
-                    $eventName = ''
-                    $dataLines.Clear()
-                    if ($OnEvent) { & $OnEvent $payload }
-                    # The completion marker was handled: stop reading instead of waiting for
-                    # the connection to close (a gateway may hold it open).
-                    if ($ShouldStop -and (& $ShouldStop)) { break }
                 }
                 else {
-                    $eventName = ''
+                    $pendingCr = $false
+                    if ($builder.Length -ge $MaxLineChars) {
+                        throw "A single event line exceeded the $MaxLineChars character budget."
+                    }
+                    [void]$builder.Append($ch)
                 }
-                continue
-            }
-
-            if ($line.StartsWith(':')) { continue }
-
-            $colon = $line.IndexOf(':')
-            if ($colon -lt 0) {
-                $field = $line
-                $value = ''
-            }
-            else {
-                $field = $line.Substring(0, $colon)
-                $value = $line.Substring($colon + 1)
-                if ($value.StartsWith(' ')) { $value = $value.Substring(1) }
-            }
-
-            switch ($field) {
-                'event' { $eventName = $value }
-                'data' { [void]$dataLines.Add($value) }
-                'id' { }
-                'retry' { }
+                if ($stop) { break }
             }
         }
 
-        if ($dataLines.Count -gt 0 -and $OnEvent) {
-            & $OnEvent @{
-                event = $eventName
-                data  = ($dataLines -join "`n")
+        # A stream can end without a trailing newline, and an event can end without the blank
+        # line after it: both are still complete.
+        if (-not $stop) {
+            if ($builder.Length -gt 0) { $stop = & $handleLine $builder.ToString() }
+            if (-not $stop -and $sse.lines.Count -gt 0 -and $OnEvent) {
+                & $OnEvent @{ event = $sse.event; data = ($sse.lines -join "`n") }
             }
         }
     }

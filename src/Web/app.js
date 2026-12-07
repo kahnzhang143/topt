@@ -2,7 +2,7 @@
 import { hydrateIcons } from "./icons.js";
 import { t, setLang, getLang, applyI18n } from "./i18n.js";
 import { gateEvent, beginRequest, endRequest, adoptTurn, adoptCancelAnswer } from "./turngate.js";
-import { getJson, postJson, connectStream } from "./api.js";
+import { getJson, postJson, connectStream, postSessionChange, setSessionVersion, setStaleSessionHandler } from "./api.js";
 import { createTranscript } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
 import { createComposer } from "./composer.js";
@@ -176,13 +176,13 @@ const sidebar = createSidebar({
   countEl: els.sessionCount,
   onOpen: function (id) { openSession(id); },
   onRename: function (id, title) {
-    postJson("/api/session/rename", { id: id, title: title }).then(function () {
+    postSessionChange("/api/session/rename", { id: id, title: title }).then(function () {
       toast(t("session.renamed"), "success");
       refreshState();
     }).catch(function (err) { toastError(err, t("toast.requestFailed")); });
   },
   onDelete: function (id) {
-    postJson("/api/session/delete", { id: id }).then(function () {
+    postSessionChange("/api/session/delete", { id: id }).then(function () {
       toast(t("session.deleted"), "success");
       refreshState();
       loadCurrentSession();
@@ -277,6 +277,10 @@ async function refreshState() {
   try {
     const info = await getJson("/api/state");
     state.snapshot = info;
+    // The version of the session this view now shows (also bumped when a turn ends).
+    // Session-changing requests send it back, so the server can refuse a change built on a
+    // stale snapshot instead of silently overwriting it.
+    setSessionVersion(info.sessionVersion);
     // Switching workspace (or opening another session elsewhere) changes the identity
     // of the conversation on screen; the transcript has to follow, or the new project
     // name is shown next to the old project's turns.
@@ -350,7 +354,7 @@ function currentTurnIndex(turnEl) {
 }
 
 async function rewindTo(keepTurns) {
-  await postJson("/api/session/rewind", { keepUserTurns: keepTurns });
+  await postSessionChange("/api/session/rewind", { keepUserTurns: keepTurns });
   await loadCurrentSession();
 }
 
@@ -419,7 +423,7 @@ function cancelTurn() {
 
 function newSession() {
   if (state.busy) { return; }
-  postJson("/api/session/new", {}).then(function () {
+  postSessionChange("/api/session/new", {}).then(function () {
     transcript.clear();
     refreshState();
     composer.focus();
@@ -428,7 +432,7 @@ function newSession() {
 
 function openSession(id) {
   if (state.busy) { return; }
-  postJson("/api/session/open", { id: id }).then(function (result) {
+  postSessionChange("/api/session/open", { id: id }).then(function (result) {
     transcript.renderTurns(result.turns || [], result.usage);
     refreshState();
     closeSidebar();
@@ -565,6 +569,13 @@ document.addEventListener("keydown", function (event) {
 
 applyI18n(document);
 loadCommands().then(function () { /* palette reads the refreshed list */ });
+// postSessionChange retries a rejected session change (409) once, after reloading the view
+// it was built from; the transcript has to come along, or the retry would rewrite turns the
+// view no longer matches.
+setStaleSessionHandler(function () {
+  return refreshState().then(function () { return loadCurrentSession(); });
+});
+
 refreshState().then(function () {
   loadCurrentSession();
 });

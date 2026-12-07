@@ -16,7 +16,11 @@ async function parseError(response) {
   if (payload && typeof payload === "object") { message = String(payload.error || payload.message || ""); }
   if (!message) { message = text; }
   if (message.length > 400) { message = message.slice(0, 400) + "..."; }
-  return new Error(message || ("HTTP " + response.status));
+  const error = new Error(message || ("HTTP " + response.status));
+  // The status is kept so a caller can tell a genuine conflict (the session moved on under
+  // it) from any other failure and react to it instead of just showing the message.
+  error.status = response.status;
+  return error;
 }
 
 export async function getJson(url) {
@@ -34,6 +38,41 @@ export async function postJson(url, body) {
   if (!response.ok) { throw await parseError(response); }
   if (response.status === 204) { return {}; }
   return response.json();
+}
+
+// Session-changing requests carry the version of the session this view was built from, so
+// the server can reject a change built on a stale snapshot instead of letting it overwrite
+// somebody else's (a rename racing a model switch, or a rewind built before the turn that
+// just finished). -1 means "not known yet" and asks the server to skip the check.
+let sessionVersion = -1;
+let onStaleSession = null;
+
+export function setSessionVersion(value) {
+  if (typeof value === "number" && isFinite(value)) { sessionVersion = value; }
+}
+
+// Registered by the app: reloads the view (and with it the version) so a retry is based on
+// what the server actually has.
+export function setStaleSessionHandler(handler) { onStaleSession = handler; }
+
+export async function postSessionChange(url, body) {
+  const send = function () {
+    const payload = Object.assign({}, body || {});
+    if (sessionVersion >= 0) { payload.version = sessionVersion; }
+    return postJson(url, payload);
+  };
+  try {
+    return await send();
+  }
+  catch (err) {
+    if (!err || err.status !== 409) { throw err; }
+    // The session moved on since this view was built. Reload once and retry, so the user
+    // does not have to notice and repeat the change themselves.
+    if (onStaleSession) {
+      try { await onStaleSession(); } catch (inner) { /* retry with what we have */ }
+    }
+    return send();
+  }
 }
 
 // EventSource reconnects on its own; we only surface the state transitions.

@@ -1,7 +1,7 @@
 // Settings drawer: general, memory, skills, MCP and about tabs.
 import { iconMarkup } from "./icons.js";
 import { t, getLang, applyI18n } from "./i18n.js";
-import { getJson, postJson } from "./api.js";
+import { getJson, postJson, postSessionChange } from "./api.js";
 
 export function createSettings(options) {
   const el = options.el;
@@ -84,8 +84,8 @@ export function createSettings(options) {
 
   async function saveGeneral() {
     const tasks = [];
-    if (modelSelect.value) { tasks.push(postJson("/api/model", { model: modelSelect.value })); }
-    if (agentSelect.value) { tasks.push(postJson("/api/agent", { agent: agentSelect.value })); }
+    if (modelSelect.value) { tasks.push(postSessionChange("/api/model", { model: modelSelect.value })); }
+    if (agentSelect.value) { tasks.push(postSessionChange("/api/agent", { agent: agentSelect.value })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
     try { await postJson("/api/theme", { theme: themeSelect.value }); } catch (err) { /* best effort */ }
