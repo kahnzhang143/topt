@@ -225,12 +225,12 @@ function Invoke-OcTool {
         $resource = Get-OcToolPermissionResource -ToolName $Name -Arguments $argsHash
     }
 
-    $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $Name -Arguments $argsHash)
-
     if (-not $SkipPermission) {
         # A batch call is authorized per file: patch used to look only at the first
         # sensitive path, so a later file with a deny rule (or a sensitive one) never
-        # reached the check.
+        # reached the check. Both lists follow links, so they are only built when there
+        # is a decision to make.
+        $sensitiveResources = @(Get-OcToolSensitiveResources -ToolName $Name -Arguments $argsHash)
         $extraChecks = @(Get-OcToolExtraPermissionChecks -ToolName $Name -Arguments $argsHash -Action $action)
         $permission = Request-OcToolPermission -Action $action -Resource $resource -ToolName $Name -Arguments $argsHash `
             -SensitiveResources $sensitiveResources -ExtraChecks $extraChecks

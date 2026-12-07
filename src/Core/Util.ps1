@@ -719,8 +719,24 @@ function Write-OcTextFileAtomic {
         if (Test-Path -LiteralPath $Path) {
             # Replace keeps the target intact until the new content is in place. The
             # backup argument must be a real path: passing $null throws "path is not of
-            # a legal form" on Windows PowerShell.
-            [System.IO.File]::Replace($tempPath, $Path, $backupPath)
+            # a legal form" on Windows PowerShell. The retry covers a transient sharing
+            # violation (an indexer or antivirus holding the file for a moment).
+            $attempt = 0
+            while ($true) {
+                try {
+                    [System.IO.File]::Replace($tempPath, $Path, $backupPath)
+                    break
+                }
+                catch {
+                    if (Test-Path -LiteralPath $backupPath) {
+                        # A retry after a partially applied replace: keep the newest state.
+                        try { [System.IO.File]::Delete($backupPath) } catch { }
+                    }
+                    $attempt++
+                    if ($attempt -ge 3 -or -not (Test-Path -LiteralPath $tempPath)) { throw }
+                    Start-Sleep -Milliseconds 150
+                }
+            }
         }
         else {
             [System.IO.File]::Move($tempPath, $Path)
