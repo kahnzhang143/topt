@@ -7,50 +7,131 @@
 
 $script:InstallMarkerName = '.topt-install.json'
 
+function Get-OcFileSha256 {
+    # SHA256 as hex, without the Get-FileHash cmdlet: a Windows PowerShell child started
+    # with Start-Process from a PowerShell 7 parent inherits the PS 7 module path, so the
+    # Utility module cannot be autoloaded there and Get-FileHash is "not recognized"
+    # (measured). The .NET API is always available and needs no module.
+    param([string]$Path)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $bytes = $sha.ComputeHash($stream)
+    }
+    finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '')
+}
+
 function Get-OcInstallManifest {
-    # Relative path -> SHA256 of every file of a distribution. It is stored in the install
-    # marker, so an upgrade can tell "this backup is nothing but the old topt install"
-    # from "the user put something inside src/". A name based whitelist was not enough:
-    # the top level can be pristine while extra files hide inside src.
+    # Walks a directory and returns @{ files; complete; problems }:
+    #   files    - relative path -> SHA256 for files, 'directory' for directories, and
+    #              'reparse-point' / 'unreadable' where nothing can be proven
+    #   complete - $false when anything could not be listed or hashed, so the caller must
+    #              not treat the result as proof of anything
+    #   problems - what went wrong, for the message shown to the user
+    #
+    # It is stored in the install marker so an upgrade can tell "this backup is nothing but
+    # the old topt install" from "the user put something inside src/". A name based
+    # whitelist was not enough (the top level can be pristine while extra files hide in
+    # src), and neither is a hash list that silently skips what it could not read.
+    #
+    # The walk is explicit and never follows a reparse point: a junction inside an install
+    # can point anywhere, and hashing through it would hash files that are not part of the
+    # backup. -ErrorAction Stop turns a listing failure into a caught error instead of a
+    # silently skipped subtree.
     param([string]$Directory)
 
-    $manifest = @{}
-    if (-not (Test-Path -LiteralPath $Directory)) { return $manifest }
+    $result = @{ files = @{}; complete = $true; problems = @() }
+    if (-not (Test-Path -LiteralPath $Directory)) {
+        $result.complete = $false
+        $result.problems = @($Directory + ' does not exist')
+        return $result
+    }
+    $item = Get-Item -LiteralPath $Directory -Force
+    if (-not $item.PSIsContainer) {
+        $result.complete = $false
+        $result.problems = @($Directory + ' is not a directory')
+        return $result
+    }
+
     $root = Get-NormalizedDirectory -Path $Directory
-    $items = @(Get-ChildItem -LiteralPath $Directory -Recurse -File -Force -ErrorAction SilentlyContinue)
-    foreach ($item in $items) {
-        $relative = $item.FullName.Substring($root.Length).TrimStart('\', '/')
-        if ($relative -eq $script:InstallMarkerName) { continue }
-        # A reparse point is not hashed through: it may point anywhere.
-        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            $manifest[$relative] = 'reparse-point'
-            continue
-        }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($root)
+
+    while ($pending.Count -gt 0) {
+        $current = $pending.Dequeue()
+        $children = @()
         try {
-            $manifest[$relative] = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+            $children = @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)
         }
         catch {
-            # An unreadable file must never look like "nothing changed": the caller keeps
-            # the backup when a hash is missing.
-            $manifest[$relative] = 'unreadable'
+            [void]$problems.Add('could not list ' + $current + ': ' + $_.Exception.Message)
+            continue
+        }
+
+        foreach ($child in $children) {
+            $relative = $child.FullName.Substring($root.Length).TrimStart('\', '/')
+            if ($relative -eq $script:InstallMarkerName) { continue }
+            $isLink = [bool]($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+
+            if ($child.PSIsContainer) {
+                if ($isLink) {
+                    $result.files[$relative] = 'reparse-point'
+                    [void]$problems.Add($relative + ' is a reparse point')
+                    continue
+                }
+                # Directories are recorded too: an empty directory the user created is part
+                # of what the backup holds.
+                $result.files[$relative] = 'directory'
+                $pending.Enqueue($child.FullName)
+                continue
+            }
+
+            if ($isLink) {
+                $result.files[$relative] = 'reparse-point'
+                [void]$problems.Add($relative + ' is a reparse point')
+                continue
+            }
+
+            try {
+                $result.files[$relative] = Get-OcFileSha256 -Path $child.FullName
+            }
+            catch {
+                $result.files[$relative] = 'unreadable'
+                [void]$problems.Add('could not read ' + $relative + ': ' + $_.Exception.Message)
+            }
         }
     }
-    return $manifest
+
+    $result.problems = $problems.ToArray()
+    if ($result.problems.Count -gt 0) { $result.complete = $false }
+    return $result
 }
 
 function Get-InstallBackupKeepReason {
     # '' when the backup is *proven* to be nothing but the topt install (so it may be
     # deleted), otherwise why it has to be kept. The comparison uses the manifest the
     # backup itself carries, so an edited distribution file and a user file inside a
-    # distribution directory (src/) are both noticed.
-    param([string]$Directory)
+    # distribution directory (src/) are both noticed - and anything that could not be
+    # scanned keeps the backup instead of being treated as "nothing changed".
+    #
+    # -Scanner exists so the scan failure paths are testable: it is Get-OcInstallManifest.
+    param([string]$Directory, [scriptblock]$Scanner = $null)
 
     if (-not (Test-Path -LiteralPath $Directory)) { return '' }
     $item = Get-Item -LiteralPath $Directory -Force
     if (-not $item.PSIsContainer) { return 'it is not a directory' }
+    if (-not $Scanner) { $Scanner = { param($Path) Get-OcInstallManifest -Directory $Path } }
 
     $markerPath = Join-Path $Directory $script:InstallMarkerName
     $expected = $null
+    $manifestComplete = $true
     if (Test-Path -LiteralPath $markerPath) {
         try {
             $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
@@ -58,6 +139,7 @@ function Get-InstallBackupKeepReason {
                 $expected = @{}
                 foreach ($key in $marker.manifest.PSObject.Properties.Name) { $expected[$key] = [string]$marker.manifest.$key }
             }
+            if ($null -ne $marker.manifestComplete) { $manifestComplete = [bool]$marker.manifestComplete }
         }
         catch {
             $expected = $null
@@ -66,8 +148,28 @@ function Get-InstallBackupKeepReason {
     # An install from an older version has no manifest: nothing can be proven, so the
     # backup is kept (and reported) instead of being deleted on a guess.
     if ($null -eq $expected) { return 'the previous install recorded no file manifest, so it cannot be proven to be only the distribution' }
+    if (-not $manifestComplete) { return 'the previous install recorded an incomplete file manifest, so it cannot be proven to be only the distribution' }
 
-    $actual = Get-OcInstallManifest -Directory $Directory
+    # A recorded entry that is not a hash is not proof either.
+    foreach ($key in @($expected.Keys)) {
+        if ([string]$expected[$key] -in @('unreadable', 'reparse-point')) {
+            return ('the recorded manifest is incomplete (' + $key + '), so the backup cannot be proven to be only the distribution')
+        }
+    }
+
+    $scan = & $Scanner $Directory
+    if ($null -eq $scan -or $null -eq $scan.files) {
+        return 'the directory could not be scanned, so it cannot be proven to be only the distribution'
+    }
+    # A scan that could not read everything proves nothing: what it skipped is exactly
+    # where a user file could hide.
+    if (-not [bool]$scan.complete) {
+        $sample = @($scan.problems | Select-Object -First 3) -join '; '
+        if (-not $sample) { $sample = 'an unknown error' }
+        return ('the directory could not be listed completely, so it cannot be proven to be only the distribution: ' + $sample)
+    }
+    $actual = $scan.files
+
     $changed = New-Object System.Collections.Generic.List[string]
     foreach ($key in @($actual.Keys | Sort-Object)) {
         if (-not $expected.ContainsKey($key)) {
@@ -77,6 +179,13 @@ function Get-InstallBackupKeepReason {
         }
         if ([string]$expected[$key] -ne [string]$actual[$key]) {
             if ($changed.Count -lt 3) { [void]$changed.Add($key) }
+            elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }
+        }
+    }
+    # A file the manifest lists but the backup no longer has is a difference too.
+    foreach ($key in @($expected.Keys | Sort-Object)) {
+        if (-not $actual.ContainsKey($key)) {
+            if ($changed.Count -lt 3) { [void]$changed.Add($key + ' (missing)') }
             elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }
         }
     }

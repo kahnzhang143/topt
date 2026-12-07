@@ -114,6 +114,13 @@ function Handle-OpenAiChat {
     $hasTools = $false
     if ($null -ne $body.tools) { $hasTools = @($body.tools).Count -gt 0 }
 
+    # A *non retryable* failure (400), and only once a tool result is in play: this is how
+    # a subagent can succeed on its inner tool call and still fail afterwards.
+    if ($model -eq 'mock-bad-request' -and $hasToolResult) {
+        Send-JsonResponse -Context $Context -StatusCode 400 -Object @{ error = @{ message = 'mock bad request' } }
+        return
+    }
+
     $writer = Start-SseResponse -Context $Context
     try {
         if ($model -eq 'mock-slow') {
@@ -152,6 +159,14 @@ function Handle-OpenAiChat {
             # runspace has to report that as a failure, not as successful output.
             $arguments = '{"command":"throw \"probe failure\""}'
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_throwing_1'; type = 'function'; function = @{ name = 'bash'; arguments = $arguments } }) }; finish_reason = $null }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
+        }
+        elseif ($model -eq 'mock-bad-request' -and $hasTools -and -not $hasToolResult) {
+            # First turn: a read tool call, successfully executed by the subagent. The
+            # second turn is refused with a non retryable 400, so the subagent fails
+            # *after* a successful inner tool call.
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_bad_1'; type = 'function'; function = @{ name = 'read'; arguments = '{"path":"note.txt"}' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
         }

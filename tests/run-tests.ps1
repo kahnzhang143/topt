@@ -971,7 +971,8 @@ Run-Test 'install: ownership and publish rules' {
     [System.IO.File]::WriteAllText((Join-Path $marked '.topt-install.json'), (ConvertTo-OcJson -InputObject @{
                 product  = 'topt'
                 version  = 2
-                manifest = (Get-OcInstallManifest -Directory $marked)
+                manifestComplete = $true
+                manifest = (Get-OcInstallManifest -Directory $marked).files
             } -Pretty))
     Assert-Equal 'marked' (Get-InstallDirectoryState -Directory $marked)
 
@@ -1000,8 +1001,57 @@ Run-Test 'install: ownership and publish rules' {
     # A file that is not a directory at all is never a replacesable install.
     Assert-True (Test-InstallBackupHasUserContent -Directory (Join-Path $marked 'src\Util.ps1'))
 
+    # A file the manifest lists but the backup no longer has is a difference too.
+    $missingEntry = Join-Path $work 'missing-entry'
+    New-Item -ItemType Directory -Force -Path (Join-Path $missingEntry 'src') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $missingEntry 'src\Util.ps1'), 'distribution file')
+    [System.IO.File]::WriteAllText((Join-Path $missingEntry '.topt-install.json'), (ConvertTo-OcJson -InputObject @{
+                product  = 'topt'
+                version  = 3
+                manifest = @{ 'src\Util.ps1' = 'hash-of-something'; 'src\gone.ps1' = 'hash-of-gone' }
+            } -Pretty))
+    Assert-Match 'gone.ps1' (Get-InstallBackupKeepReason -Directory $missingEntry) 'a listed file that is gone has to be reported'
+
+    # A scan that could not read everything proves nothing, even when the part it did read
+    # matches: the subtree it skipped is exactly where a user file could hide.
+    $partialScanner = {
+        param($Path)
+        return @{ files = @{ 'src\Util.ps1' = 'hash-of-something' }; complete = $false; problems = @('could not list ' + $Path + '\src\hidden') }
+    }
+    $partialReason = Get-InstallBackupKeepReason -Directory $missingEntry -Scanner $partialScanner
+    Assert-Match 'could not be listed completely' $partialReason 'an incomplete scan must keep the backup'
+    Assert-Match 'hidden' $partialReason 'the reason names what could not be read'
+
+    # Two 'unreadable' sentinels are not proof of equality either.
+    $unreadable = Join-Path $work 'unreadable'
+    New-Item -ItemType Directory -Force -Path $unreadable | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $unreadable '.topt-install.json'), (ConvertTo-OcJson -InputObject @{
+                product  = 'topt'
+                version  = 3
+                manifest = @{ 'locked.bin' = 'unreadable' }
+            } -Pretty))
+    Assert-Match 'incomplete' (Get-InstallBackupKeepReason -Directory $unreadable) 'a recorded unreadable entry is not proof'
+
+    # A directory link inside the backup is reported instead of being hashed through, and a
+    # junction cannot be listed through either (no privilege needed for a junction).
+    $linked = Join-Path $work 'linked'
+    New-Item -ItemType Directory -Force -Path $linked | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $linked 'src') | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $linked 'src\jump') -Target $linked -ErrorAction SilentlyContinue | Out-Null
+    $linkedScan = Get-OcInstallManifest -Directory $linked
+    if ($linkedScan.files.ContainsKey('src\jump')) {
+        Assert-False ([bool]$linkedScan.complete) 'a reparse point makes the scan incomplete'
+        Assert-Equal 'reparse-point' ([string]$linkedScan.files['src\jump']) 'a link is never hashed through'
+    }
+
+    # An empty directory the user created is part of what a backup holds.
+    $markedScan = Get-OcInstallManifest -Directory $marked
+    Assert-Equal 'directory' ([string]$markedScan.files['src']) 'directories are recorded'
+    [System.IO.Directory]::CreateDirectory((Join-Path $marked 'my-empty-dir')) | Out-Null
+    Assert-True (Test-InstallBackupHasUserContent -Directory $marked) 'a new empty directory keeps the backup'
+
     # The manifest itself has to exclude the marker (it is written after it is computed).
-    $manifestKeys = @((Get-OcInstallManifest -Directory $marked).Keys)
+    $manifestKeys = @((Get-OcInstallManifest -Directory $marked).files.Keys)
     Assert-True ($manifestKeys -contains 'src\Util.ps1') 'the manifest lists the distribution files'
     Assert-False ($manifestKeys -contains '.topt-install.json') 'the marker is not part of the manifest'
 
@@ -1012,7 +1062,8 @@ Run-Test 'install: ownership and publish rules' {
         [System.IO.File]::WriteAllText((Join-Path $Path '.topt-install.json'), (ConvertTo-OcJson -InputObject @{
                     product  = 'topt'
                     version  = 2
-                    manifest = (Get-OcInstallManifest -Directory $Path)
+                    manifestComplete = $true
+                    manifest = (Get-OcInstallManifest -Directory $Path).files
                 } -Pretty))
         return $Path
     }
@@ -4312,6 +4363,109 @@ try {
         Assert-Match '### explore-note' $text
         Assert-Match '### review-note' $text
         Assert-True (([regex]::Matches($text, 'MOCK_TOOL_OK')).Count -ge 2) ('both sub-agents have to answer: ' + $text)
+        Assert-True ([bool](Get-OcLastToolStatus).ok) 'a fully successful batch is a success'
+    }
+
+    Run-Test 'agent: a failed task is reported and a partial batch keeps both outcomes' {
+        $project = New-OcMockProject 'tasks-outcome-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+        $script:CurrentAgent = 'build'
+
+        # Every task fails (an unknown subagent fails without calling the model, so this is
+        # deterministic): the batch must not be reported as a success.
+        $text = [string](Invoke-OcTool -Name 'tasks' -Arguments @{
+                tasks = @(
+                    @{ description = 'bad-one'; prompt = 'x'; agent = 'no-such-agent' },
+                    @{ description = 'bad-two'; prompt = 'y'; agent = 'no-such-agent' }
+                )
+            } -SkipPermission)
+        $status = Get-OcLastToolStatus
+        Assert-False ([bool]$status.ok) 'a batch in which every task failed must not be a success'
+        Assert-Equal 'TOOL_ERROR' ([string]$status.errorCode)
+        Assert-Match '\[all 2 task\(s\) failed\]' $text
+        Assert-Match '### bad-one \[failed: TOOL_ERROR\]' $text
+        Assert-Match '### bad-two \[failed: TOOL_ERROR\]' $text
+        Assert-Match "Unknown subagent 'no-such-agent'" $text
+
+        # A partial result keeps both outcomes and is not turned into a failed call.
+        $text = [string](Invoke-OcTool -Name 'tasks' -Arguments @{
+                tasks = @(
+                    @{ description = 'good-one'; prompt = 'read note.txt'; agent = 'explore' },
+                    @{ description = 'bad-one'; prompt = 'x'; agent = 'no-such-agent' }
+                )
+            } -SkipPermission)
+        $status = Get-OcLastToolStatus
+        Assert-True ([bool]$status.ok) 'a partial result is not a failed call'
+        Assert-Match '\[1 of 2 task\(s\) failed\]' $text
+        Assert-Match '### good-one' $text
+        Assert-Match 'MOCK_TOOL_OK' $text
+        Assert-Match '### bad-one \[failed: TOOL_ERROR\]' $text
+
+        # The sequential task tool reports the same failure.
+        $text = [string](Invoke-OcTool -Name 'task' -Arguments @{ description = 'x'; prompt = 'y'; agent = 'no-such-agent' } -SkipPermission)
+        $status = Get-OcLastToolStatus
+        Assert-False ([bool]$status.ok) 'a failed sequential task has to be reported'
+        Assert-Match "Unknown subagent 'no-such-agent'" $text
+
+        # Nested calls are transparent: an inner call that was denied must not turn a
+        # successful delegation into a failure, and an inner success must not hide a
+        # failing delegation.
+        $previousRules = $script:Config.permissions['read']
+        try {
+            $script:Config.permissions['read'] = @{ 'note.txt' = 'deny' }
+            $text = [string](Invoke-OcTool -Name 'task' -Arguments @{ description = 'x'; prompt = 'read note.txt'; agent = 'explore' } -SkipPermission)
+            Assert-True ([bool](Get-OcLastToolStatus).ok) 'a denied inner read is not a failed delegation'
+            Assert-Match 'MOCK_TOOL_OK' $text
+        }
+        finally {
+            $script:Config.permissions['read'] = $previousRules
+        }
+
+        # A model registered through the configuration file (so the provider normalizes it,
+        # including its id), and a cleared session model so the project model wins.
+        $configPath = Join-Path $project 'opencode.json'
+        $raw = Read-OcJsonFile -Path $configPath
+        $raw.model = 'mock/mock-bad-request'
+        $raw.providers['mock'].models['mock-bad-request'] = @{ name = 'Mock Bad Request'; context = 32000; output = 4096; tools = $true }
+        Write-OcTextFile -Path $configPath -Text (ConvertTo-OcJson -InputObject $raw -Pretty)
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Initialize-OcTools
+        $script:Session = $null
+        $script:CurrentAgent = 'build'
+        $text = [string](Invoke-OcTool -Name 'task' -Arguments @{ description = 'x'; prompt = 'read note.txt'; agent = 'explore' } -SkipPermission)
+        Assert-False ([bool](Get-OcLastToolStatus).ok) 'a delegation that failed after an inner success must fail'
+        Assert-Match 'Subagent failed' $text
+    }
+
+    Run-Test 'agent: an invalid task does not start any worker' {
+        $project = New-OcMockProject 'tasks-preflight-project'
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+        $script:CurrentAgent = 'build'
+
+        # The first task is valid and the second one is not: nothing may be started, so the
+        # model is never called. A worker that had run would show up in the mock log.
+        $logPath = $mockServer.Log
+        $before = 0
+        if (Test-Path -LiteralPath $logPath) { $before = @(Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue).Count }
+
+        $text = [string](Invoke-OcTool -Name 'tasks' -Arguments @{
+                tasks = @(
+                    @{ description = 'valid'; prompt = 'read note.txt'; agent = 'explore' },
+                    @{ description = 'invalid' }
+                )
+            } -SkipPermission)
+        Assert-Match 'Each task requires a prompt' $text
+        Assert-False ([bool](Get-OcLastToolStatus).ok) 'an invalid batch has to be reported as a failure'
+
+        # A leaked worker needs a moment to import the module and reach the model, so the
+        # log is checked again after a pause. Nothing else runs in the meantime, so a new
+        # line can only come from a worker that should never have been started.
+        Start-Sleep -Seconds 5
+        $after = 0
+        if (Test-Path -LiteralPath $logPath) { $after = @(Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue).Count }
+        Assert-Equal $before $after 'no worker may reach the model when a later task is invalid'
     }
 
     Run-Test 'mcp: initialize, list and call tool' {

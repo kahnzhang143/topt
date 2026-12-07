@@ -185,15 +185,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
 '@
     Set-Content -LiteralPath (Join-Path $stagingDir 'topt.ps1') -Value $launcherPs1 -Encoding UTF8 -Force
 
+    # The manifest is what a later upgrade uses to prove that a backup is nothing but the
+    # previous install. It has to be *complete*: a list that silently skipped what it could
+    # not read would let the next upgrade delete a directory it cannot account for.
+    $scan = Get-OcInstallManifest -Directory $stagingDir
+    if (-not $scan.complete) {
+        $sample = @($scan.problems | Select-Object -First 3) -join '; '
+        throw ('The staged copy could not be listed completely, so an upgrade could not prove it is safe to remove later. Nothing was installed. ' + $sample)
+    }
+
     $marker = @{
         product     = 'topt'
-        version     = 2
+        version     = 3
         sourceRoot  = (Get-NormalizedDirectory -Path $sourceRoot)
         installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         # The manifest lets a later upgrade prove that a backup is nothing but this
         # install before deleting it (a top level name check could not see extra files
-        # inside src).
-        manifest    = (Get-OcInstallManifest -Directory $stagingDir)
+        # inside src, and a hash list that skips unreadable entries proves nothing).
+        manifestComplete = $true
+        manifest    = $scan.files
     } | ConvertTo-Json -Depth 8
     Set-Content -LiteralPath (Join-Path $stagingDir $installMarkerName) -Value $marker -Encoding UTF8 -Force
 

@@ -2096,10 +2096,22 @@ function Invoke-OcParallelTasks {
     if ($tasks.Count -eq 0) { throw 'tasks must contain at least one task.' }
     if ($tasks.Count -gt 4) { throw 'At most 4 parallel tasks are supported.' }
 
+    # Every task is validated before any worker is started: validating inside the start
+    # loop used to throw on a later task after the earlier workers were already running,
+    # and those runspaces were then leaked (no EndInvoke, no Dispose).
+    $planned = @()
+    foreach ($task in $tasks) {
+        if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
+        $agentName = 'explore'
+        if ($task.agent) { $agentName = [string]$task.agent }
+        $description = [string]$task.description
+        if (-not $description) { $description = $agentName }
+        $planned += @{ description = $description; agent = $agentName; prompt = [string]$task.prompt }
+    }
+
     $moduleRoot = $script:ModuleRoot
     if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
     $projectRoot = Get-OcProjectRoot
-    $jobs = @()
 
     # Each task runs in its own runspace: hand it the parent's real permission state,
     # otherwise Yes/ReadOnly=$false turns an unattended batch into an unfiltered one.
@@ -2115,64 +2127,121 @@ function Invoke-OcParallelTasks {
 
     $configPath = Get-OcConfigSourcePath
 
-    foreach ($task in $tasks) {
-        if ($null -eq $task -or -not $task.prompt) { throw 'Each task requires a prompt.' }
-        $agentName = 'explore'
-        if ($task.agent) { $agentName = [string]$task.agent }
-        $description = [string]$task.description
-        if (-not $description) { $description = $agentName }
+    $jobs = @()
+    $entries = @()
+    try {
+        foreach ($item in $planned) {
+            $powerShell = [powershell]::Create()
+            [void]$powerShell.AddScript({
+                    param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
+                    # A worker returns a *structured* result. Returning only text lost the
+                    # outcome: a subagent that failed inside the worker runspace was
+                    # reported as a successful batch by the parent.
+                    $outcome = @{ text = ''; ok = $false; errorCode = 'TOOL_ERROR' }
+                    try {
+                        Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                        # The parent's -Config file travels with the worker (see the source in the
+                        # parent runspace); otherwise the worker silently uses the discovered files.
+                        [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
+                        [void](Set-OcConfigSource -Path $ConfigPath)
+                        Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
+                        Initialize-OcTools
+                        $answer = [string](Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName)
+                        $status = Get-OcLastToolStatus
+                        $outcome.text = $answer
+                        $outcome.ok = [bool]$status.ok
+                        $outcome.errorCode = [string]$status.errorCode
+                    }
+                    catch {
+                        # The worker itself failed (module import, config, the subagent throw).
+                        $outcome.text = ('Task failed: ' + $_.Exception.Message)
+                        $outcome.ok = $false
+                        $outcome.errorCode = 'TOOL_ERROR'
+                    }
+                    return $outcome
+                })
+            [void]$powerShell.AddArgument($moduleRoot)
+            [void]$powerShell.AddArgument($projectRoot)
+            [void]$powerShell.AddArgument($item.description)
+            [void]$powerShell.AddArgument($item.prompt)
+            [void]$powerShell.AddArgument($item.agent)
+            [void]$powerShell.AddArgument($readOnly)
+            [void]$powerShell.AddArgument($autoYes)
+            [void]$powerShell.AddArgument($nonInteractive)
+            [void]$powerShell.AddArgument($configPath)
 
-        $powerShell = [powershell]::Create()
-        [void]$powerShell.AddScript({
-                param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
-                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-                # The parent's -Config file travels with the worker (see the source in the
-                # parent runspace); otherwise the worker silently uses the discovered files.
-                [void](Initialize-OcConfig -Options @{ Project = $ProjectRoot; Config = $ConfigPath; Model = $null; Agent = $null })
-                [void](Set-OcConfigSource -Path $ConfigPath)
-                Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
-                Initialize-OcTools
-                Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName
-            })
-        [void]$powerShell.AddArgument($moduleRoot)
-        [void]$powerShell.AddArgument($projectRoot)
-        [void]$powerShell.AddArgument($description)
-        [void]$powerShell.AddArgument([string]$task.prompt)
-        [void]$powerShell.AddArgument($agentName)
-        [void]$powerShell.AddArgument($readOnly)
-        [void]$powerShell.AddArgument($autoYes)
-        [void]$powerShell.AddArgument($nonInteractive)
-        [void]$powerShell.AddArgument($configPath)
-
-        $handle = $powerShell.BeginInvoke()
-        $jobs += @{
-            Description = $description
-            PowerShell  = $powerShell
-            Handle      = $handle
-        }
-    }
-
-    $results = @()
-    foreach ($job in $jobs) {
-        $text = ''
-        try {
-            $output = @($job.PowerShell.EndInvoke($job.Handle))
-            $text = (@($output) | ForEach-Object { [string]$_ }) -join "`n"
-            $errors = @($job.PowerShell.Streams.Error | ForEach-Object { $_.ToString() })
-            if ($errors.Count -gt 0) {
-                $text += "`n[errors]`n" + ($errors -join "`n")
+            $handle = $powerShell.BeginInvoke()
+            $jobs += @{
+                Description = $item.description
+                PowerShell  = $powerShell
+                Handle      = $handle
             }
         }
-        catch {
-            $text = "Task failed: $($_.Exception.Message)"
-        }
-        finally {
-            $job.PowerShell.Dispose()
-        }
 
-        if ([string]::IsNullOrWhiteSpace($text)) { $text = '(no output)' }
-        $results += "### $($job.Description)`n$text"
+        foreach ($job in $jobs) {
+            $entry = @{ description = $job.Description; text = ''; ok = $false; errorCode = 'TOOL_ERROR' }
+            try {
+                $output = @($job.PowerShell.EndInvoke($job.Handle))
+                $structured = $null
+                $lines = New-Object System.Collections.Generic.List[string]
+                foreach ($part in $output) {
+                    if ($part -is [System.Collections.IDictionary] -and $part.Contains('text') -and $part.Contains('ok')) {
+                        $structured = $part
+                        continue
+                    }
+                    if ($null -ne $part) { [void]$lines.Add([string]$part) }
+                }
+                if ($structured) {
+                    $entry.text = [string]$structured['text']
+                    $entry.ok = [bool]$structured['ok']
+                    $entry.errorCode = [string]$structured['errorCode']
+                }
+                else {
+                    # The worker never got far enough to report an outcome.
+                    $entry.text = ($lines -join "`n")
+                }
+                $errors = @($job.PowerShell.Streams.Error | ForEach-Object { $_.ToString() })
+                if ($errors.Count -gt 0) {
+                    $entry.text += "`n[errors]`n" + ($errors -join "`n")
+                }
+            }
+            catch {
+                $entry.text = "Task failed: $($_.Exception.Message)"
+                $entry.ok = $false
+                $entry.errorCode = 'TOOL_ERROR'
+            }
+            if ([string]::IsNullOrWhiteSpace([string]$entry.text)) { $entry.text = '(no output)' }
+            $entries += $entry
+        }
+    }
+    finally {
+        foreach ($job in $jobs) {
+            try { $job.PowerShell.Dispose() } catch { }
+        }
     }
 
-    return ($results -join "`n`n")
+    # Aggregation: every task failed is a failed call; a partial result keeps the per task
+    # outcome in the text and is not turned into a failure (the model can see which one
+    # failed and decide). This is documented in the README.
+    $failedCount = @($entries | Where-Object { -not $_.ok }).Count
+    $parts = @()
+    if ($failedCount -ge $entries.Count -and $entries.Count -gt 0) {
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
+        $parts += ('[all ' + $entries.Count + ' task(s) failed]')
+    }
+    elseif ($failedCount -gt 0) {
+        $parts += ('[' + $failedCount + ' of ' + $entries.Count + ' task(s) failed]')
+    }
+
+    foreach ($entry in $entries) {
+        $heading = '### ' + $entry.description
+        if (-not $entry.ok) {
+            $heading += ' [failed'
+            if ($entry.errorCode) { $heading += ': ' + $entry.errorCode }
+            $heading += ']'
+        }
+        $parts += ($heading + "`n" + [string]$entry.text)
+    }
+
+    return ($parts -join "`n`n")
 }

@@ -724,7 +724,7 @@ src/
   Core/                     配置、HTTP、Provider、Agent、工具、扩展
   UI/                       主题、渲染、输入、provider 向导、命令
 tests/
-  run-tests.ps1             157 项单元/集成测试
+  run-tests.ps1             159 项单元/集成测试
   mock-server.ps1           OpenAI/Anthropic/Databricks mock
   mock-mcp-server.ps1       MCP stdio mock
   mock-mcp-http.ps1         MCP Streamable HTTP mock
@@ -814,7 +814,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 需要跨机器同步 key 时，向导提供明文写入选项 `[4]`；启用前请自行评估风险
 - 敏感文件默认额外确认：`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`*.pfx`、`*.p12`、`secrets.*`；`@file` 附件也走同一检查
 - 敏感文件规则是**附加**限制：`-ReadOnly` 与 `plan` / `review` 只读 agent 对敏感文件的写入依然会被拒绝（不会因为命中敏感模式就被放行）
-- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且不涉及敏感文件**时才并行；敏感文件或项目外路径一律退回串行并正常询问。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准- 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
+- 并行的只读工具（read / grep / glob / list / lint）只在**全部路径都在项目内、且这次调用的鉴权结果是 allow** 时才并行：敏感资源需要 `ask` 或 `deny`、任何路径在项目外、或装着插件时一律退回串行并正常询问（显式写成 `allow` 的敏感资源仍然可以并行，这是规则的意图）。子代理（`task`）与并行子任务（`tasks`）同样走父会话的权限状态，不再无条件跳过检查或强制自动批准
+- `tasks` 的结果是**逐项状态**：每个子任务在自己的 runspace 里返回结构化的 `ok` / `errorCode`，父进程据此汇总——**全部失败**时整个调用报 `ok=false` / `TOOL_ERROR`，**部分失败**时保持 `ok=true` 并在正文里加一行 `[N of M task(s) failed]`，失败项的标题写成 `### <描述> [failed: <错误码>]`（模型能自己看出是哪一项失败、要不要重试）。所有子任务参数在**启动任何 worker 之前**校验，启动失败也不会漏掉已启动 runspace 的回收
+- 大输出会自动保存到 `%USERPROFILE%\.topt\outputs\`，保留 7 天或最多 200 个文件，模型可按需读取完整内容
 - `bash` 工具仍拥有当前用户权限，文件级敏感检查无法阻止 `Get-Content .env`；对不信任仓库请配合 `-ReadOnly` 和权限规则
 - `webfetch` 现在**仍可**访问 `127.0.0.1` 与局域网地址（按你的选择保留），需要收紧时用权限规则把 `webfetch` 设为 `deny`；响应体改为有上限地读取（2 MB 硬上限 + 读取超时，`Read-OcHttpText`），超大或卡住的响应不会再拖垮回合。MCP HTTP 响应、搜索后端响应与错误响应体同样走这个读取器
 - 路径包含检查会解析 NTFS 目录联接（Junction）与符号链接（`Get-OcLinkResolvedPath`）：仓库里放进一个指向 `C:\Users\...\.ssh` 的联接点不会被当成项目内路径；解析失败（断链、深度超过 8 层）一律按「项目外」处理，测试用真实 Junction 覆盖。这类检查**不做缓存**——缓存「这个目录没有链接」就是 TOCTOU 漏洞（bash 执行完再创建联接即可绕过），而且会在长会话里无限增长
@@ -822,8 +824,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - **硬链接（HardLink）别名不解析**：它根本不是重解析点（`ReparsePoint` 属性都不带），要发现它就得对每个文件都调一次 `Get-Item`，代价远大于收益。所以「仓库里放一个硬链接把敏感文件改名」这种手法不在防护范围内（要挡住它请用文件系统 ACL 或禁止此类仓库）
 - `install.ps1` 有目标目录保护：拒绝盘根、用户主目录、`%LOCALAPPDATA%`、仓库自身及其父目录；卸载要求安装标记（`.topt-install.json`，没有标记必须 `-Force` 才删）
 - 安装**只在两种目录上继续**：不存在 / 空目录（全新安装），或带 `.topt-install.json` 标记的自家安装（升级）。**已有的、非空的、没有标记的目录默认拒绝安装**并提示你换个目录或加 `-Force`；加了 `-Force` 之后原目录不会被删，而是改名保留成 `<目录名>-backup-<随机数>` 并打印位置
-- 升级时「旧备份能不能删」用**清单**证明，而不是比名字：安装时把整个发行内容写进标记（`.topt-install.json` 的 `manifest`：相对路径 + SHA256，重解析点标成 `reparse-point` 而**不跟着哈希**），升级时把备份与**它自己携带的清单**逐文件比对。顶层看着干净、但用户在 `src\` 里放了文件、或改过 `README.md`，都会被认出来并保留备份，提示里**列出具体文件名**；旧版本装的目录**没有清单**，无法证明干净，因此也保留，提示会说明是「没有清单」而不是「发现了用户文件」。枚举/哈希失败按「有用户内容」处理（绝不因为读不到就当它是纯发行版）
+- 升级时「旧备份能不能删」用**清单**证明，而不是比名字：安装时把整个发行内容写进标记（`.topt-install.json` 的 `manifest`：相对路径 + SHA256，**目录也记录**，重解析点标成 `reparse-point` 且不跟随），升级时把备份与**它自己携带的清单**逐文件比对。顶层看着干净、但用户在 `src\` 里放了文件、新建了空目录、删掉了某个发行文件、或改过 `README.md`，都会被认出来并保留备份，提示里**列出具体文件名**；旧版本装的目录**没有清单**、清单不完整（含 `unreadable` 条目）或**扫描没能读完整**（枚举出错、哈希失败、有重解析点）时同样保留，提示会说明具体原因而不是谎称「发现了用户文件」。清单扫描本身 fail closed：列出任何一项失败都会让 `complete=false`，而安装时若暂存目录的清单不完整会**直接拒绝安装**（不会写一个残缺清单上线）。`install-core.ps1` 里 `Get-InstallBackupKeepReason -Scanner` 可以注入一个只返回部分结果的扫描器，用来复现这些拒绝路径
 - 发布前的重命名走 `Move-OcInstallDirectory`，异常后**不靠「源不见了」当成功**：必须目标存在、并且（发布这一步）目标带安装标记，才算成功；如果不成立就把目标移到 `<备份>-rejected`、把旧安装放回，并把路径写进错误信息（什么都不删）
+- 清单里的 SHA256 用 `System.Security.Cryptography.SHA256` 自己算，**不用 `Get-FileHash`**：从 PowerShell 7 用 `Start-Process powershell -File install.ps1` 启动 Windows PowerShell 时，子进程继承的是 PS 7 的 `PSModulePath`（`C:\Program Files\PowerShell\Modules` 与商店版 Modules 在最前），5.1 子进程无法自动加载 `Microsoft.PowerShell.Utility`，`Get-FileHash` 会报 “not recognized”（本机实测复现，直接调用 `powershell` 则正常）。.NET API 与模块加载无关，哈希格式与 `Get-FileHash` 完全一致（大写、无分隔符）
 - 恢复本身失败的路径是**注入式测试**覆盖的（`Publish-OcInstallDirectory -Mover` 只给测试用）：第二步成功、第三、四步都失败时断言 `ok=false`、`restored=false`、备份仍在且错误信息里有它的路径
 - 安装是**完整暂存 + 交换**：把入口、`src`、启动器、标记一起建到 `-staging-` 目录并验证（入口脚本可解析、`src` 与标记都在），再用目录重命名把旧安装移到 `-backup-`、把暂存改名上线；发布失败会把旧安装原样放回（暂存路径必须是目录，指向文件会被拒绝，否则 `Directory.Move` 会把那个文件挪到安装路径上）。重命名有界重试：刚写好的目录可能被杀软/索引器短暂占用，实测会因此抛 `Access ... denied`。旧目录（`OpenCode-PS`）只在新版本装好之后清理，且同样要过安全检查和安装标记
 - **所有副作用都在 `ShouldProcess` 后面**：`-WhatIf`（或被 `-Confirm` 拒绝）时目录、用户 `PATH`（`[Environment]::SetEnvironmentVariable` 这类 .NET 调用尤其）都不变，只打印计划；预览不会去验证一个根本没创建的暂存目录
@@ -1022,6 +1025,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 | 测试 | 新增 1 个用例（并行批次鉴权一致性），并在已有用例里补：清单 / 递归备份证明（`src\` 内文件、改过的文件、无清单的旧安装、非目录路径、清单不含标记自身）、**注入式恢复失败**（`Publish-OcInstallDirectory -Mover`：第二步成功、后续失败 → `ok=false`、`restored=false`、备份仍在且错误信息含路径；「移动成功但无法证明」→ 目标被移到 `-rejected`、旧安装放回）、来源清空与失败不覆盖。合计 **157 PowerShell**（5.1 与 7）+ 19 前端 |
 
 本轮**未做**（报告归为路线图或测试建议，非已确认缺陷）：调用级 `ToolResult`（现以「报告优先 + 嵌套透明」达到同等效果，共享 last-status 仍是已知边界）、原生子进程退出码检查、`patch` 的「第二次提交失败但回滚成功 / 回滚也失败」两个注入用例（目前回滚失败分支只有代码审查与既有的真实写失败用例覆盖）、Web 预热 RunspacePool、企业 profile / GPO、`webfetch` SSRF 拦截、Web 启动令牌（仍按你此前选择保留）。
+
+### 第十一轮迭代（2026-12-07）
+
+依据第五轮复审（`topt_review_round5_20261207.html`，审查范围 `14671ae` → `751c54e`）逐条复核后修复：
+
+| 类型 | 内容 |
+|---|---|
+| 数据丢失（fail closed） | **清单扫描失败会被当成「干净」**：`Get-ChildItem -Recurse ... -ErrorAction SilentlyContinue` 会静默跳过读不到的子树，函数只返回哈希字典（没有 `complete`/`problems`），比较时又只遍历实际扫描到的键——于是「被跳过的子树里藏着用户文件」可以返回空理由并触发递归删除；两个 `unreadable` 哨兵相等也被当成「没变化」。现在 `Get-OcInstallManifest` 改成显式遍历（不跟随重解析点、**目录也记录**），返回 `files` / `complete` / `problems`；`Get-InstallBackupKeepReason` 只要扫描不完整、有重解析点、有 `unreadable` 条目、或清单里列出的文件不见了，就一律保留备份并说明原因；安装时若暂存目录的清单不完整**直接拒绝安装**（绝不写一个残缺清单上线）。用例：注入只返回部分结果的扫描器（`-Scanner`）→ 保留且理由点名读不到的路径；双方 `unreadable` 不算证明；新增空目录、目录联接、缺失条目都保留 |
+| 状态契约 | **并行 `tasks` 的子任务失败会变成整批成功**：worker 只返回字符串，子代理在自己的 runspace 里设的失败状态随 runspace 一起丢弃，父进程只取正文、从不设置状态，外层于是补上 `ok=true`。现在 worker 返回结构化的 `ok`/`errorCode`/`text`（子代理的**每条**退出路径都会报告状态：未知 agent、嵌套上限、步数上限、异常、成功），父进程按明确策略汇总：**全部失败 → `ok=false` / `TOOL_ERROR`**，**部分失败 → `ok=true`** 并在正文加一行 `[N of M task(s) failed]`、把失败项标题写成 `### <描述> [failed: <错误码>]`（该策略已写进 README 作为契约）。用例：全失败（未知 agent，不依赖模型）+ 部分失败（一成一败）+ 顺序 `task` 同样失败 |
+| 可靠性 | **`tasks` 边校验边启动会泄漏 runspace**：参数校验留在启动循环里，第二项缺 `prompt` 时第一项已经跑起来，抛异常后不会进入 EndInvoke/Dispose。现在**先校验全部任务**再启动，启动与回收整体放进 `try/finally`（启动途中失败也会回收已启动的 runspace） |
+| 测试 | 新增 2 个用例（逐项状态与预检不启动 worker），并在清单用例里补反例：部分扫描、双方 `unreadable`、目录联接、新增空目录、清单缺条目、非目录；嵌套透明性用「外层成功 + 内层被拒」与「外层失败 + 内层成功（400 不可重试，`mock-bad-request`）」覆盖；预检用例用 mock 请求日志证明**没有任何 worker 到达模型**。合计 **159 PowerShell**（5.1 与 7）+ 19 前端 |
+| 文档 | 修掉安全章节里两条被拼在一起的列表项；把并行说明从「不涉及敏感文件」改为「鉴权结果是 allow（`ask`/`deny` 才退回串行）」——显式 `allow` 的敏感资源本来就会并行；清单的说明在 fail-closed 修好后才重新写回「扫描不完整不误删」 |
+| 兼容 | **从 PowerShell 7 里 `Start-Process powershell -File install.ps1` 装不上**（本轮跑 PS 7 测试时发现）：子进程继承 PS 7 的 `PSModulePath`，5.1 无法自动加载 `Microsoft.PowerShell.Utility`，`Get-FileHash` 报 “not recognized”，清单扫描因此整体失败（fail closed 让它变成拒绝安装，而不是静默放行）。清单哈希改用 `System.Security.Cryptography.SHA256` 直接算（哈希格式与 `Get-FileHash` 逐字符一致，实测对比过），不再依赖模块自动加载 |
 
 ## 与 opencode 的关系
 

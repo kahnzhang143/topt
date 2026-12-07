@@ -10,12 +10,22 @@ function Invoke-OcSubagent {
     )
 
     if (-not $Prompt) { throw 'Subagent prompt is required.' }
+
+    # Every exit path reports whether the delegation produced an answer: the `task` tool
+    # uses the status directly, and the parallel `tasks` workers read it after this
+    # function returns (each worker has its own runspace). The slot is reset first, so a
+    # stale status can never be mistaken for this run's result; when this runs inside the
+    # task tool the outer frame restores its own status afterwards.
+    [void](Reset-OcLastToolStatus)
+
     if ($script:SubagentDepth -ge 2) {
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
         return 'Subagent nesting limit reached.'
     }
 
     $config = Get-OcConfig
     if (-not $config.agents.ContainsKey($AgentName)) {
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
         return "Unknown subagent '$AgentName'."
     }
 
@@ -64,6 +74,7 @@ function Invoke-OcSubagent {
             if (-not $result.toolCalls -or @($result.toolCalls).Count -eq 0) {
                 $answer = [string]$result.text
                 if (-not $answer) { $answer = '(subagent produced no answer)' }
+                [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true)
                 return $answer
             }
 
@@ -109,6 +120,8 @@ function Invoke-OcSubagent {
             }
         }
 
+        # It did not finish, so the delegation is not a success.
+        [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
         return 'Subagent stopped after reaching the step limit.'
     }
     catch {
