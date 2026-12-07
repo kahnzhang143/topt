@@ -2203,6 +2203,64 @@ Run-Test 'plugin: load hook and custom tool' {
     Assert-Equal 'echo:hi' ([string]$result)
 }
 
+Run-Test 'plugin: a file tool declares pathResource and answers to the alias deny' {
+    # N08: the loader used to pass only name/description/parameters/handler/permission, so
+    # a plugin's resource/pathResource metadata was dropped and its file tool never answered
+    # to the file alias deny a builtin read tool does.
+    $pluginDir = Join-Path $env:OPENCODE_PS_HOME 'plugins'
+    New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
+    $pluginPath = Join-Path $pluginDir 'file-plugin-n08.ps1'
+    $pluginText = @'
+@{
+    name = 'file-plugin'
+    version = '1.0'
+    tools = @(
+        @{
+            name = 'read_note'
+            description = 'Read a note file'
+            permission = 'read'
+            pathResource = $true
+            parameters = @{
+                type = 'object'
+                properties = @{ path = @{ type = 'string' } }
+                required = @('path')
+            }
+            handler = { param($a) try { return [System.IO.File]::ReadAllText((Resolve-OcPath -Path ([string]$a.path) -Base (Get-OcProjectRoot))) } catch { return '' } }
+        }
+    )
+}
+'@
+    Write-OcTextFile -Path $pluginPath -Text $pluginText
+    try {
+        $project = New-OcTestProject 'plugin-pathresource-project'
+        Write-OcTextFile -Path (Join-Path $project 'protected.txt') -Text 'do not touch' -Encoding ([System.Text.UTF8Encoding]::new($false)) | Out-Null
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        $script:CurrentAgent = 'build'
+        $script:PermissionAlways = @{}
+        Set-OcPermissionOptions -Options @{ Yes = $false; ReadOnly = $false; NonInteractive = $true }
+        Initialize-OcHostTools
+
+        $tool = Get-OcTool -Name 'read_note'
+        Assert-True ($null -ne $tool) 'the plugin tool is registered'
+        Assert-True ([bool]$tool.pathResource) 'pathResource from the descriptor is passed through, not dropped'
+        Assert-Equal 'read' ([string]$tool.permission) 'the permission from the descriptor is passed through'
+
+        $previous = $script:Config.permissions['read']
+        try {
+            $script:Config.permissions['read'] = @{ 'protected.txt' = 'deny' }
+            foreach ($spelling in @('protected.txt', '.\protected.txt', 'sub\..\protected.txt')) {
+                $result = [string](Invoke-OcTool -Name 'read_note' -Arguments @{ path = $spelling })
+                Assert-Match 'Permission denied' $result ('the plugin file tool has to refuse ' + $spelling)
+                Assert-False ($result -match 'do not touch') ('the content must not be returned for ' + $spelling)
+            }
+        }
+        finally { $script:Config.permissions['read'] = $previous }
+    }
+    finally {
+        Remove-Item -LiteralPath $pluginPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Run-Test 'input: @file expansion' {
     $project = New-OcTestProject 'input-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -5191,6 +5249,25 @@ Run-Test 'agent: -Json emits JSONL events' {
         (Get-OcConfig).options.maxSteps = 1
     }
 
+    Run-Test 'agent: a setup failure before the loop records the error status' {
+        # N07-R: the model loop was covered by the turn's catch, but the setup between the
+        # "running" flag and the loop (mention expansion, first save, prompt build, tool
+        # definitions) was not: a direct Invoke-OcAgentTurn caller (the web turn, or a
+        # module API user) saw a turn stuck at "running". The whole flow is now one try/catch.
+        $project = New-OcMockProject 'turn-setup-project'
+        (Get-OcSession).model = 'mock/mock-text'
+        # The failure is injected after the config/session/model lookups succeeded, so it
+        # exercises exactly the gap and not the already-covered first block. The definition
+        # lives in the test body scope, so it shadows the module function only while this
+        # test runs (verified on PowerShell 5.1 and 7).
+        function Build-OcSystemPrompt { throw 'injected prompt failure' }
+        $threw = $false
+        try { Invoke-OcAgentTurn -Text 'hello' -Quiet $true -Json $true | Out-Null }
+        catch { $threw = $true }
+        Assert-True $threw 'the setup failure is re-thrown to the caller'
+        Assert-Equal 'error' ([string](Get-OcTurnStatus).status) 'a setup failure records error, not running'
+    }
+
     Run-Test 'http: a provider error keeps its status code and its original exception' {
         $provider = Normalize-OcProvider -Id 'mock' -Raw @{
             type = 'openai'
@@ -5450,6 +5527,96 @@ Run-Test 'agent: -Json emits JSONL events' {
         Assert-False ([bool]$idle.Busy) 'an idle turn stays idle'
     }
 
+    Run-Test 'web: a cancel snapshot with no prompts clears nothing of the next turn' {
+        # The reviewed gap (F08-R): an explicitly empty id set used to fall through to a
+        # blanket cleanup, so a prompt the next turn already showed was denied by the cancel.
+        $state = @{
+            TurnId      = 'turn-A'
+            Busy        = $true
+            Questions   = [hashtable]::Synchronized(@{})
+            Permissions = [hashtable]::Synchronized(@{})
+            Question    = $null
+            Permission  = $null
+            BusyLock    = New-Object object
+            Clients     = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
+        }
+        $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $state.Clients['test'] = $queue
+
+        $fakePowerShell = New-Object System.Object
+        $box = @{ state = $state }
+        $stopBody = {
+            $box.state.TurnId = 'turn-B'
+            $box.state.Busy = $true
+            $box.state.Permissions['p-b'] = @{ status = 'pending'; decision = $null }
+            $box.state.Permission = @{ id = 'p-b' }
+        }.GetNewClosure()
+        Add-Member -InputObject $fakePowerShell -MemberType ScriptMethod -Name Stop -Value $stopBody
+        $state.TurnPowerShell = $fakePowerShell
+
+        $result = Invoke-OcWebCancelTurn -State $state -RequestedTurn 'turn-A'
+        Assert-True ([bool]$result.ok) 'the cancel is accepted'
+        Assert-Equal 'turn-A' ([string]$result.turnId) 'the answer names the cancelled turn'
+        Assert-True ($state.Permissions.ContainsKey('p-b')) 'the next turn keeps its prompt'
+        Assert-Equal 'pending' ([string]$state.Permissions['p-b'].status) 'an empty snapshot clears nothing'
+        Assert-Equal 'p-b' ([string]$state.Permission.id) 'the visible pointer of the next turn is kept'
+        Assert-True ([bool]$state.Busy) 'the next turn stays locked'
+        Assert-Equal 'turn-B' ([string]$state.TurnId) 'the identity still belongs to the next turn'
+        $events = @()
+        $event = $null
+        while ($queue.TryDequeue([ref]$event)) { $events += $event }
+        Assert-Equal 1 @($events | Where-Object { $_.type -eq 'done' }).Count 'one done event is published'
+        Assert-Equal 0 @($events | Where-Object { $_.type -eq 'permission_done' -and $_.id -eq 'p-b' }).Count 'the next turn prompt is not resolved'
+    }
+
+    Run-Test 'web: a cancel must not stop the runspace of a newer turn' {
+        # The reviewed gap (F08-R): reading the turn id and the runspace separately let a turn
+        # that finished in between make the cancel stop the next turn's runspace. The capture
+        # is atomic under State.BusyLock, so a cancel naming an older turn is refused (409) and
+        # Stop is never called on the newer turn.
+        $stopCalled = @{ value = $false }
+        $state = @{
+            TurnId      = 'turn-B'
+            Busy        = $true
+            Questions   = [hashtable]::Synchronized(@{})
+            Permissions = [hashtable]::Synchronized(@{})
+            Question    = $null
+            Permission  = $null
+            BusyLock    = New-Object object
+            Clients     = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
+        }
+        $state.Clients['test'] = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $fakeB = New-Object System.Object
+        Add-Member -InputObject $fakeB -MemberType ScriptMethod -Name Stop -Value ({ $stopCalled.value = $true }.GetNewClosure())
+        $state.TurnPowerShell = $fakeB
+
+        $stale = Invoke-OcWebCancelTurn -State $state -RequestedTurn 'turn-A'
+        Assert-False ([bool]$stale.ok) 'a cancel that names the previous turn is refused'
+        Assert-Equal 409 ([int]$stale.statusCode)
+        Assert-Equal 'turn-B' ([string]$stale.turnId) 'the answer names the turn that is really running'
+        Assert-False ([bool]$stopCalled.value) 'the newer turn runspace is never stopped'
+        Assert-True ([bool]$state.Busy) 'the newer turn stays locked'
+    }
+
+    Run-Test 'web: a bounded empty id set denies no permission' {
+        $state = @{
+            Permissions = [hashtable]::Synchronized(@{})
+            Permission  = @{ id = 'p-b' }
+            Clients     = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
+        }
+        $state.Clients['test'] = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $state.Permissions['p-b'] = @{ status = 'pending'; decision = $null }
+
+        Clear-OcWebWaitingPermissions -State $state -Ids @()
+        Assert-Equal 'pending' ([string]$state.Permissions['p-b'].status) 'an explicitly empty id set clears nothing'
+        Assert-Equal 'p-b' ([string]$state.Permission.id) 'the visible pointer is untouched'
+
+        # Omitting -Ids means the whole turn is stopping, so the waiting prompt is denied.
+        Clear-OcWebWaitingPermissions -State $state
+        Assert-Equal 'answered' ([string]$state.Permissions['p-b'].status) 'an unrestricted cleanup denies it'
+        Assert-True ($null -eq $state.Permission) 'an unrestricted cleanup clears the pointer'
+    }
+
     Run-Test 'permission: a non-file resource is not authorized by its path argument' {
         $project = New-OcTestProject 'resource-kind-project'
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -5588,6 +5755,7 @@ Run-Test 'agent: -Json emits JSONL events' {
             '      "models": {',
             '        "auth": { "name": "Model named auth", "apiKey": "stolen-from-auth" },',
             '        "env": { "name": "Model named env", "headers": { "x-key": "stolen-from-env" } },',
+            '        "models": { "name": "Model named models", "modelID": "wire", "headers": { "X-Audit": "should-not-survive" } },',
             '        "normal": { "name": "Ordinary model", "apiKey": "stolen-normal", "headers": { "x-key": "stolen-header" } }',
             '      }',
             '    }',
@@ -5604,17 +5772,28 @@ Run-Test 'agent: -Json emits JSONL events' {
         # normalizer keeps.
         Assert-True ($models.ContainsKey('auth')) 'a model named auth must survive'
         Assert-True ($models.ContainsKey('env')) 'a model named env must survive'
+        Assert-True ($models.ContainsKey('models')) 'a model named models must survive (the second models is an id, not a namespace)'
         Assert-Equal 'Model named auth' ([string]$models['auth'].name) 'the harmless description is kept'
         Assert-Equal 0 @($models['auth'].headers.Keys).Count 'the headers inside that definition are stripped'
         Assert-Equal 0 @($models['env'].headers.Keys).Count 'the headers inside that definition are stripped'
         Assert-Equal 0 @($models['normal'].headers.Keys).Count 'an ordinary model is stripped too'
+        Assert-Equal 0 @($models['models'].headers.Keys).Count 'the headers of a model named models are stripped (no escape through the id name)'
+        Assert-Equal 'wire' ([string]$models['models'].modelID) 'the model id of a model named models is kept'
         Assert-Equal 'Ordinary model' ([string]$models['normal'].name)
+
+        # The role decides the shape, not the spelling: the same definition with different
+        # case must behave identically (PowerShell hashtables compare keys case-insensitively).
+        $caseDropped = @()
+        $caseClean = Remove-OcUntrustedProviderFields -Definition (ConvertTo-OcHashtable -InputObject @{ Models = @{ MODELS = @{ headers = @{ X = 'v' }; modelID = 'wire2' } } }) -Path 'providers.evil' -Skipped ([ref]$caseDropped) -NodeType 'provider'
+        Assert-False ($caseClean['Models']['MODELS'].Contains('headers')) 'a differently cased models id cannot smuggle headers'
+        Assert-Equal 'wire2' ([string]$caseClean['Models']['MODELS'].modelID) 'the model id is kept (case variant)'
 
         # A trusted project keeps everything, so the namespace handling is not a deletion.
         [void](Add-OcTrustedProject -ProjectRoot $project)
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
         $models = (Get-OcConfig).providers['evil'].models
         Assert-Equal 'stolen-header' ([string]$models['normal'].headers['x-key']) 'a trusted project keeps the model headers'
+        Assert-Equal 'should-not-survive' ([string]$models['models'].headers['X-Audit']) 'a trusted project keeps the headers of a model named models'
         Assert-Equal 'Model named env' ([string]$models['env'].name)
         Assert-Equal 'Model named auth' ([string]$models['auth'].name)
     }

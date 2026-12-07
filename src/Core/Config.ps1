@@ -872,7 +872,7 @@ function Remove-OcUntrustedProjectFields {
             # or at any depth below the provider. Every field name that decides where a
             # request or a credential goes is removed recursively, so a nested spelling -
             # including the per model headers - cannot survive.
-            $cleaned = Remove-OcUntrustedProviderFields -Definition (ConvertTo-OcHashtable -InputObject $entry) -Path ('providers.' + [string]$providerId) -Skipped ([ref]$skipped)
+            $cleaned = Remove-OcUntrustedProviderFields -Definition (ConvertTo-OcHashtable -InputObject $entry) -Path ('providers.' + [string]$providerId) -Skipped ([ref]$skipped) -NodeType 'provider'
             if ($null -ne $cleaned) { $Mapped['providers'][$providerId] = $cleaned }
         }
     }
@@ -882,14 +882,22 @@ function Remove-OcUntrustedProjectFields {
 
 function Remove-OcUntrustedProviderFields {
     # Removes baseURL/host/profile/tokenEnv/auth/headers/apiKey/apiKeyEnv/env from an
-    # untrusted provider definition and returns the cleaned copy. The recursion is schema
-    # aware: a provider definition holds *fields*, but its `models` node is a
-    # modelId -> definition mapping, so a model that happens to be called "auth" or "env"
-    # keeps its entry (only the fields inside its definition are stripped).
+    # untrusted provider definition and returns the cleaned copy.
+    #
+    # The recursion is schema driven, never name driven. The keys of the mapping node are
+    # model *ids*, so a model that happens to be called "auth", "env", "headers" - or even
+    # "models" - keeps its entry (only the fields inside its definition are stripped). The
+    # node role is passed explicitly instead of being guessed from a key name:
+    #   * provider   - the provider definition; the only node whose `models` child is the id map.
+    #   * models     - a modelId -> definition mapping; its keys are ids, so fields are kept.
+    #   * definition - any definition/container below that; dangerous fields are stripped.
+    # Because only a provider definition may introduce the mapping, a second `models` key
+    # deeper down (providers.p.models.models.headers) is an ordinary definition: it can no
+    # longer make its own `headers` key look like a model id and escape the strip.
     #
     # The recursion is depth bounded. A deeper shape is not understood, and "not understood"
     # is not trusted: the subtree is dropped (fail closed) instead of being returned as-is.
-    param($Definition, [string]$Path = 'providers', [ref]$Skipped = $null, [int]$Depth = 0, [switch]$KeysAreIds)
+    param($Definition, [string]$Path = 'providers', [ref]$Skipped = $null, [int]$Depth = 0, [ValidateSet('provider', 'models', 'definition')][string]$NodeType = 'definition')
 
     if ($null -eq $Definition) { return $null }
     if ($Depth -gt 5) {
@@ -912,7 +920,7 @@ function Remove-OcUntrustedProviderFields {
     $canonical = ConvertTo-OcHashtable -InputObject $Definition
     if ($canonical -isnot [System.Collections.IDictionary]) { return $canonical }
 
-    if (-not $KeysAreIds) {
+    if ($NodeType -ne 'models') {
         foreach ($field in @('baseURL', 'host', 'profile', 'tokenEnv', 'auth', 'headers', 'apiKey', 'apiKeyEnv', 'env')) {
             if ($canonical.Contains($field)) {
                 $canonical.Remove($field)
@@ -925,9 +933,12 @@ function Remove-OcUntrustedProviderFields {
         $value = $canonical[$key]
         if ($null -eq $value) { continue }
         if ($value -is [System.Collections.IDictionary] -or ($value -is [System.Collections.IEnumerable] -and -not ($value -is [string]))) {
-            # The mapping node keeps its keys; everything below is a definition again.
-            $childKeysAreIds = ([string]$key -eq 'models')
-            $cleaned = Remove-OcUntrustedProviderFields -Definition $value -Path ($Path + '.' + [string]$key) -Skipped $Skipped -Depth ($Depth + 1) -KeysAreIds:$childKeysAreIds
+            # The mapping node keeps its keys; everything below is a definition again. Only
+            # the provider definition may introduce the id mapping, so a `models` key anywhere
+            # else is just an ordinary container whose fields still get stripped.
+            $childNodeType = 'definition'
+            if ($NodeType -eq 'provider' -and ([string]$key -eq 'models')) { $childNodeType = 'models' }
+            $cleaned = Remove-OcUntrustedProviderFields -Definition $value -Path ($Path + '.' + [string]$key) -Skipped $Skipped -Depth ($Depth + 1) -NodeType $childNodeType
             if ($null -eq $cleaned) {
                 # Depth overflow: the subtree was refused rather than kept.
                 $canonical.Remove($key)

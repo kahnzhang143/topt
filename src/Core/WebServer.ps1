@@ -983,7 +983,9 @@ function Invoke-OcWebCancelTurn {
     # release the lock, so the *next* turn can start before this request has finished
     # cleaning up. Everything below therefore acts on what was captured before the stop:
     #
-    #   * the turn id that is published and answered,
+    #   * the turn id and the execution object, read *together under the same lock the chat
+    #     start uses*, so a turn that finished between the two reads cannot make this cancel
+    #     stop the next turn's runspace while still publishing the previous turn's id,
     #   * the prompts that were waiting (their ids are unique per request, so a prompt of the
     #     newer turn is never cancelled),
     #   * the lock release, which only happens when the captured turn still owns the lock.
@@ -991,16 +993,43 @@ function Invoke-OcWebCancelTurn {
 
     if ($null -eq $State) { return @{ ok = $false; statusCode = 400; turnId = ''; error = 'no state' } }
 
-    $turnId = [string]$State.TurnId
-    if ($RequestedTurn -and $turnId -and $RequestedTurn -ne $turnId) {
-        return @{ ok = $false; statusCode = 409; turnId = $turnId; error = 'that turn is not running' }
-    }
-
-    $powerShell = $State.TurnPowerShell
-    $questionIds = @($State.Questions.Keys)
-    $permissionIds = @($State.Permissions.Keys)
+    $turnId = ''
+    $powerShell = $null
+    $questionIds = @()
+    $permissionIds = @()
     $permissionId = ''
-    if ($State.Permission -and $State.Permission.id) { $permissionId = [string]$State.Permission.id }
+
+    # Start-OcWebTurn publishes TurnId + Busy + TurnPowerShell while holding State.BusyLock,
+    # so the whole tuple is captured under that lock: a new turn cannot slip in between the
+    # two reads. The lock is released before Stop (which may block and must not hold up a
+    # start). A bounded wait keeps a cancel from hanging if the lock is held unusually long.
+    $lockObject = $State.BusyLock
+    $lockTaken = $false
+    if ($null -ne $lockObject) {
+        $attempts = 0
+        while ($attempts -lt 50) {
+            [System.Threading.Monitor]::TryEnter($lockObject, 0, [ref]$lockTaken) | Out-Null
+            if ($lockTaken) { break }
+            $attempts++
+            Start-Sleep -Milliseconds 10
+        }
+        if (-not $lockTaken) {
+            return @{ ok = $false; statusCode = 409; turnId = [string]$State.TurnId; error = 'the server is starting a turn; retry' }
+        }
+    }
+    try {
+        $turnId = [string]$State.TurnId
+        if ($RequestedTurn -and $turnId -and $RequestedTurn -ne $turnId) {
+            return @{ ok = $false; statusCode = 409; turnId = $turnId; error = 'that turn is not running' }
+        }
+        $powerShell = $State.TurnPowerShell
+        $questionIds = @($State.Questions.Keys)
+        $permissionIds = @($State.Permissions.Keys)
+        if ($State.Permission -and $State.Permission.id) { $permissionId = [string]$State.Permission.id }
+    }
+    finally {
+        if ($lockTaken) { [System.Threading.Monitor]::Exit($lockObject) }
+    }
 
     if ($powerShell) {
         try { $powerShell.Stop() } catch { }
@@ -1015,9 +1044,17 @@ function Invoke-OcWebCancelTurn {
             $entry.status = 'cancelled'
         }
     }
+    # Only the captured prompts: an empty captured set clears *nothing* (the helper treats a
+    # bound -Ids as a snapshot), so a prompt the newer turn already shows is preserved.
     Clear-OcWebWaitingPermissions -State $State -Ids $permissionIds
-    if ($permissionId -and ($permissionId -in $permissionIds)) { $State.Permission = $null }
-    if ([string]$State.Question.id -and ([string]$State.Question.id -in $questionIds)) { $State.Question = $null }
+    # The visible pointers may already belong to a newer turn; only clear the ones this
+    # cancel captured, and only while they are still what is on screen.
+    $currentPermissionId = ''
+    if ($State.Permission -and $State.Permission.id) { $currentPermissionId = [string]$State.Permission.id }
+    if ($permissionId -and $currentPermissionId -eq $permissionId) { $State.Permission = $null }
+    $currentQuestionId = ''
+    if ($State.Question -and $State.Question.id) { $currentQuestionId = [string]$State.Question.id }
+    if ($currentQuestionId -and ($currentQuestionId -in @($questionIds))) { $State.Question = $null }
 
     # Published with the captured id: a late cancel must not paint the next turn as cancelled.
     Publish-OcWebEvent -State $State -Event @{ type = 'cancelled'; at = (Get-OcNowIso); turnId = $turnId }
@@ -1036,17 +1073,27 @@ function Clear-OcWebWaitingPermissions {
     #
     # -Ids restricts the cleanup to the prompts that were waiting when the caller looked:
     # a cancel request captures them before it stops the turn, so it cannot deny a prompt
-    # a newer turn is already showing.
+    # a newer turn is already showing. An *explicitly empty* array is "clear none", which is
+    # NOT the same as omitting the argument ("clear every waiting prompt"): a cancel that
+    # found nothing waiting must not fall through to a blanket cleanup of the prompt the
+    # next turn already shows.
     param($State, $Ids = $null)
 
     if ($null -eq $State -or $null -eq $State.Permissions) { return }
 
+    # Omitted -Ids means "the whole turn is stopping", so every waiting prompt is in scope.
+    # A bound -Ids is a snapshot and only its ids may be touched, even when it is empty.
+    $restricted = $PSBoundParameters.ContainsKey('Ids')
+    $cleared = @{}
+    $scope = @($Ids)
+
     foreach ($key in @($State.Permissions.Keys)) {
-        if ($null -ne $Ids -and @($Ids).Count -gt 0 -and ([string]$key -notin @($Ids))) { continue }
+        if ($restricted -and ([string]$key -notin $scope)) { continue }
         $entry = $State.Permissions[$key]
         if ($null -eq $entry -or [string]$entry.status -eq 'answered') { continue }
         $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
         $entry.status = 'answered'
+        $cleared[[string]$key] = $true
         Publish-OcWebEvent -State $State -Event @{
             type      = 'permission_done'
             id        = $key
@@ -1056,7 +1103,16 @@ function Clear-OcWebWaitingPermissions {
             at        = (Get-OcNowIso)
         }
     }
-    $State.Permission = $null
+
+    # The visible pointer is cleared when it still belongs to what was cleaned up. A
+    # whole-turn cleanup takes the turn down, so it clears the pointer outright; a snapshot
+    # cleanup must leave a pointer a newer turn already replaced untouched.
+    if (-not $restricted) {
+        $State.Permission = $null
+    }
+    elseif ($State.Permission -and $State.Permission.id -and $cleared.ContainsKey([string]$State.Permission.id)) {
+        $State.Permission = $null
+    }
 }
 
 function Start-OcWebTurn {

@@ -423,75 +423,78 @@ function Invoke-OcAgentTurn {
     # recorded instead of leaving "running" (or the previous turn's "completed") behind.
     [void](Set-OcTurnStatus -Status 'running')
 
+    # Everything after the "running" status runs under one try/catch, not only the model
+    # loop: the setup (mention expansion, the first save, the prompt, the tool definitions,
+    # the renderer, the cancellation source) belongs to the turn too. It used to sit between
+    # two try blocks, so an exception there (a failed SaveSession, a failed BuildPrompt) left
+    # the stored status at "running" for a direct Invoke-OcAgentTurn caller. The exception is
+    # re-thrown, so callers keep their behavior.
     $config = $null
     $session = $null
     $model = $null
+    $renderer = $null
+    $partialText = $null
+    $partialThinking = $null
+    $cancelSource = $null
     try {
         $config = Get-OcConfig
         $session = Get-OcSession
         $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
-    }
-    catch {
-        [void](Set-OcTurnStatus -Status 'error' -Message $_.Exception.Message)
-        throw
-    }
 
-    $processedText = Invoke-OcPluginUserMessage -Text $Text
-    if (-not $processedText) { $processedText = $Text }
+        $processedText = Invoke-OcPluginUserMessage -Text $Text
+        if (-not $processedText) { $processedText = $Text }
 
-    $expanded = Expand-OcFileMentions -Text $processedText
-    $displayText = $expanded.Original
-    $wireText = $expanded.Text
-    $turnAttachments = @($expanded.Attachments)
-    if ($Attachments) { $turnAttachments += @($Attachments) }
+        $expanded = Expand-OcFileMentions -Text $processedText
+        $displayText = $expanded.Original
+        $wireText = $expanded.Text
+        $turnAttachments = @($expanded.Attachments)
+        if ($Attachments) { $turnAttachments += @($Attachments) }
 
-    $userMessage = @{
-        role        = 'user'
-        content     = $wireText
-        display     = $displayText
-        attachments = $turnAttachments
-        at          = Get-OcNowIso
-    }
-    Add-OcSessionMessage -Message $userMessage | Out-Null
-    Update-OcSessionTitle -Text $displayText
-    Save-OcSession
+        $userMessage = @{
+            role        = 'user'
+            content     = $wireText
+            display     = $displayText
+            attachments = $turnAttachments
+            at          = Get-OcNowIso
+        }
+        Add-OcSessionMessage -Message $userMessage | Out-Null
+        Update-OcSessionTitle -Text $displayText
+        Save-OcSession
 
-    if ($Json) {
-        Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = $turnAttachments.Count }
-    }
+        if ($Json) {
+            Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = $turnAttachments.Count }
+        }
 
-    $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText
-    $summaryMessages = @($session.messages | Where-Object {
-            $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>'
-        })
-    $nonSystem = @($session.messages | Where-Object { $_.role -ne 'system' })
-    $messages = @(@{ role = 'system'; content = $systemPrompt }) + $summaryMessages + $nonSystem
+        $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText
+        $summaryMessages = @($session.messages | Where-Object {
+                $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>'
+            })
+        $nonSystem = @($session.messages | Where-Object { $_.role -ne 'system' })
+        $messages = @(@{ role = 'system'; content = $systemPrompt }) + $summaryMessages + $nonSystem
 
-    $tools = @(Get-OcToolDefinitions)
-    $startTime = Get-Date
-    $maxSteps = 40
-    if ($config.options.maxSteps) { $maxSteps = [int]$config.options.maxSteps }
-    if ($maxSteps -le 0) { $maxSteps = 40 }
+        $tools = @(Get-OcToolDefinitions)
+        $startTime = Get-Date
+        $maxSteps = 40
+        if ($config.options.maxSteps) { $maxSteps = [int]$config.options.maxSteps }
+        if ($maxSteps -le 0) { $maxSteps = 40 }
 
-    $renderer = $null
-    if (-not $Quiet) {
-        Write-OcBlankLine
-        $renderer = New-OcStreamRenderer -ShowThinking ([bool]$config.ui.showThinking)
-    }
-    # Interactive only: a moving line proves a blocking wait is still alive.
-    $spinnerEnabled = (-not $Quiet -and -not $Json -and (Test-OcSpinnerTerminal))
+        $renderer = $null
+        if (-not $Quiet) {
+            Write-OcBlankLine
+            $renderer = New-OcStreamRenderer -ShowThinking ([bool]$config.ui.showThinking)
+        }
+        # Interactive only: a moving line proves a blocking wait is still alive.
+        $spinnerEnabled = (-not $Quiet -and -not $Json -and (Test-OcSpinnerTerminal))
 
-    $partialText = New-Object System.Text.StringBuilder
-    # Thinking chunks are kept too: the session export has to show what the model was
-    # thinking, and the provider only streams it.
-    $partialThinking = New-Object System.Text.StringBuilder
-    $cancelSource = New-Object System.Threading.CancellationTokenSource
+        $partialText = New-Object System.Text.StringBuilder
+        # Thinking chunks are kept too: the session export has to show what the model was
+        # thinking, and the provider only streams it.
+        $partialThinking = New-Object System.Text.StringBuilder
+        $cancelSource = New-Object System.Threading.CancellationTokenSource
 
-    # One catch covers the whole turn: an exception that leaves the loop (a provider failure,
-    # a save failure) used to leave the stored status at "running", which the web UI and the
-    # JSON events then reported inconsistently. The exception is re-thrown, so callers keep
-    # their behavior.
-    try {
+        # The loop below is the first statement inside this single try now; the old nested
+        # try that used to start here has been merged in.
+
         for ($step = 0; $step -lt $maxSteps; $step++) {
             $messages = @(Invoke-OcCompaction -Messages $messages -Model $model)
             $history = @($messages | Where-Object {
@@ -760,15 +763,20 @@ function Invoke-OcAgentTurn {
     }
     catch {
         # Only a turn that is still "running" failed; a cancellation records its own status
-        # before it returns.
+        # before it returns. The setup above is covered too, so a direct Invoke-OcAgentTurn
+        # caller sees "error" even when the failure happened before the model loop.
         if ([string](Get-OcTurnStatus).status -eq 'running') {
             [void](Set-OcTurnStatus -Status 'error' -Message $_.Exception.Message)
         }
         throw
     }
     finally {
-        $cancelSource.Dispose()
-        try { Invoke-OcPluginHook -Name 'OnTurnEnd' -Arguments @($session) | Out-Null } catch { }
+        # Each resource is created inside the try, so it may still be $null when the turn
+        # failed before it reached that line.
+        if ($cancelSource) { try { $cancelSource.Dispose() } catch { } }
+        if ($session) {
+            try { Invoke-OcPluginHook -Name 'OnTurnEnd' -Arguments @($session) | Out-Null } catch { }
+        }
     }
 }
 

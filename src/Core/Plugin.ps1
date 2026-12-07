@@ -95,8 +95,25 @@ function Load-OcPlugin {
         if ($tool.permission) { $permission = [string]$tool.permission }
         $parameters = $tool.parameters
         if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }
+
+        # The descriptor may carry the same permission metadata a builtin tool declares. Only
+        # the documented fields are passed through, and the types are checked: a plugin that
+        # sets pathResource=true makes its file tool answer to the same alias deny a builtin
+        # file tool does (Get-OcToolPermissionPlan / Get-OcPathResourceAliases). Anything else
+        # is refused and logged instead of being silently dropped.
+        $resource = $null
+        if ($tool.Contains('resource') -and $null -ne $tool.resource) {
+            if ($tool.resource -is [scriptblock]) { $resource = $tool.resource }
+            else { Write-OcWarning "Plugin '$pluginName' tool '$($tool.name)' declared a non-scriptblock resource; ignored." }
+        }
+        $pathResource = $false
+        if ($tool.Contains('pathResource')) { $pathResource = [bool]$tool.pathResource }
+        $hidden = $false
+        if ($tool.Contains('hidden')) { $hidden = [bool]$tool.hidden }
+
         Register-OcTool -Name ([string]$tool.name) -Description ([string]$tool.description) `
-            -Parameters $parameters -Handler $tool.handler -Permission $permission -Source 'plugin'
+            -Parameters $parameters -Handler $tool.handler -Permission $permission -Source 'plugin' `
+            -Resource $resource -PathResource $pathResource -Hidden $hidden
         $toolCount++
     }
 
