@@ -698,7 +698,7 @@ Run-Test 'security: a sensitive file is recognized through a link' {
     $project = New-OcTestProject 'sensitive-link-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
 
-    $secret = Join-Path $project 'app.env'
+    $secret = Join-Path $project '.env'
     Write-OcTextFile -Path $secret -Text 'API_TOKEN=TOPT_TEST_SECRET' -Encoding ([System.Text.UTF8Encoding]::new($false))
 
     # A junction needs no privilege, so this part always runs: the pattern matches only
@@ -744,8 +744,11 @@ Run-Test 'security: a sensitive file is recognized through a link' {
         }
         catch { }
         if ($created) {
+            $resolvedAlias = Get-OcLinkResolvedPath -Path $alias
+            Assert-True ([bool]$resolvedAlias) 'the symlink target has to be resolved'
+            Assert-True (([System.IO.Path]::GetFullPath($resolvedAlias) -ieq [System.IO.Path]::GetFullPath($secret))) ('the alias must resolve to ' + $secret + ', got ' + $resolvedAlias)
             Assert-False (Test-OcSensitiveName -Path $alias) 'the alias name itself must not look sensitive'
-            Assert-True (Test-OcSensitivePath -Path $alias -FollowLinks) 'the symlink target has to be resolved'
+            Assert-True (Test-OcSensitivePath -Path $alias -FollowLinks) 'the symlink target has to be checked'
             $grepCache = @{}
             Assert-True (Test-OcGrepSensitivePath -Path $alias -Cache $grepCache -LinkCache @{}) 'grep must skip the alias too'
 
