@@ -102,20 +102,36 @@ function Get-OcToolResultStatus {
 }
 
 function Set-OcLastToolStatus {
-    # The executor reports what happened here; the agent loop reads it instead of
-    # pattern matching the returned text.
+    # The executor reports what happened here; the agent loop uses it instead of pattern
+    # matching the returned text. Reported statuses are authoritative, including a
+    # success: a tool that runs fine but prints "Permission denied by user for tool
+    # 'read'." must not be turned into a failure by the text classifier.
     param([string]$ErrorCode = '', [bool]$Ok = $true)
 
     $script:OcLastToolErrorCode = [string]$ErrorCode
     $script:OcLastToolOk = [bool]$Ok
-    return @{ ok = [bool]$Ok; errorCode = [string]$ErrorCode }
+    $script:OcLastToolReported = $true
+    return @{ ok = [bool]$Ok; errorCode = [string]$ErrorCode; reported = $true }
+}
+
+function Reset-OcLastToolStatus {
+    # Called before a tool call whose result may arrive from somewhere else (a parallel
+    # batch runs in its own runspace), so a stale status is never attributed to it.
+    $script:OcLastToolErrorCode = ''
+    $script:OcLastToolOk = $true
+    $script:OcLastToolReported = $false
+    return @{ ok = $true; errorCode = ''; reported = $false }
 }
 
 function Get-OcLastToolStatus {
     param([switch]$Reset)
 
-    $status = @{ ok = [bool]$script:OcLastToolOk; errorCode = [string]$script:OcLastToolErrorCode }
-    if ($Reset) { [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true) }
+    $status = @{
+        ok        = [bool]$script:OcLastToolOk
+        errorCode = [string]$script:OcLastToolErrorCode
+        reported  = [bool]$script:OcLastToolReported
+    }
+    if ($Reset) { [void](Reset-OcLastToolStatus) }
     return $status
 }
 
@@ -254,7 +270,7 @@ function Invoke-OcTool {
         [switch]$Spinner
     )
 
-    [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true)
+    [void](Reset-OcLastToolStatus)
 
     $tool = Get-OcTool -Name $Name
     if ($null -eq $tool) {
@@ -375,6 +391,9 @@ function Invoke-OcTool {
     $hint = Get-OcOutputHint -Text $text
     if ($hint) { $text += "`n$hint" }
 
+    # The handler finished without an error: report the success so the agent loop does not
+    # classify the *output* text (a command that prints a refusal sentence still ran).
+    [void](Set-OcLastToolStatus -ErrorCode '' -Ok $true)
     return $text
 }
 

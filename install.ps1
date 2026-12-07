@@ -29,65 +29,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$installMarkerName = '.topt-install.json'
-
-function Get-NormalizedDirectory {
-    param([string]$Path)
-    if (-not $Path) { return '' }
-    try { return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return '' }
+# The ownership and publish rules live in install-core.ps1 so the test suite can exercise
+# them directly; it has to sit next to this script.
+$installCorePath = Join-Path $PSScriptRoot 'install-core.ps1'
+if (-not (Test-Path -LiteralPath $installCorePath)) {
+    throw ('install-core.ps1 is missing next to install.ps1 (' + $installCorePath + '). Run install.ps1 from the repository root.')
 }
+. $installCorePath
 
-function Test-SafeInstallDir {
-    # A recursive delete or a copy over the source is destructive, so the target has to
-    # be an ordinary directory that is neither a drive root, a well known user directory
-    # nor the repository that is being installed from (or one of its parents).
-    param([string]$Directory, [string]$SourceRoot)
-
-    $dir = Get-NormalizedDirectory -Path $Directory
-    $source = Get-NormalizedDirectory -Path $SourceRoot
-    if (-not $dir) { return @{ Safe = $false; Reason = 'the install directory is empty' } }
-
-    $root = [System.IO.Path]::GetPathRoot($dir).TrimEnd('\', '/')
-    if ($dir -eq $root -or -not [System.IO.Path]::GetFileName($dir)) {
-        return @{ Safe = $false; Reason = 'a drive root cannot be an install directory' }
-    }
-
-    $protected = @()
-    foreach ($candidate in @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-        $normalized = Get-NormalizedDirectory -Path $candidate
-        if ($normalized) { $protected += $normalized }
-    }
-    if ($protected -contains $dir) {
-        return @{ Safe = $false; Reason = ('the install directory is a well known user or system directory: ' + $dir) }
-    }
-
-    if ($source) {
-        if ($dir -eq $source) {
-            return @{ Safe = $false; Reason = 'the install directory is the repository itself; installing there would delete the sources' }
-        }
-        # A parent of the repository is just as destructive: removing it takes the repo.
-        if (($source + '\').StartsWith(($dir + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
-            return @{ Safe = $false; Reason = ('the install directory contains the repository: ' + $dir) }
-        }
-    }
-    return @{ Safe = $true; Reason = '' }
-}
-
-function Test-InstallMarker {
-    # Only a directory we installed (or one the user explicitly forces) may be removed.
-    param([string]$Directory)
-
-    if (-not (Test-Path -LiteralPath $Directory)) { return $false }
-    $marker = Join-Path $Directory $installMarkerName
-    if (-not (Test-Path -LiteralPath $marker)) { return $false }
-    try {
-        $data = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
-        return ([string]$data.product -eq 'topt')
-    }
-    catch {
-        return $false
-    }
-}
+$installMarkerName = $script:InstallMarkerName
 
 function Remove-InstallDirectory {
     param([string]$Directory, [string]$Reason = '')
@@ -186,6 +136,16 @@ if (-not $safety.Safe) {
     throw ('Refusing to install: ' + $safety.Reason + '.')
 }
 
+# What is already there decides whether this install may touch it at all:
+#   missing / empty  - a fresh install, nothing to lose
+#   marked           - one of our installs, an upgrade
+#   unmarked         - somebody else's files: never replaced unless -Force, and then the
+#                      original directory is moved aside and *kept*
+$targetState = Get-InstallDirectoryState -Directory $InstallDir
+if ($targetState -eq 'unmarked' -and -not $Force) {
+    throw ('Refusing to install into ' + $InstallDir + ': it exists, is not empty and has no topt install marker (' + $installMarkerName + '). Point -InstallDir at a new or empty directory, or pass -Force to replace it (its content is kept in a backup directory).')
+}
+
 # One gate for the whole install: with -WhatIf (or a declined -Confirm) nothing on disk
 # or in the user PATH changes, and the plan is only reported.
 if (-not $PSCmdlet.ShouldProcess($InstallDir, 'Install topt')) {
@@ -251,41 +211,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
     }
     Write-InstallOk 'Staged copy verified'
 
-    $hadLive = Test-Path -LiteralPath $installFull
-    if ($hadLive) {
-        try {
-            # A rename, not a copy: Directory.Move is atomic on one volume and fails
-            # outright when a file inside is in use, where Move-Item silently fell back to
-            # copy-and-delete and scattered the previous install across both paths.
-            [System.IO.Directory]::Move($installFull, $backupDir)
-        }
-        catch {
-            throw ('Could not move the previous install aside (a file in ' + $installFull + ' is in use, so it may be running): ' + $_.Exception.Message)
-        }
-        Write-InstallOk ('Moved the previous install aside: ' + $backupDir)
+    $publish = Publish-OcInstallDirectory -Staging $stagingDir -Target $installFull -Backup $backupDir
+    if (-not $publish.ok) {
+        if ($publish.restored) { Write-InstallNote 'The publish failed; the previous install was restored.' }
+        throw $publish.error
     }
-
-    try {
-        [System.IO.Directory]::Move($stagingDir, $installFull)
-    }
-    catch {
-        $publishError = $_
-        if ($hadLive -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $installFull)) {
-            try {
-                [System.IO.Directory]::Move($backupDir, $installFull)
-                Write-InstallNote 'The publish failed; the previous install was restored.'
-            }
-            catch {
-                Write-InstallNote ('The publish failed AND the previous install could not be restored automatically. It is still at ' + $backupDir)
-            }
-        }
-        throw $publishError
-    }
-
     Write-InstallOk ('Published ' + $installFull)
-    if ($hadLive -and (Test-Path -LiteralPath $backupDir)) {
-        try { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction Stop }
-        catch { Write-InstallNote ('Could not remove the old install at ' + $backupDir + ' (a file may be in use): ' + $_.Exception.Message) }
+
+    if ($targetState -eq 'unmarked') {
+        # -Force replaced a directory that was not ours: its content is never deleted.
+        Write-InstallNote ('The directory was not a topt install, so its previous content was kept at ' + $publish.backupPath)
+    }
+    elseif ($publish.backupPath -and (Test-Path -LiteralPath $publish.backupPath)) {
+        if (Test-InstallBackupHasUserContent -Directory $publish.backupPath) {
+            Write-InstallNote ('Files that are not part of topt were found in the previous install and kept at ' + $publish.backupPath)
+        }
+        else {
+            try { Remove-Item -LiteralPath $publish.backupPath -Recurse -Force -ErrorAction Stop }
+            catch { Write-InstallNote ('Could not remove the old install at ' + $publish.backupPath + ' (a file may be in use): ' + $_.Exception.Message) }
+        }
     }
 
     # Only now, with a verified new install in place, look at leftovers.

@@ -139,6 +139,14 @@ function Handle-OpenAiChat {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'stop' }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 5 } }
         }
+        elseif ($model -eq 'mock-refusal' -and -not $hasToolResult) {
+            # Calls bash with a command whose *output* is the exact framework refusal
+            # sentence: the call itself succeeds, so the status must stay ok.
+            $arguments = '{"command":"Write-Output \"Permission denied by user for tool ''read''.\""}'
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_refusal_1'; type = 'function'; function = @{ name = 'bash'; arguments = $arguments } }) }; finish_reason = $null }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
+        }
         elseif ($model -eq 'mock-tools' -and $hasTools -and -not $hasToolResult) {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_mock_1'; type = 'function'; function = @{ name = 'read'; arguments = '{"path":"' } }) }; finish_reason = $null }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ tool_calls = @(@{ index = 0; function = @{ arguments = 'note.txt"}' } }) }; finish_reason = $null }) }

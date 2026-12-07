@@ -925,6 +925,202 @@ Run-Test 'install: the install directory guards reject dangerous targets' {
     Assert-True (Test-Path -LiteralPath $plain) 'the refused directory must still exist'
 }
 
+Run-Test 'install: ownership and publish rules' {
+    # install-core.ps1 holds the ownership and publish rules and has no dependencies, so
+    # they are exercised directly here instead of only through a subprocess.
+    $corePath = Join-Path $root 'install-core.ps1'
+    Assert-True (Test-Path -LiteralPath $corePath) 'install-core.ps1 has to exist next to install.ps1'
+    . $corePath
+
+    $work = Join-Path $env:OPENCODE_PS_HOME 'install-core-work'
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+    # Directory states decide whether an install may touch what is already there.
+    $missing = Join-Path $work 'missing'
+    Assert-Equal 'missing' (Get-InstallDirectoryState -Directory $missing)
+    $empty = Join-Path $work 'empty'
+    New-Item -ItemType Directory -Force -Path $empty | Out-Null
+    Assert-Equal 'empty' (Get-InstallDirectoryState -Directory $empty)
+    $unmarked = Join-Path $work 'unmarked'
+    New-Item -ItemType Directory -Force -Path $unmarked | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $unmarked 'keep.txt'), 'precious')
+    Assert-Equal 'unmarked' (Get-InstallDirectoryState -Directory $unmarked)
+    $marked = Join-Path $work 'marked'
+    New-Item -ItemType Directory -Force -Path $marked | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $marked '.topt-install.json'), '{"product":"topt"}')
+    Assert-Equal 'marked' (Get-InstallDirectoryState -Directory $marked)
+
+    # A backup holding anything outside the distribution must never be deleted silently.
+    Assert-False (Test-InstallBackupHasUserContent -Directory $marked)
+    [System.IO.File]::WriteAllText((Join-Path $marked 'my-notes.txt'), 'custom')
+    Assert-True (Test-InstallBackupHasUserContent -Directory $marked)
+
+    function New-StagedInstall {
+        param([string]$Path)
+        New-Item -ItemType Directory -Force -Path $Path | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $Path 'True_Opencode_Powershell_Terminal.ps1'), '# staged')
+        [System.IO.File]::WriteAllText((Join-Path $Path '.topt-install.json'), '{"product":"topt"}')
+        return $Path
+    }
+
+    # A successful publish replaces the target and reports where the old one went.
+    $target = Join-Path $work 'target'
+    $stage = New-StagedInstall -Path (Join-Path $work 'stage-ok')
+    $backup = Join-Path $work 'backup-ok'
+    $publish = Publish-OcInstallDirectory -Staging $stage -Target $target -Backup $backup
+    Assert-True ([bool]$publish.ok) ('the publish has to succeed: ' + $publish.error)
+    Assert-True (Test-Path -LiteralPath (Join-Path $target 'True_Opencode_Powershell_Terminal.ps1'))
+    Assert-False (Test-Path -LiteralPath $stage) 'the staging directory becomes the install'
+
+    # A missing staging directory is refused without touching the target.
+    $keepTarget = Join-Path $work 'keep-target'
+    [System.IO.Directory]::CreateDirectory($keepTarget) | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $keepTarget 'existing.txt'), 'still here')
+    $publish = Publish-OcInstallDirectory -Staging (Join-Path $work 'no-such-staging') -Target $keepTarget -Backup (Join-Path $work 'backup-missing')
+    Assert-False ([bool]$publish.ok)
+    Assert-Match 'staged directory is missing' $publish.error
+    Assert-True (Test-Path -LiteralPath (Join-Path $keepTarget 'existing.txt')) 'the target must not be touched'
+
+    # The second move failing has to put the previous install back. A file inside the
+    # staging directory that is held open makes the move of the staging directory fail
+    # (the same reason the live directory cannot be renamed while it is in use), after the
+    # live directory has already been moved aside - exactly the branch that restores it.
+    $restoreTarget = Join-Path $work 'restore-target'
+    [System.IO.Directory]::CreateDirectory($restoreTarget) | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $restoreTarget 'existing.txt'), 'original')
+    $stage = New-StagedInstall -Path (Join-Path $work 'stage-restore')
+    $stageLock = Join-Path $stage 'locked.txt'
+    [System.IO.File]::WriteAllText($stageLock, 'x')
+    $handle = [System.IO.File]::Open($stageLock, 'Open', 'ReadWrite', 'None')
+    try {
+        $publish = Publish-OcInstallDirectory -Staging $stage -Target $restoreTarget -Backup (Join-Path $work 'backup-restore')
+        Assert-False ([bool]$publish.ok) 'a staging directory that cannot be moved must fail the publish'
+        Assert-True ([bool]$publish.restored) 'the previous install must be restored'
+        Assert-True (Test-Path -LiteralPath (Join-Path $restoreTarget 'existing.txt')) 'the restored install keeps its files'
+        Assert-Equal 'original' ([System.IO.File]::ReadAllText((Join-Path $restoreTarget 'existing.txt')))
+        Assert-False (Test-Path -LiteralPath (Join-Path $work 'backup-restore')) 'nothing may be left at the backup path after a successful restore'
+    }
+    finally { $handle.Dispose() }
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+
+    # A rename blocked by a still-open handle is retried: a directory that was just
+    # written can be held for a moment by an antivirus or the indexer, and the publish
+    # must not fail for that. The lock is released while the helper is already retrying.
+    $retrySource = Join-Path $work 'retry-source'
+    New-Item -ItemType Directory -Force -Path $retrySource | Out-Null
+    $held = Join-Path $retrySource 'held.txt'
+    [System.IO.File]::WriteAllText($held, 'x')
+    $retryTarget = Join-Path $work 'retry-target'
+    $handle = [System.IO.File]::Open($held, 'Open', 'ReadWrite', 'None')
+    $mover = [powershell]::Create()
+    try {
+        [void]$mover.AddScript({
+                param($CorePath, $Source, $Destination)
+                . $CorePath
+                return (Move-OcInstallDirectory -Source $Source -Destination $Destination)
+            }).AddArgument($corePath).AddArgument($retrySource).AddArgument($retryTarget)
+        $moverHandle = $mover.BeginInvoke()
+        Start-Sleep -Milliseconds 400
+        $handle.Dispose()
+        if (-not $moverHandle.AsyncWaitHandle.WaitOne(30000)) { throw 'the retried move did not finish' }
+        $moved = @($mover.EndInvoke($moverHandle))[0]
+        Assert-True ([bool]$moved.ok) ('the move has to be retried until it works: ' + [string]$moved.error)
+        Assert-True (Test-Path -LiteralPath (Join-Path $retryTarget 'held.txt')) 'the moved directory keeps its files'
+        Assert-False (Test-Path -LiteralPath $retrySource) 'the source is gone after a successful move'
+    }
+    finally {
+        try { $handle.Dispose() } catch { }
+        $mover.Dispose()
+    }
+
+    # A *file* where the staging directory is expected is refused (moving it would have
+    # silently succeeded and misplaced the file at the target path).
+    $fileTarget = Join-Path $work 'file-target'
+    [System.IO.Directory]::CreateDirectory($fileTarget) | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $fileTarget 'existing.txt'), 'still here')
+    $notADirectory = Join-Path $work 'not-a-directory'
+    [System.IO.File]::WriteAllText($notADirectory, 'x')
+    $publish = Publish-OcInstallDirectory -Staging $notADirectory -Target $fileTarget -Backup (Join-Path $work 'backup-file')
+    Assert-False ([bool]$publish.ok) 'a file is not a staged directory'
+    Assert-Match 'staged directory is missing' $publish.error
+    Assert-Equal 'still here' ([System.IO.File]::ReadAllText((Join-Path $fileTarget 'existing.txt'))) 'the target must not be touched'
+    Assert-True (Test-Path -LiteralPath $notADirectory) 'the file must stay where it was'
+
+    # A first move that cannot happen leaves the target alone and says why.
+    $lockedTarget = Join-Path $work 'locked-target'
+    [System.IO.Directory]::CreateDirectory($lockedTarget) | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $lockedTarget 'file.txt'), 'x')
+    $handle = [System.IO.File]::Open((Join-Path $lockedTarget 'file.txt'), 'Open', 'ReadWrite', 'None')
+    try {
+        $publish = Publish-OcInstallDirectory -Staging (New-StagedInstall -Path (Join-Path $work 'stage-locked')) -Target $lockedTarget -Backup (Join-Path $work 'backup-locked')
+        Assert-False ([bool]$publish.ok)
+        Assert-Match 'in use' $publish.error
+        Assert-True (Test-Path -LiteralPath (Join-Path $lockedTarget 'file.txt')) 'a blocked publish must not damage the target'
+    }
+    finally { $handle.Dispose() }
+
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Run-Test 'install: an unmarked directory is never replaced' {
+    $installScript = Join-Path $root 'install.ps1'
+    $stdout = Join-Path $env:OPENCODE_PS_HOME 'install-own-out.txt'
+    $stderr = Join-Path $env:OPENCODE_PS_HOME 'install-own-err.txt'
+
+    function Invoke-InstallOwnProbe {
+        param([string[]]$ScriptArguments)
+        $errorText = ''
+        $outputText = ''
+        $process = Start-Process -FilePath 'powershell' -ArgumentList (@(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installScript
+            ) + $ScriptArguments) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if (Test-Path -LiteralPath $stderr) { $errorText = [System.IO.File]::ReadAllText($stderr) }
+        if (Test-Path -LiteralPath $stdout) { $outputText = [System.IO.File]::ReadAllText($stdout) }
+        return @{ ExitCode = $process.ExitCode; Error = $errorText; Out = $outputText }
+    }
+
+    $plain = Join-Path $env:OPENCODE_PS_HOME 'install-own-plain'
+    Remove-Item -LiteralPath $plain -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path (Join-Path $plain 'documents') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $plain 'keep.txt'), 'precious user data')
+    [System.IO.File]::WriteAllText((Join-Path $plain 'documents\notes.md'), 'more')
+
+    try {
+        # Refused by default, with the directory byte identical afterwards.
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain)
+        Assert-True ($probe.ExitCode -ne 0) 'installing into somebody else''s directory must fail'
+        Assert-Match 'Refusing to install' $probe.Error
+        Assert-Match 'no topt install marker' $probe.Error
+        Assert-Equal 'precious user data' ([System.IO.File]::ReadAllText((Join-Path $plain 'keep.txt')))
+        Assert-True (Test-Path -LiteralPath (Join-Path $plain 'documents\notes.md')) 'nothing may be deleted'
+        Assert-False (Test-Path -LiteralPath (Join-Path $plain 'topt.cmd')) 'nothing may be installed'
+
+        # -Force replaces it, but the previous content is preserved in a backup.
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain, '-Force')
+        Assert-Equal 0 $probe.ExitCode ('the forced install must succeed: ' + $probe.Error)
+        Assert-Match 'was kept at' $probe.Out
+        Assert-True (Test-Path -LiteralPath (Join-Path $plain 'topt.cmd')) 'the install has to be there'
+
+        $backups = @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-plain-backup-*' -Directory -ErrorAction SilentlyContinue)
+        Assert-Equal 1 $backups.Count 'the replaced directory has to be kept as a backup'
+        Assert-Equal 'precious user data' ([System.IO.File]::ReadAllText((Join-Path $backups[0].FullName 'keep.txt')))
+        Assert-True (Test-Path -LiteralPath (Join-Path $backups[0].FullName 'documents\notes.md'))
+
+        # A marked install upgrades without leaving a new backup behind.
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain)
+        Assert-Equal 0 $probe.ExitCode ('the upgrade must succeed: ' + $probe.Error)
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-plain-backup-*' -Directory -ErrorAction SilentlyContinue).Count 'the -Force backup stays, no new one'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-plain-staging-*' -Directory -ErrorAction SilentlyContinue).Count 'no staging directory may be left behind'
+    }
+    finally {
+        Remove-Item -LiteralPath $plain -Recurse -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $stdout -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stderr -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Run-Test 'install: -WhatIf and a failed publish leave nothing behind' {
     $installScript = Join-Path $root 'install.ps1'
     $stdout = Join-Path $env:OPENCODE_PS_HOME 'install-side-out.txt'
@@ -1018,6 +1214,28 @@ Run-Test 'tools: a chatty command is capped while it runs' {
     $sw.Stop()
     Assert-True $threw 'a long command must time out'
     Assert-True ($sw.Elapsed.TotalSeconds -lt 30) 'the timeout must be enforced while it runs'
+
+    # Records written while the caller is draining must not be lost (the old Count then
+    # Clear snapshot dropped whatever arrived in between).
+    $sequence = [string](Invoke-OcPowerShellCommand -Command 'for ($i = 1; $i -le 200; $i++) { Write-Host ("seq " + $i); if ($i % 4 -eq 0) { Write-Error ("seqerr " + $i) }; Start-Sleep -Milliseconds 10 }' -Cwd $project -TimeoutMs 60000)
+    $hostNumbers = @([regex]::Matches($sequence, '(?m)^seq (\d+)$') | ForEach-Object { [int]$_.Groups[1].Value })
+    $errorNumbers = @([regex]::Matches($sequence, '\[stderr\] seqerr (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+    Assert-Equal 200 $hostNumbers.Count 'every host line has to arrive'
+    Assert-Equal 200 ($hostNumbers | Select-Object -Unique).Count 'no host line may be duplicated'
+    Assert-Equal 50 $errorNumbers.Count 'every error line has to arrive'
+    Assert-Equal 1 $hostNumbers[0] 'the sequence starts at the first line'
+    Assert-Equal 200 $hostNumbers[-1] 'the sequence ends at the last line'
+
+    # A command that never stops writing still hits the deadline instead of looping.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $threw = $false
+    try {
+        [void](Invoke-OcPowerShellCommand -Command 'while ($true) { Write-Host "flood" }' -Cwd $project -TimeoutMs 3000)
+    }
+    catch { $threw = $true }
+    $sw.Stop()
+    Assert-True $threw 'a flooding command must time out'
+    Assert-True ($sw.Elapsed.TotalSeconds -lt 45) ('the deadline has to fire under load, took ' + [Math]::Round($sw.Elapsed.TotalSeconds, 1) + 's')
 }
 
 Run-Test 'tools: a refused tool call is reported as a failure' {
@@ -2221,6 +2439,63 @@ Run-Test 'web: workspace numbers match the listed order' {
     $result = Invoke-OcWebCommand -State $state -Name '/workspace' -Arguments 'switch 1'
     Assert-False $result.ok
     Assert-Match 'read-only' ([string]$result.error)
+}
+
+Run-Test 'config: an explicit relative -Config keeps its identity after a workspace switch' {
+    $projectA = New-OcTestProject 'config-identity-a'
+    $projectB = New-OcTestProject 'config-identity-b' -Untrusted
+    Write-OcTextFile -Path (Join-Path $projectA 'topt-custom.json') -Text (ConvertTo-Json -Depth 10 -InputObject @{ model = 'mock/mock-a' })
+    # B ships a same-named file: it must never be picked up as if it were A's.
+    Write-OcTextFile -Path (Join-Path $projectB 'topt-custom.json') -Text (ConvertTo-Json -Depth 10 -InputObject @{ model = 'mock/mock-b' })
+
+    # The recorded source is process wide: restore it so the next tests (and the parallel
+    # workers that inherit it) are not handed this project's file.
+    $sourceBefore = Get-OcConfigSourcePath
+    try {
+
+    $options = @{
+        Project = $projectA
+        Config = 'topt-custom.json'
+        Model = $null
+        Agent = $null
+    }
+    [void](Initialize-OcConfig -Options $options)
+    $resolved = Get-OcConfigSourcePath
+    Assert-True ([System.IO.Path]::IsPathRooted($resolved)) 'the config source has to be an absolute path'
+    Assert-Equal (Join-Path $projectA 'topt-custom.json') $resolved
+    Assert-Equal 'mock/mock-a' ([string](Get-OcConfig).model)
+
+    # A worker (or a workspace switch) receives the absolute path with the *other*
+    # project: B ships a same-named file, and it must never be loaded as if it were A's.
+    [void](Initialize-OcConfig -Options @{ Project = $projectB; Config = $resolved; Model = $null; Agent = $null })
+    Assert-Equal $resolved (Get-OcConfigSourcePath) 'the absolute identity survives a switch'
+    Assert-Equal 'mock/mock-a' ([string](Get-OcConfig).model) 'still A''s file, not B''s same-named one'
+
+    $files = @(Get-OcConfigFiles -ProjectRoot $projectB -Explicit $resolved)
+    Assert-True ($files -contains $resolved) 'the resolved file stays in the list'
+    Assert-False ($files -contains (Join-Path $projectB 'topt-custom.json')) 'the other project''s same-named file must not appear'
+
+    # A project that has no file of that name must inherit A's file just as well: the
+    # absolute identity is what is carried, never the user's original relative string.
+    $projectC = New-OcTestProject 'config-identity-c' -Untrusted
+    [void](Initialize-OcConfig -Options @{ Project = $projectC; Config = $resolved; Model = $null; Agent = $null })
+    Assert-Equal 'mock/mock-a' ([string](Get-OcConfig).model) 'a project without the file still uses the explicit one'
+    Assert-True (@(Get-OcConfigFiles -ProjectRoot $projectC -Explicit $resolved) -contains $resolved)
+
+    # A relative -Config is resolved against the base it was given, not whatever is current.
+    [void](Set-OcConfigSource -Path '')
+    Assert-Equal '' (Get-OcConfigSourcePath) 'an empty value clears the source'
+    [void](Set-OcConfigSource -Base $projectA -Path 'topt-custom.json')
+    Assert-Equal (Join-Path $projectA 'topt-custom.json') (Get-OcConfigSourcePath)
+    [void](Set-OcConfigSource -Path (Join-Path $projectB 'topt-custom.json'))
+    Assert-Equal (Join-Path $projectB 'topt-custom.json') (Get-OcConfigSourcePath) 'an explicit absolute path is kept as is'
+    [void](Set-OcConfigSource -Keep)
+    Assert-Equal (Join-Path $projectB 'topt-custom.json') (Get-OcConfigSourcePath) '-Keep leaves the source alone'
+
+    }
+    finally {
+        [void](Set-OcConfigSource -Path $sourceBefore)
+    }
 }
 
 Run-Test 'config: an untrusted project config cannot execute code' {
@@ -3736,7 +4011,11 @@ try {
         }
         Write-OcTextFile -Path $external -Text (ConvertTo-OcJson -InputObject $externalConfig -Pretty) -Encoding ([System.Text.UTF8Encoding]::new($false))
 
+        # Note: the options hashtable is the same object the module records the resolved
+        # config source in, so the *value* is what has to be put back (the object itself
+        # is mutated in place by Initialize-OcConfig).
         $previousOptions = $script:AppOptions
+        $previousSource = Get-OcConfigSourcePath
         try {
             [void](Initialize-OcConfig -Options @{ Project = $project; Config = $external; Model = $null; Agent = $null })
             $script:AppOptions = @{ Project = $project; Config = $external; Model = $null; Agent = $null }
@@ -3762,6 +4041,7 @@ try {
         }
         finally {
             $script:AppOptions = $previousOptions
+            [void](Set-OcConfigSource -Path $previousSource)
             Remove-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
         }
     }
@@ -3834,7 +4114,7 @@ try {
         $text = [string]$result
         Assert-Match '### explore-note' $text
         Assert-Match '### review-note' $text
-        Assert-True (([regex]::Matches($text, 'MOCK_TOOL_OK')).Count -ge 2)
+        Assert-True (([regex]::Matches($text, 'MOCK_TOOL_OK')).Count -ge 2) ('both sub-agents have to answer: ' + $text)
     }
 
     Run-Test 'mcp: initialize, list and call tool' {
@@ -3946,6 +4226,71 @@ try {
         $path = Export-OcSessionMarkdown -Session $session -Path (Join-Path $project 'thinking-export.md')
         Assert-True (Test-Path -LiteralPath $path)
         Assert-Match 'Let me think' ([System.IO.File]::ReadAllText($path))
+    }
+
+    Run-Test 'agent: a successful tool is not turned into a failure by its output' {
+        # The executor reports the status; text classification is only the fallback. A
+        # command that prints the exact refusal sentence must still count as a success.
+        $project = New-OcMockProject 'status-project'
+        # Declared here (not in the shared fixture) so the other tests keep their model list.
+        $configPath = Join-Path $project 'opencode.json'
+        $raw = Read-OcJsonFile -Path $configPath
+        $raw.providers['mock'].models['mock-refusal'] = @{ name = 'Mock Refusal'; context = 32000; output = 4096; tools = $true }
+        Write-OcTextFile -Path $configPath -Text (ConvertTo-OcJson -InputObject $raw -Pretty)
+        Write-OcTextFile -Path (Join-Path $project 'note.txt') -Text 'alpha beta'
+        $stdout = Join-Path $env:OPENCODE_PS_HOME 'status-stdout.txt'
+        $stderr = Join-Path $env:OPENCODE_PS_HOME 'status-stderr.txt'
+        $entry = Join-Path $root 'True_Opencode_Powershell_Terminal.ps1'
+
+        $process = Start-Process -FilePath 'powershell' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $entry,
+            '-Run', 'say hi',
+            '-Project', $project,
+            '-Model', 'mock/mock-refusal',
+            '-Yes', '-NoColor', '-Json'
+        ) -WorkingDirectory $project -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $errorText = ''
+        if (Test-Path -LiteralPath $stderr) { $errorText = [System.IO.File]::ReadAllText($stderr) }
+        Assert-Equal 0 $process.ExitCode ("run failed: " + $errorText)
+
+        $events = @()
+        if (Test-Path -LiteralPath $stdout) {
+            foreach ($line in @([System.IO.File]::ReadAllLines($stdout))) {
+                if (-not $line.Trim()) { continue }
+                try { $events += ($line | ConvertFrom-Json) } catch { }
+            }
+        }
+        $results = @($events | Where-Object { $_.type -eq 'tool_result' })
+        Assert-True ($results.Count -ge 1) 'expected a tool_result event'
+        foreach ($result in $results) {
+            Assert-True ([bool]$result.ok) ('a successful bash call must be reported as ok: ' + [string]$result.text)
+            Assert-Equal '' ([string]$result.errorCode)
+        }
+        $text = [string]($results | Select-Object -First 1).text
+        Assert-Match 'Permission denied' $text 'the output really did contain the refusal sentence'
+
+        # And a real denial is still reported as a failure.
+        $stdout2 = Join-Path $env:OPENCODE_PS_HOME 'status-denied-out.txt'
+        $stderr2 = Join-Path $env:OPENCODE_PS_HOME 'status-denied-err.txt'
+        $process2 = Start-Process -FilePath 'powershell' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $entry,
+            '-Run', 'say hi',
+            '-Project', $project,
+            '-Model', 'mock/mock-refusal',
+            '-ReadOnly', '-NoColor', '-Json'
+        ) -WorkingDirectory $project -PassThru -Wait -RedirectStandardOutput $stdout2 -RedirectStandardError $stderr2
+        $events2 = @()
+        if (Test-Path -LiteralPath $stdout2) {
+            foreach ($line in @([System.IO.File]::ReadAllLines($stdout2))) {
+                if (-not $line.Trim()) { continue }
+                try { $events2 += ($line | ConvertFrom-Json) } catch { }
+            }
+        }
+        $denied = @($events2 | Where-Object { $_.type -eq 'tool_result' } | Where-Object { -not $_.ok })
+        Assert-True ($denied.Count -ge 1) 'a tool denied by the read-only guard has to be reported as failed'
+        Assert-Equal 'PERMISSION_DENIED' ([string]$denied[0].errorCode)
     }
 
     Run-Test 'agent: status console mode prints readable lines instead of JSON' {

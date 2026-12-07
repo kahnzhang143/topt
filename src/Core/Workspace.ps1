@@ -167,6 +167,8 @@ function Switch-OcWorkspace {
     $configOptions = @{ Project = $target; Config = $null; Model = $null; Agent = $null }
     $sourcePath = Get-OcConfigSourcePath
     if ($sourcePath) { $configOptions.Config = $sourcePath }
+    # Initialize records the (absolute) source again; -Keep preserves it when there is
+    # nothing to pass, so a workspace without a source does not inherit a stale one.
     [void](Initialize-OcConfig -Options $configOptions)
     [void](Set-OcConfigSource -Path $sourcePath)
 

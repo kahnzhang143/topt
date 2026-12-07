@@ -659,14 +659,15 @@ function Invoke-OcAgentTurn {
                     }
                 }
 
-                # The executor reports the real status; the text classifier is only the
-                # fallback (a plugin result, a replayed session, a parallel batch).
+                # A reported status is authoritative (success or failure). Text
+                # classification is only used when nothing reported one: that is the
+                # case for a parallel batch result, which runs in its own runspace.
                 $toolStatus = Get-OcLastToolStatus
                 if ($argumentError) { $toolStatus = @{ ok = $false; errorCode = 'ARGUMENT_ERROR' } }
-                elseif ($toolStatus.ok) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
+                elseif (-not $toolStatus.reported) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
                 $toolOk = [bool]$toolStatus.ok
                 $toolErrorCode = [string]$toolStatus.errorCode
-                [void](Get-OcLastToolStatus -Reset)
+                [void](Reset-OcLastToolStatus)
                 $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
 
                 if (-not $Quiet) {

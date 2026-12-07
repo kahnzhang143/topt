@@ -920,17 +920,26 @@ function Remove-OcUntrustedProjectFields {
 }
 
 function Set-OcConfigSource {
-    # Remembers where the configuration came from (the -Config file, if any). Every
-    # runspace that initializes the config records it, so a tool that starts another
-    # runspace (a parallel task, a workspace switch) can hand the source on instead of
-    # silently re-discovering the configuration.
-    param([string]$Path = '')
+    # Records where the configuration came from. The path is normalized to an absolute
+    # one, so a relative -Config keeps its identity when the workspace changes:
+    # re-resolving the user's original string against a new project root would silently
+    # load a *different* file (and one that would be trusted as a user config).
+    #
+    # -Path <value> sets it (empty clears it), -Keep leaves the recorded value alone.
+    # Every runspace that initializes the configuration records the source, so a tool
+    # that starts another runspace (a parallel task, a workspace switch) can hand it on.
+    param([string]$Path = '', [switch]$Keep, [string]$Base = '')
 
     if ($null -eq $script:AppOptions -or $script:AppOptions -isnot [System.Collections.IDictionary]) {
         $script:AppOptions = @{}
     }
-    if ($Path) { $script:AppOptions.Config = [string]$Path }
-    elseif (-not $script:AppOptions.Contains('Config')) { $script:AppOptions.Config = $null }
+    if ($Keep) { return (Get-OcConfigSourcePath) }
+
+    $value = $null
+    if (-not [string]::IsNullOrEmpty($Path)) {
+        try { $value = Resolve-OcPath -Path $Path -Base $Base } catch { $value = [string]$Path }
+    }
+    $script:AppOptions.Config = $value
     return (Get-OcConfigSourcePath)
 }
 
@@ -954,11 +963,21 @@ function Initialize-OcConfig {
     $config = Get-OcDefaultConfig
     $config.projectRoot = $projectRoot
 
+    # The explicit -Config is resolved once, against the project it was given with, and
+    # that absolute path is what later initializations (a workspace switch, a worker)
+    # receive. Re-resolving the user's original relative string against another project
+    # root would load a different file and treat it as a user level config.
+    $explicitConfig = ''
+    if ($Options.Config) {
+        try { $explicitConfig = Resolve-OcPath -Path ([string]$Options.Config) -Base $projectRoot } catch { $explicitConfig = [string]$Options.Config }
+        [void](Set-OcConfigSource -Path $explicitConfig)
+    }
+
     # Trusting is explicit and remembered per project path.
     if ($Options.TrustProject) { [void](Add-OcTrustedProject -ProjectRoot $projectRoot) }
     $trusted = Test-OcProjectTrusted -ProjectRoot $projectRoot
 
-    $files = Get-OcConfigFiles -ProjectRoot $projectRoot -Explicit $Options.Config
+    $files = Get-OcConfigFiles -ProjectRoot $projectRoot -Explicit $explicitConfig
     foreach ($file in $files) {
         try {
             $raw = Read-OcJsonFile -Path $file
@@ -968,7 +987,7 @@ function Initialize-OcConfig {
         }
         if ($null -eq $raw) { continue }
         $mapped = Import-OcOpenCodeConfig -Raw $raw
-        if (-not $trusted -and (Get-OcConfigFileLevel -Path $file -ProjectRoot $projectRoot -Explicit $Options.Config) -eq 'project') {
+        if (-not $trusted -and (Get-OcConfigFileLevel -Path $file -ProjectRoot $projectRoot -Explicit $explicitConfig) -eq 'project') {
             $skipped = Remove-OcUntrustedProjectFields -Mapped $mapped
             if (@($skipped).Count -gt 0) {
                 Write-OcWarning (Get-OcText 'Ignored {0} from the project config: this workspace is not trusted yet. Review it, then start with -TrustProject to allow them.' @(($skipped -join ', ')))
