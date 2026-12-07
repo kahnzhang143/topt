@@ -54,7 +54,12 @@ function Read-OcMcpLine {
 
     $task = $Server.Process.StandardOutput.ReadLineAsync()
     if (-not $task.Wait([Math]::Max(1, $TimeoutMs))) {
-        throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms.$(Get-OcMcpDiagnostics -Server $Server)"
+        # The read is still pending and cannot be cancelled safely, so this transport is
+        # unusable: tear it down (deregistering its tools) instead of leaving a pending
+        # read that the next call would reuse on the same StreamReader.
+        $diagnostics = Get-OcMcpDiagnostics -Server $Server
+        Stop-OcMcpServer -Name $Server.Name
+        throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms waiting for a response; the transport was stopped, restart it with /mcp restart. $diagnostics"
     }
     $line = $task.GetAwaiter().GetResult()
     if ($null -eq $line) {
@@ -176,6 +181,12 @@ function Send-OcMcpHttpRequest {
             if ($message.error.message) { $errorMessage = [string]$message.error.message }
             throw "MCP '$($Server.Name)' $Method failed: $errorMessage"
         }
+        # The JSON-RPC response must answer *this* request (the SSE path already matches
+        # ids): a mismatched (or missing) id belongs to another call and must be rejected,
+        # not executed as this call's result.
+        if ([string]$message.jsonrpc -ne '2.0' -or [string]$message.id -ne [string]$requestId) {
+            throw "MCP '$($Server.Name)' $Method returned a response for id '$($message.id)' (expected '$requestId')."
+        }
         return $message.result
     }
     finally {
@@ -260,6 +271,12 @@ function Register-OcMcpToolSet {
         if ($null -eq $tool) { continue }
         if (-not $tool.name) { continue }
         $toolName = ConvertTo-OcMcpToolName -ServerName $Name -ToolName ([string]$tool.name)
+        # Cleaning replaces punctuation, so a-b and a_b (or two servers whose names clean to
+        # the same string) collide. Disambiguate with a short hash of the real identity
+        # instead of silently overwriting whatever was registered first.
+        if ($script:Tools.ContainsKey($toolName)) {
+            $toolName = $toolName + '__' + (Get-OcStringHash -Text ($Name + '/' + [string]$tool.name) -Length 8)
+        }
         $parameters = $tool.inputSchema
         if ($null -eq $parameters) { $parameters = @{ type = 'object'; properties = @{} } }
         $description = [string]$tool.description
@@ -451,11 +468,18 @@ function Invoke-OcMcpTool {
         arguments = $Arguments
     }
 
-    if ($null -eq $result) { return '(no result)' }
+    if ($null -eq $result) {
+        [void](Set-OcLastToolStatus -Ok $true)
+        return '(no result)'
+    }
     if ($result.isError) {
+        # MCP reports the failure in-band; the executor has to say so, or the agent loop's
+        # outer success marking turns a failing tool green.
+        [void](Set-OcLastToolStatus -Ok $false -ErrorCode 'TOOL_ERROR')
         $prefix = 'MCP tool error: '
     }
     else {
+        [void](Set-OcLastToolStatus -Ok $true)
         $prefix = ''
     }
 
@@ -490,6 +514,15 @@ function Stop-OcMcpServer {
 
     if (-not $script:McpServers.ContainsKey($Name)) { return }
     $server = $script:McpServers[$Name]
+    # Deregister the tools this server owns. Leaving them registered makes a stopped server
+    # (or a restarted one whose tools/list shrank) advertise stale schema whose handler
+    # points at a transport that is gone.
+    foreach ($toolName in @($server.Tools)) {
+        if (-not $toolName) { continue }
+        $existing = $script:Tools[[string]$toolName]
+        if ($existing -and $existing.source -eq 'mcp') { $script:Tools.Remove([string]$toolName) }
+    }
+    $server.Tools = @()
     if ($server.Process) {
         try {
             if (-not $server.Process.HasExited) {

@@ -203,6 +203,8 @@ function Invoke-OcOpenAiChat {
 
     $state = @{
         Emitted     = $false
+        Completed   = $false
+        Terminated  = $false
         Text        = New-Object System.Text.StringBuilder
         Reasoning   = New-Object System.Text.StringBuilder
         ToolCalls   = @{}
@@ -215,7 +217,13 @@ function Invoke-OcOpenAiChat {
 
         $data = $event.data
         if ([string]::IsNullOrWhiteSpace($data)) { return }
-        if ($data.Trim() -eq '[DONE]') { return }
+        if ($data.Trim() -eq '[DONE]') {
+            # OpenAI-compatible terminal marker: the stream is complete, so the reader can
+            # stop even if the gateway keeps the connection open.
+            $state.Completed = $true
+            $state.Terminated = $true
+            return
+        }
 
         try {
             $chunk = $data | ConvertFrom-Json
@@ -290,6 +298,8 @@ function Invoke-OcOpenAiChat {
 
         if ($choice.finish_reason) {
             $state.FinishReason = [string]$choice.finish_reason
+            # Some gateways omit [DONE]: a finish_reason is a completion marker too.
+            $state.Completed = $true
         }
     }
 
@@ -299,12 +309,18 @@ function Invoke-OcOpenAiChat {
         $response = $result.Response
         try {
             Read-OcSseStream -Response $response -OnEvent $eventHandler `
-                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken
+                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken `
+                -ShouldStop { $state.Terminated }
         }
         finally {
             $response.Dispose()
             if ($result.Request) { $result.Request.Dispose() }
             if ($result.Linked) { $result.Linked.Dispose() }
+        }
+        # A stream that ends without [DONE]/finish_reason is incomplete: the answer (or a
+        # tool call) may be truncated, so it must not be executed as if it had finished.
+        if (-not $state.Completed) {
+            throw "The provider stream ended before a completion marker (finish_reason / [DONE]); the response may be truncated."
         }
     }
 
@@ -315,6 +331,8 @@ function Invoke-OcOpenAiChat {
             # A retried stream starts from scratch: keeping the partial text or tool call
             # fragments of the failed attempt would duplicate output and corrupt json.
             $state.Emitted = $false
+            $state.Completed = $false
+            $state.Terminated = $false
             $state.Text = New-Object System.Text.StringBuilder
             $state.Reasoning = New-Object System.Text.StringBuilder
             $state.ToolCalls = @{}
@@ -581,6 +599,8 @@ function Invoke-OcAnthropicChat {
 
     $state = @{
         Emitted      = $false
+        Completed    = $false
+        Terminated   = $false
         Text         = New-Object System.Text.StringBuilder
         Reasoning    = New-Object System.Text.StringBuilder
         ToolCalls    = @{}
@@ -656,10 +676,17 @@ function Invoke-OcAnthropicChat {
             'message_delta' {
                 if ($chunk.delta -and $chunk.delta.stop_reason) {
                     $state.FinishReason = [string]$chunk.delta.stop_reason
+                    $state.Completed = $true
                 }
                 if ($chunk.usage -and $null -ne $chunk.usage.output_tokens) {
                     $state.Usage.output = [int]$chunk.usage.output_tokens
                 }
+            }
+            'message_stop' {
+                # Anthropic's terminal event for the message stream: complete, and the reader
+                # may stop even if the connection stays open.
+                $state.Completed = $true
+                $state.Terminated = $true
             }
             'error' {
                 $message = 'Anthropic returned an error'
@@ -675,12 +702,18 @@ function Invoke-OcAnthropicChat {
         $response = $result.Response
         try {
             Read-OcSseStream -Response $response -OnEvent $eventHandler `
-                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken
+                -ChunkTimeout ([int]$Options.ChunkTimeout) -CancellationToken $CancellationToken `
+                -ShouldStop { $state.Terminated }
         }
         finally {
             $response.Dispose()
             if ($result.Request) { $result.Request.Dispose() }
             if ($result.Linked) { $result.Linked.Dispose() }
+        }
+        # Anthropic ends the message stream with message_stop; a stream that closes without
+        # it (or a stop_reason) is incomplete and must not be read as a finished answer.
+        if (-not $state.Completed) {
+            throw "The provider stream ended before a completion marker (message_stop / stop_reason); the response may be truncated."
         }
     }
 
@@ -690,6 +723,8 @@ function Invoke-OcAnthropicChat {
             Write-OcLog -Level 'WARN' -Message "anthropic retry $attempt in ${delay}s"
             # See the OpenAI path: a retry must not keep the fragments of the failed run.
             $state.Emitted = $false
+            $state.Completed = $false
+            $state.Terminated = $false
             $state.Text = New-Object System.Text.StringBuilder
             $state.Reasoning = New-Object System.Text.StringBuilder
             $state.ToolCalls = @{}

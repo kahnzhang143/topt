@@ -121,6 +121,16 @@ while ($listener.IsListening) {
             if ($message.params -and $message.params.arguments -and $message.params.arguments.text) {
                 $text = [string]$message.params.arguments.text
             }
+            if ($text -eq 'wrongid') {
+                # Answer for a different request id: the client has to reject it instead of
+                # accepting it as this call's result.
+                Send-JsonResponse -Response $response -Object @{
+                    jsonrpc = '2.0'
+                    id      = ([int]$id + 1000)
+                    result  = @{ content = @(@{ type = 'text'; text = 'WRONG-ID-RESULT' }) }
+                }
+                continue
+            }
             $sessionHeader = ''
             try { $sessionHeader = [string]$request.Headers['Mcp-Session-Id'] } catch { }
             if (-not $sessionHeader) { $sessionHeader = 'none' }

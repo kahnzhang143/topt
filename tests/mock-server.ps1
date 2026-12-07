@@ -183,6 +183,13 @@ function Handle-OpenAiChat {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'tool_calls' }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 7 } }
         }
+        elseif ($model -eq 'mock-unterminated') {
+            # A complete tool call, then the connection closes without finish_reason/[DONE]:
+            # the client must call this an incomplete stream and must not execute the call.
+            $arguments = '{"path":"note.txt"}'
+            Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{ role = 'assistant'; tool_calls = @(@{ index = 0; id = 'call_unterminated'; type = 'function'; function = @{ name = 'read'; arguments = $arguments } }) }; finish_reason = $null }) }
+            # No finish_reason and no [DONE]: the response ends here.
+        }
         else {
             $text = 'Hello from mock.'
             if ($hasToolResult) {
@@ -196,7 +203,9 @@ function Handle-OpenAiChat {
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(@{ index = 0; delta = @{}; finish_reason = 'stop' }) }
             Send-Sse -Writer $writer -Data @{ id = 'mock-1'; object = 'chat.completion.chunk'; choices = @(); usage = @{ prompt_tokens = 11; completion_tokens = 5 } }
         }
-        Send-Sse -Writer $writer -Data '[DONE]'
+        if ($model -ne 'mock-unterminated') {
+            Send-Sse -Writer $writer -Data '[DONE]'
+        }
     }
     finally {
         $writer.Dispose()

@@ -495,6 +495,9 @@ function Get-OcWebTurns {
         }
 
         if ($role -eq 'assistant') {
+            # The thinking is stored with the message: replay it so a reload shows the same
+            # reasoning the live view streamed.
+            if ($message.reasoning) { $current.blocks += @{ type = 'reasoning'; text = [string]$message.reasoning } }
             $content = [string]$message.content
             if ($content) { $current.blocks += @{ type = 'text'; text = $content } }
             foreach ($call in @($message.tool_calls)) {
@@ -506,13 +509,14 @@ function Get-OcWebTurns {
                     $args = [string]$call.function.arguments
                 }
                 $current.blocks += @{
-                    type   = 'tool'
-                    id     = [string]$call.id
-                    name   = $name
-                    args   = $args
-                    result = $null
-                    ok     = $true
-                    ms     = $null
+                    type    = 'tool'
+                    id      = [string]$call.id
+                    name    = $name
+                    args    = $args
+                    result  = $null
+                    ok      = $true
+                    okKnown = $false
+                    ms      = $null
                 }
             }
             $current.cancelled = [bool]$message.cancelled
@@ -522,15 +526,29 @@ function Get-OcWebTurns {
         if ($role -eq 'tool') {
             $callId = [string]$message.tool_call_id
             $name = [string]$message.name
+            # A session written by this version records the executor's own verdict.
+            $persistedOk = $null
+            if ($null -ne $message.ok) { $persistedOk = [bool]$message.ok }
+            $persistedError = ''
+            if ($message.errorCode) { $persistedError = [string]$message.errorCode }
             $matched = $false
             for ($index = $current.blocks.Count - 1; $index -ge 0; $index--) {
                 $block = $current.blocks[$index]
                 if ($block.type -ne 'tool') { continue }
-                if ($callId -and $block.id -eq $callId) { $block.result = [string]$message.content; $matched = $true; break }
-                if (-not $callId -and $null -eq $block.result -and $block.name -eq $name) { $block.result = [string]$message.content; $matched = $true; break }
+                $isMatch = $false
+                if ($callId -and $block.id -eq $callId) { $isMatch = $true }
+                elseif (-not $callId -and $null -eq $block.result -and $block.name -eq $name) { $isMatch = $true }
+                if (-not $isMatch) { continue }
+                $block.result = [string]$message.content
+                if ($null -ne $persistedOk) { $block.ok = $persistedOk; $block.okKnown = $true; $block.errorCode = $persistedError }
+                $matched = $true
+                break
             }
             if (-not $matched) {
-                $current.blocks += @{ type = 'tool'; id = $callId; name = $name; args = ''; result = [string]$message.content; ok = $true; ms = $null }
+                $blockOk = $true
+                $blockOkKnown = $false
+                if ($null -ne $persistedOk) { $blockOk = $persistedOk; $blockOkKnown = $true }
+                $current.blocks += @{ type = 'tool'; id = $callId; name = $name; args = ''; result = [string]$message.content; ok = $blockOk; okKnown = $blockOkKnown; errorCode = $persistedError; ms = $null }
             }
             continue
         }
@@ -540,10 +558,12 @@ function Get-OcWebTurns {
         foreach ($block in @($turn.blocks)) {
             if ($block.type -ne 'tool') { continue }
             if ($null -eq $block.result) { $block.result = ''; continue }
-            # A replayed session only has the text, so classify it with the same anchored
-            # rules the live loop falls back to.
+            # Only a session written before the status was persisted (or a batch that
+            # returned text only) is re-classified with the anchored rules the live loop
+            # falls back to; a recorded verdict is authoritative.
+            if ($block.okKnown) { continue }
             $status = Get-OcToolResultStatus -Result ([string]$block.result)
-            if (-not $status.ok) { $block.ok = $false }
+            if (-not $status.ok) { $block.ok = $false; $block.errorCode = [string]$status.errorCode }
         }
     }
 

@@ -2198,7 +2198,13 @@ function Invoke-OcGitTool {
     $text = ($output -join "`n").Trim()
     if (-not $text) { $text = '(no output)' }
     if ($exitCode -ne 0) {
+        # A non-zero git exit is a failed action (nothing to commit, a broken repository, a
+        # conflict): report it structurally so the outer layer does not mark it ok.
+        [void](Set-OcLastToolStatus -Ok $false -ErrorCode 'TOOL_ERROR')
         $text += "`n[git exit code: $exitCode]"
+    }
+    else {
+        [void](Set-OcLastToolStatus -Ok $true)
     }
     return $text
 }

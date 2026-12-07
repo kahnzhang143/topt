@@ -4139,7 +4139,7 @@ try {
     }
 
     function New-OcMockProject {
-        param([string]$Name, [switch]$WithMcp)
+        param([string]$Name, [switch]$WithMcp, [switch]$WithStreamModels)
         $project = Join-Path $env:OPENCODE_PS_HOME $Name
         New-Item -ItemType Directory -Force -Path $project | Out-Null
 
@@ -4170,6 +4170,12 @@ try {
                     timeout = 60000
                 }
             }
+        }
+        if ($WithStreamModels) {
+            # Only the streaming-shape tests want these: adding them to every mock project
+            # would shift the model picker's numbering.
+            $config.providers.mock.models['mock-reasoning']    = @{ name = 'Mock Reasoning'; context = 32000; output = 4096; tools = $true }
+            $config.providers.mock.models['mock-unterminated'] = @{ name = 'Mock Unterminated'; context = 32000; output = 4096; tools = $true }
         }
 
         $json = ConvertTo-OcJson -InputObject $config -Pretty
@@ -4633,6 +4639,136 @@ try {
             Stop-OcMcpServer -Name 'echohttp'
             Stop-OcMockHttpMcpServer -Server $httpServer
         }
+    }
+
+    Run-Test 'agent: a stream without a completion marker is refused' {
+        # F16: a complete-looking tool call followed by a connection close (no finish_reason,
+        # no [DONE]) is an incomplete stream, and its tool call must not be executed.
+        $project = New-OcMockProject 'unterminated-project' -WithStreamModels
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-unterminated' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        $threw = $false
+        $message = ''
+        try { Invoke-OcAgentTurn -Text 'read the note' -Quiet $true -Json $true | Out-Null }
+        catch { $threw = $true; $message = $_.Exception.Message }
+        Assert-True $threw 'an incomplete stream must fail the turn'
+        Assert-Match 'completion marker' $message 'the failure names the missing completion marker'
+        Assert-Equal 0 @((Get-OcSession).messages | Where-Object { $_.role -eq 'tool' }).Count 'a truncated stream must not execute its tool call'
+    }
+
+    Run-Test 'web: reloaded turns replay the reasoning' {
+        # F19: the thinking is stored with the assistant message; a reload must show it again.
+        $project = New-OcMockProject 'reasoning-replay-project' -WithStreamModels
+        $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-reasoning' -Agent 'build'
+        Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+        Assert-Equal 0 (Invoke-OcRun -Text 'think out loud') 'the reasoning turn completes'
+        $turns = @(Get-OcWebTurns -Session (Get-OcSession))
+        $reasoning = @($turns[0].blocks | Where-Object { $_.type -eq 'reasoning' })
+        Assert-Equal 1 $reasoning.Count 'the thinking is replayed as a reasoning block'
+        Assert-Match 'Let me think' ([string]$reasoning[0].text)
+        $text = @($turns[0].blocks | Where-Object { $_.type -eq 'text' })
+        Assert-Match 'Answer ready' ([string]$text[0].text)
+    }
+
+    Run-Test 'tools: a non-zero git exit is reported as a failure' {
+        # F19: git used to only append "[git exit code: N]" to the text, so the outer layer
+        # marked the call ok.
+        $project = New-OcTestProject 'git-exit-project'
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Set-OcPermissionOptions -Options @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+        & git -C $project init -q 2>&1 | Out-Null
+        & git -C $project config user.email 'topt@test.local' 2>&1 | Out-Null
+        & git -C $project config user.name 'topt test' 2>&1 | Out-Null
+        $failed = [string](Invoke-OcTool -Name 'git' -Arguments @{ action = 'commit'; message = 'nothing staged' } -SkipPermission)
+        Assert-Match 'git exit code' $failed
+        $status = Get-OcLastToolStatus
+        Assert-False ([bool]$status.ok) 'a non-zero git exit must not be reported as success'
+        Assert-Equal 'TOOL_ERROR' ([string]$status.errorCode)
+        # A successful git action still reports success.
+        [void](Invoke-OcTool -Name 'git' -Arguments @{ action = 'status' } -SkipPermission)
+        $status = Get-OcLastToolStatus
+        Assert-True ([bool]$status.ok) 'a successful git action stays ok'
+    }
+
+    Run-Test 'mcp: an isError result is reported as a failed call' {
+        # F19: MCP reports failures in-band; the executor must say so, or the call turns green.
+        $project = New-OcMockProject 'mcp-error-project' -WithMcp
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        Initialize-OcMcpServers
+        try {
+            $result = [string](Invoke-OcTool -Name 'mcp__echo__echo' -Arguments @{ text = 'error' } -SkipPermission)
+            Assert-Match 'MCP tool error' $result
+            $status = Get-OcLastToolStatus
+            Assert-False ([bool]$status.ok) 'an MCP isError must not be reported as success'
+            Assert-Equal 'TOOL_ERROR' ([string]$status.errorCode)
+        }
+        finally {
+            Stop-OcMcpServers
+        }
+    }
+
+    Run-Test 'mcp: an http response for another id is rejected' {
+        # F20: the JSON branch returned any message.result without checking the id.
+        $httpServer = Start-OcMockHttpMcpServer
+        try {
+            $config = @{ type = 'http'; url = "http://127.0.0.1:$($httpServer.Port)/mcp"; timeout = 20000 }
+            [void](Start-OcMcpServer -Name 'echoid' -Config $config)
+            $threw = $false
+            try { Invoke-OcMcpTool -ServerName 'echoid' -ToolName 'echo' -Arguments @{ text = 'wrongid' } | Out-Null }
+            catch { $threw = $true }
+            Assert-True $threw 'a response for another id must be refused'
+            # The same transport still answers a correctly correlated request.
+            Assert-Match 'MCP_HTTP_ECHO: hi' ([string](Invoke-OcMcpTool -ServerName 'echoid' -ToolName 'echo' -Arguments @{ text = 'hi' }))
+        }
+        finally {
+            Stop-OcMcpServer -Name 'echoid'
+            Stop-OcMockHttpMcpServer -Server $httpServer
+        }
+    }
+
+    Run-Test 'mcp: a stdio timeout stops the transport instead of hanging' {
+        # F20: a timed out read left a pending read on the StreamReader; the next call reused
+        # it. The transport is torn down (and its tools deregistered) instead.
+        $project = New-OcMockProject 'mcp-timeout-project' -WithMcp
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        Initialize-OcMcpServers
+        try {
+            Assert-True ($script:McpServers.ContainsKey('echo')) 'the mock server started'
+            $script:McpServers['echo'].Timeout = 1500
+            $threw = $false
+            try { Invoke-OcMcpTool -ServerName 'echo' -ToolName 'echo' -Arguments @{ text = 'hang' } | Out-Null }
+            catch { $threw = $true }
+            Assert-True $threw 'a stdio timeout must surface'
+            Assert-False ($script:McpServers.ContainsKey('echo')) 'the transport is torn down, not left with a pending read'
+            Assert-False ($script:Tools.ContainsKey('mcp__echo__echo')) 'its tools are deregistered'
+            $again = $false
+            try { Invoke-OcMcpTool -ServerName 'echo' -ToolName 'echo' -Arguments @{ text = 'hi' } | Out-Null }
+            catch { $again = $true }
+            Assert-True $again 'the stopped server reports it is not running'
+        }
+        finally {
+            Stop-OcMcpServers
+        }
+    }
+
+    Run-Test 'mcp: colliding tool names are disambiguated and stop deregisters them' {
+        # F21: a-b and a_b clean to the same name and used to silently overwrite; Stop did
+        # not deregister the server's tools, so a restart kept stale schema.
+        Initialize-OcTools
+        $server = @{ Name = 'srv'; Tools = @(); Transport = 'stdio'; Process = $null }
+        Register-OcMcpToolSet -Server $server -Name 'srv' -Tools @(
+            @{ name = 'x-y'; description = 'first'; inputSchema = @{ type = 'object' } },
+            @{ name = 'x_y'; description = 'second'; inputSchema = @{ type = 'object' } }
+        )
+        $registered = @($server.Tools)
+        Assert-Equal 2 $registered.Count 'both tools are registered'
+        Assert-Equal 2 @($registered | Sort-Object -Unique).Count 'the colliding names are distinct'
+        foreach ($toolName in $registered) { Assert-True ($script:Tools.ContainsKey([string]$toolName)) ('registered: ' + $toolName) }
+        $script:McpServers['srv'] = $server
+        Stop-OcMcpServer -Name 'srv'
+        foreach ($toolName in $registered) { Assert-False ($script:Tools.ContainsKey([string]$toolName)) ('deregistered: ' + $toolName) }
     }
 
     Run-Test 'agent: -Run executes a full tool loop' {

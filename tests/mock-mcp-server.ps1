@@ -61,13 +61,32 @@ while ($null -ne ($line = $reader.ReadLine())) {
             if ($message.params -and $message.params.arguments -and $message.params.arguments.text) {
                 $text = [string]$message.params.arguments.text
             }
-            $response = @{
-                jsonrpc = '2.0'
-                id      = $id
-                result  = @{
-                    content = @(
-                        @{ type = 'text'; text = "MCP_ECHO: $text" }
-                    )
+            if ($text -eq 'hang') {
+                # Deliberately never answer: the client's read must time out and tear the
+                # transport down instead of leaving a pending read behind.
+                $response = $null
+            }
+            elseif ($text -eq 'error') {
+                $response = @{
+                    jsonrpc = '2.0'
+                    id      = $id
+                    result  = @{
+                        isError = $true
+                        content = @(
+                            @{ type = 'text'; text = 'MCP_FAILED' }
+                        )
+                    }
+                }
+            }
+            else {
+                $response = @{
+                    jsonrpc = '2.0'
+                    id      = $id
+                    result  = @{
+                        content = @(
+                            @{ type = 'text'; text = "MCP_ECHO: $text" }
+                        )
+                    }
                 }
             }
         }

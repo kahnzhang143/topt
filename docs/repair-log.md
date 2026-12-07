@@ -267,3 +267,18 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 **本轮测试**：PowerShell 新增/扩展——`models.models`（含大小写变体）的字段剥离与 `modelID` 保留、受信项目保留；取消的空快照 / 可见指针 / 原子捕获（不 `Stop` 新回合、命名旧回合 409）；pre-loop 准备失败的回合状态；插件 `pathResource` 透传与别名 deny。前端新增——gate 两种到达顺序、失败请求清缓存、迟到取消不回退。合计 **183 PowerShell**（5.1 与 7）+ **28 前端**。
 
 **仍未修（延期，如实保留）**：F09（运行中会话变更的串行化与版本校验）、F11（配置/记忆/会话持久化的跨 runspace/进程事务）、F14（摘要链与 fallback 事实、单回合预算）、F16（模型流完成标志与可停止读取）、F17（SSE/MCP/请求体的分层预算）、F19（MCP isError 与 git 退出状态的结构化上报 + 持久化重放）、F20（MCP HTTP id 关联与 stdio 超时悬挂读）、F21（MCP 名称碰撞与重启差量注销）、F23（刷新时审批卡与历史重建竞态）、R01–R07。这些需要协调器/事务层/协议层，不与安全补丁混在一个提交。
+
+## 第十五轮迭代（2026-12-07）
+
+延期台账的**第一批**：小型协议与状态修正（F16 / F19 / F20 / F21）。
+
+| ID | 内容 |
+|---|---|
+| F16 | **模型流 EOF 被当正常完成**：`Read-OcSseStream` 读到 EOF 直接返回，adapter 也不要求 `finish_reason` / `[DONE]` / `message_stop`，`[DONE]` 只 `return` 事件回调、不停外层读取。现在 adapter 维护 `Completed`（收到完成标志）与 `Terminated`（收到 `[DONE]` / `message_stop`，据此停止读取）两个状态，`Read-OcSseStream` 新增 `-ShouldStop`；读到关闭时仍未 `Completed` 就抛「流在完成标志前结束」并且**不执行**任何 tool_call。早停只认显式终止标志，因为网关可能在 `finish_reason` 之后补一段 usage（不能连 usage 一起丢）。用例：mock 发完整 tool 参数但无 `finish_reason`/`[DONE]` 就关闭 → 回合失败、工具未执行 |
+| F19 | **工具状态契约未覆盖 MCP/git 与重放**：MCP `isError` 只在正文加前缀、git 非零只在正文加 `[git exit code]`，都不 `Set-OcLastToolStatus`，外层于是补 `ok=true`；`toolMessage` 不存状态、`Get-OcWebTurns` 不回放 `reasoning`。现在 MCP/git 执行器直接上报 `ok`/`errorCode`；`toolMessage` 持久化 `ok`/`errorCode`/`ms`；`Get-OcWebTurns` 优先用持久化状态（旧会话才回退到锚定文本分类），并把 `reasoning` 作为 `reasoning` 块回放。用例：MCP isError → `ok=false`/`TOOL_ERROR`；git 无内容可提交 → 失败、`git status` → 成功；重载后 reasoning 仍在 |
+| F20 | **MCP HTTP 不校验 id、stdio 超时悬挂读**：JSON 分支直接 `return $message.result`，不核对 `jsonrpc`/`id`；stdio `Read-OcMcpLine` 超时只 `throw`，留着未完成的 `ReadLineAsync`，下次调用复用同一 StreamReader。现在 JSON 分支校验 `jsonrpc`/`id`（错 id 拒绝）；stdio 超时**关闭该传输并注销其工具**，下次调用明确报「未运行」，不再复用挂起的读取。用例：HTTP 返回错 id → 拒绝且同一传输仍能正常应答；stdio 超时 → 服务器被拆除、工具注销、后续调用报不可用 |
+| F21 | **MCP 名称清洗碰撞与重启陈旧工具**：清洗把非字母数字换成 `_`，`a-b` 与 `a_b` 撞名并静默覆盖；`Stop-OcMcpServer` 不注销该服务器注册的工具，重启后旧 schema 残留。现在注册时对已存在的同名工具追加原身份的短 hash（稳定、不静默覆盖）；`Stop`/`Restart` 注销该服务器拥有的工具。用例：两个清洗后同名的工具都注册且名字唯一，`Stop` 后都不再暴露 |
+
+**本轮测试**：新增 7 个 PowerShell 用例（上表各条 + 无完成标志的不完整流，另含「同一 HTTP 传输在错 id 之后仍可用」）。合计 **190 PowerShell**（5.1 与 7）+ **28 前端**。
+
+**仍未修（第二批／第三批）**：F09（会话串行化 + 版本）、F11（持久化事务）、F14（摘要链/预算）、F17（分层资源预算）为第二批；F23（审批卡重建）、R01–R07（平台故障注入）为第三批。

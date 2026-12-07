@@ -745,6 +745,11 @@ function Invoke-OcAgentTurn {
                     tool_call_id = [string]$call.id
                     name         = $toolName
                     content      = [string]$toolResult
+                    # Persist the executor's own verdict: a reload replays the real status
+                    # instead of re-classifying the text (which turns a failure green).
+                    ok           = [bool]$toolOk
+                    errorCode    = [string]$toolErrorCode
+                    ms           = $toolMs
                     at           = Get-OcNowIso
                 }
                 $messages += $toolMessage

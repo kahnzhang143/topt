@@ -215,7 +215,11 @@ function Read-OcSseStream {
         $Response,
         [scriptblock]$OnEvent,
         [int]$ChunkTimeout = 180,
-        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None,
+        # A provider sends a completion marker ([DONE] / message_stop) before it closes the
+        # connection, and some keep the connection open afterwards. The flag lets the reader
+        # stop as soon as the marker is seen instead of waiting for the chunk timeout.
+        [scriptblock]$ShouldStop = $null
     )
 
     $stream = $null
@@ -253,6 +257,9 @@ function Read-OcSseStream {
                     $eventName = ''
                     $dataLines.Clear()
                     if ($OnEvent) { & $OnEvent $payload }
+                    # The completion marker was handled: stop reading instead of waiting for
+                    # the connection to close (a gateway may hold it open).
+                    if ($ShouldStop -and (& $ShouldStop)) { break }
                 }
                 else {
                     $eventName = ''
