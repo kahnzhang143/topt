@@ -496,8 +496,40 @@ test("turngate: a late cancel answer never rolls the identity back", () => {
   assertEqual("turn-A", gate.turnId, "a pending request is left alone by a cancel answer");
 });
 
-/* ---------------- api (session version) ---------------- */
+/* ---------------- side-by-side diff ---------------- */
 
+const messages = await import(pathToFileURL(path.join(webDir, "messages.js")).href);
+
+test("diff: side-by-side pairs removed lines with the added ones", () => {
+  const rows = messages.diffSplitRows([
+    { kind: "meta", text: "@@ src/a.ps1 @@" },
+    { kind: "del", text: "-old one" },
+    { kind: "del", text: "-old two" },
+    { kind: "add", text: "+new one" }
+  ]);
+  assertEqual(3, rows.length, "meta plus one row per pair");
+  assertEqual(true, Boolean(rows[0].meta), "a meta line spans the full width");
+  assertEqual("-old one", rows[1].left.text, "the first removed line is on the left");
+  assertEqual("+new one", rows[1].right.text, "the first added line is on the right");
+  assertEqual("-old two", rows[2].left.text, "the second removed line keeps its own row");
+  assertEqual(null, rows[2].right, "an unpaired removed line has no right cell");
+});
+
+test("diff: the side-by-side markup marks empty cells and drops the +/- prefix", () => {
+  const html = messages.diffSplitHtml([
+    { kind: "del", text: "-a" },
+    { kind: "add", text: "+b" },
+    { kind: "add", text: "+c" }
+  ]);
+  assertMatch('class="d-cell d-del"', html, "the removed cell keeps its class");
+  assertMatch(">a<", html, "the prefix is not repeated inside the cell");
+  assertMatch("d-blank", html, "the unpaired cell is marked as blank");
+  // The removed line is escaped, never injected.
+  const escaped = messages.diffSplitHtml([{ kind: "add", text: "+<img src=x>" }]);
+  assert(escaped.indexOf("<img") < 0, "markup in a diff line must be escaped");
+});
+
+/* ---------------- api (session version) ---------------- */
 let testAsync = async function (name, body) {
   tests++;
   try {

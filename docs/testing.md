@@ -30,6 +30,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 - 记忆、Skill、插件、子代理、MCP（stdio + Streamable HTTP，JSON 与 SSE 响应）
 - 非交互 `-Run`、`-Json`、REPL `/status` + `/exit`
 
+## 前端测试
+
+前端模块（Markdown 渲染、i18n、图标、权限卡、turngate、API 客户端与并排 diff 配对）用零依赖的 Node 运行器测试：
+
+```powershell
+node tests\js\run-js-tests.mjs
+```
+
+只有**不依赖 DOM** 的模块在这里自动测；依赖 DOM 的部分（消息渲染、分页、命令面板、主题切换）通过启动 `topt -Web` 核对——这部分没有自动断言，改动时请手动过一遍。
+
 ---
 
 [← 返回 README](../README.md)

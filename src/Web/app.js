@@ -628,6 +628,10 @@ async function loadCurrentSession() {
 /* ---------------- actions ---------------- */
 
 function currentTurnIndex(turnEl) {
+  // The transcript stores the absolute index: with a long history rendered a page at a time,
+  // the position in the DOM is not the turn number retry/edit must rewind to.
+  const stored = turnEl && turnEl.dataset ? Number(turnEl.dataset.turnIndex) : NaN;
+  if (!isNaN(stored)) { return stored; }
   const turns = Array.prototype.slice.call(els.messages.querySelectorAll(".turn:not(.notice-turn)"));
   return turns.indexOf(turnEl);
 }

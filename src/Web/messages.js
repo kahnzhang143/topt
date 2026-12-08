@@ -93,7 +93,7 @@ function diffHtml(lines) {
 
 // Pair each run of removed lines with the added ones next to it, which is what you want when
 // a small edit is buried in a long file. Meta lines span the full width.
-function diffSplitRows(lines) {
+export function diffSplitRows(lines) {
   const rows = [];
   let dels = [];
   let adds = [];
@@ -115,7 +115,7 @@ function diffSplitRows(lines) {
   return rows;
 }
 
-function diffSplitHtml(lines) {
+export function diffSplitHtml(lines) {
   const parts = ['<div class="diff split">'];
   diffSplitRows(lines).forEach(function (row) {
     if (row.meta) {
@@ -142,6 +142,15 @@ export function createTranscript(options) {
   let current = null;
   let lastUsage = null;
   let expandDetails = false;
+  // Long sessions are rendered a page at a time: a few hundred turns built in one go make
+  // the view (and every scroll) heavy, and nothing above the fold is visible anyway.
+  const PAGE_SIZE = 20;
+  let pageSize = PAGE_SIZE;
+  let historyTurns = [];
+  let historyUsage = null;
+  // Absolute index of the first rendered turn, so a turn element can still say which turn it
+  // is when only a window of the history is in the DOM (retry/edit rewind by that index).
+  let renderedBaseIndex = 0;
 
   function nearBottom() {
     if (!container) { return true; }
@@ -176,8 +185,11 @@ export function createTranscript(options) {
 
   function clear() {
     container.innerHTML = "";
-    container.appendChild(emptyClone());
+    historyTurns = [];
+    historyUsage = null;
+    renderedBaseIndex = 0;
     current = null;
+    container.appendChild(emptyClone());
   }
 
   function emptyClone() {
@@ -229,6 +241,9 @@ export function createTranscript(options) {
     clearEmpty();
     const turn = document.createElement("article");
     turn.className = "turn";
+    // Absolute index: retry/edit rewind by turn number, and when only a window of a long
+    // history is rendered the DOM position is not that number.
+    turn.dataset.turnIndex = String(renderedBaseIndex + container.querySelectorAll(".turn:not(.notice-turn)").length);
 
     const userRow = document.createElement("div");
     userRow.className = "user-row";
@@ -725,42 +740,82 @@ export function createTranscript(options) {
   }
 
   function renderTurns(turns, usage) {
-    container.innerHTML = "";
-    emptyEl = null;
-    current = null;
-    if (!turns || !turns.length) {
+    const all = turns || [];
+    if (!all.length) {
+      container.innerHTML = "";
+      emptyEl = null;
+      current = null;
+      historyTurns = [];
+      historyUsage = usage || null;
       container.appendChild(emptyClone());
       lastUsage = usage || lastUsage;
       return;
     }
-    turns.forEach(function (turn) {
-      beginTurn(turn.user, turn.images);
-      const live = current;
-      (turn.blocks || []).forEach(function (block) {
-        if (block.type === "text") {
-          if (!live.textBlock) { startTextBlock(); }
-          live.textBlock.text = block.text;
-          applyTextBlock(live.textBlock);
-        } else if (block.type === "tool") {
-          live.textBlock = null;
-          const card = addTool(block.name, block.args, block.id);
-          if (block.result !== null && block.result !== undefined) {
-            finishTool({ id: block.id, name: block.name, text: block.result, ok: block.ok, ms: null });
-          }
-        } else if (block.type === "reasoning") {
-          appendReasoning(block.text);
-        }
-      });
-      if (turn.cancelled) {
-        const note = document.createElement("div");
-        note.className = "cancelled-note";
-        note.textContent = t("msg.stopped");
-        live.body.insertBefore(note, live.meta);
-      }
-      endTurn(usage);
-    });
+    historyTurns = all;
+    historyUsage = usage || null;
+    renderWindow(Math.max(0, all.length - pageSize));
     lastUsage = usage || lastUsage;
     scrollToBottom();
+  }
+
+  function earlierButton(count) {
+    const wrap = document.createElement("div");
+    wrap.className = "earlier";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn ghost block";
+    button.textContent = t("session.earlier", count);
+    button.addEventListener("click", function () {
+      pageSize += PAGE_SIZE;
+      renderWindow(Math.max(0, historyTurns.length - pageSize));
+    });
+    wrap.appendChild(button);
+    return wrap;
+  }
+
+  // Rebuilds the rendered window and keeps the reader where they were: prepending turns grows
+  // the content above the viewport, so the scroll position has to grow by the same amount.
+  function renderWindow(start) {
+    const previousTop = container.scrollTop;
+    const previousHeight = container.scrollHeight;
+    container.innerHTML = "";
+    emptyEl = null;
+    current = null;
+    renderedBaseIndex = start;
+    if (start > 0) { container.appendChild(earlierButton(start)); }
+    for (let index = start; index < historyTurns.length; index++) {
+      renderHistoryTurn(historyTurns[index], historyUsage);
+    }
+    if (previousTop > 0) {
+      container.scrollTop = previousTop + (container.scrollHeight - previousHeight);
+    }
+  }
+
+  function renderHistoryTurn(turn, usage) {
+    beginTurn(turn.user, turn.images);
+    const live = current;
+    (turn.blocks || []).forEach(function (block) {
+      if (block.type === "text") {
+        if (!live.textBlock) { startTextBlock(); }
+        live.textBlock.text = block.text;
+        applyTextBlock(live.textBlock);
+      } else if (block.type === "tool") {
+        live.textBlock = null;
+        const card = addTool(block.name, block.args, block.id);
+        if (block.result !== null && block.result !== undefined) {
+          finishTool({ id: block.id, name: block.name, text: block.result, ok: block.ok, ms: null });
+        }
+      } else if (block.type === "reasoning") {
+        appendReasoning(block.text);
+      }
+    });
+    if (turn.cancelled) {
+      const note = document.createElement("div");
+      note.className = "cancelled-note";
+      note.textContent = t("msg.stopped");
+      live.body.insertBefore(note, live.meta);
+    }
+    endTurn(usage);
   }
 
   return {

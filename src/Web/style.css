@@ -1086,6 +1086,10 @@ input, select, textarea, button { font-family: inherit; outline: none; }
   animation: caretBlink 1s steps(2, start) infinite;
 }
 
+/* ---------- Paged history ---------- */
+
+.earlier { display: flex; justify-content: center; padding-bottom: var(--sp-3); }
+
 /* ---------- Loading placeholders ---------- */
 
 .skeleton-row {
