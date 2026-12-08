@@ -250,5 +250,18 @@
   "No model request snapshot yet. Paths below are inventory only; no file contents were loaded.": "尚无模型请求快照。以下只是路径清单，本命令未加载文件正文。",
   "This report omits file bodies, memory contents, image data and credentials. Token counts are estimates; it is not DLP or an OS sandbox.": "报告不含文件正文、记忆内容、图片数据或凭据。Token 为估算；这不是 DLP 或操作系统沙箱。",
   "Inspect environment offline; online explicitly tests the API": "离线检查环境；online 明确测试 API",
-  "Show context metadata without exporting file contents": "查看上下文元数据，不导出文件正文"
+  "Show context metadata without exporting file contents": "查看上下文元数据，不导出文件正文",
+  "Explain current permission decisions without execution": "解释当前权限规则，不执行操作",
+  "Import a file-change proposal JSON": "导入文件修改提案 JSON",
+  "List local file proposals": "列出本地文件提案",
+  "Apply a reviewed proposal with conflict checks": "检查冲突并应用已审阅提案",
+  "Run native checks or an explicitly approved trusted recipe": "运行原生校验或明确批准的受信配方",
+  "Create a local handoff report from recorded results": "从实际记录生成本地交付摘要",
+  "Capture or restore the latest recorded user turn": "创建或恢复最近用户回合的检查点",
+  "Inspect or set cumulative task bounds": "查看或设置任务累计限额",
+  "Import or export a no-secret team preset": "导入或导出无密钥团队预置",
+  "Check a PowerShell file for target-version risks": "检查 PowerShell 目标版本兼容风险",
+  "Build an explicit local text index": "明确构建本地文本索引",
+  "Find cited local text evidence": "查找附文件与行号的本地证据",
+  "Use the native-file-only knowledge agent": "切换为原生文件只读资料代理"
 }

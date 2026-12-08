@@ -1324,3 +1324,38 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
 }
+
+/* Bounded liquid material. The live transcript NEVER gets a backdrop filter. */
+html[data-glass] :is(.sidebar,.topbar,.composer,.palette,.settings-sheet,.usage-popover,.cmdbar-panel,.drawer-backdrop,.cmdbar-backdrop) {
+  backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
+}
+html[data-glass] .sidebar { background: var(--panel); }
+html[data-glass] .topbar,
+html[data-glass] .composer,
+html[data-glass] .palette,
+html[data-glass] .settings-sheet,
+html[data-glass] .usage-popover,
+html[data-glass] .cmdbar-panel {
+  background: linear-gradient(135deg,rgba(255,255,255,.07),transparent 46%),var(--panel);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.10),inset 0 -1px 0 rgba(0,0,0,.08),0 10px 28px rgba(0,0,0,.12);
+}
+html[data-glass="balanced"] .topbar,
+html[data-glass="balanced"] .composer {
+  background: linear-gradient(135deg,rgba(255,255,255,.13),transparent 46%),var(--glass-strong);
+  backdrop-filter: blur(8px) saturate(118%) !important; -webkit-backdrop-filter: blur(8px) saturate(118%) !important;
+}
+html[data-glass="balanced"] :is(.settings-sheet,.usage-popover,.cmdbar-panel,.palette) {
+  background: linear-gradient(135deg,rgba(255,255,255,.13),transparent 46%),var(--glass-strong);
+  backdrop-filter: blur(10px) saturate(112%) !important; -webkit-backdrop-filter: blur(10px) saturate(112%) !important;
+}
+html[data-glass="lite"],html[data-glass="off"] { background-attachment: scroll; }
+html[data-glass="lite"] body,html[data-glass="off"] body { background-attachment: scroll; }
+html[data-glass="lite"] :is(.turn,.tool-group,.question-card,.notice,.skeleton-row),
+html[data-glass="off"] :is(.turn,.tool-group,.question-card,.notice,.skeleton-row) { animation: none !important; }
+html[data-glass="off"] :is(.topbar,.composer,.palette,.settings-sheet,.usage-popover,.cmdbar-panel) { background: var(--panel); box-shadow: none; }
+/* Material never decreases textual contrast or adds image/video/refraction/JS animation. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  html[data-glass] :is(.sidebar,.topbar,.composer,.palette,.settings-sheet,.usage-popover,.cmdbar-panel) {
+    background: var(--panel);backdrop-filter:none !important;-webkit-backdrop-filter:none !important;
+  }
+}

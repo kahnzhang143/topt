@@ -221,3 +221,8 @@ Select provider number/id:
 ## First-batch lightweight features
 
 Offline `-Doctor` / `/doctor`, metadata-only `/context`, and six bundled text skills. Explicit online probes may be charged. See [first-batch details](docs/first-batch.md).
+
+
+## Lightweight workflows and material
+
+Remaining MVP workflows: [proposal/validation/handoff, budget/checkpoints, presets, compatibility, local docs and releases](docs/product-workflows.md). Browser-local [balanced/lite/off glass](docs/liquid-glass.md) keeps transcript opaque and provides conservative automatic fallback. No additional agent runtime or API key is introduced.

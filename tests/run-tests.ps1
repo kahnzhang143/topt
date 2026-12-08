@@ -13,7 +13,7 @@ $env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('topt-tests
 New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
-    'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission', 'Diagnostics',
+    'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission', 'Diagnostics', 'Product',
     'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent', 'WebServer'
 )
 foreach ($name in $coreOrder) {
@@ -6430,6 +6430,7 @@ finally {
 # ---------------------------------------------------------------------------
 
 . (Join-Path $PSScriptRoot 'first-batch-tests.ps1')
+. (Join-Path $PSScriptRoot 'product-tests.ps1')
 
 Write-Host ''
 Write-Host ("Tests: {0}  Failed: {1}" -f $script:Tests, $script:Failures)

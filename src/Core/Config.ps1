@@ -32,6 +32,9 @@ function Get-OcDefaultConfig {
                 permission  = @{}
                 model       = $null
             }
+            'topt-docs' = @{
+                description = 'Read-only local text evidence'; tools = @('read','list','glob','grep','finddoc'); permission = @{ edit='deny'; write='deny'; bash='deny'; git='deny'; webfetch='deny'; websearch='deny'; task='deny' }; model = $null
+            }
             review  = @{
                 description = 'Read-only code review subagent'
                 tools       = @('read', 'grep', 'glob', 'list')
@@ -62,6 +65,7 @@ function Get-OcDefaultConfig {
                 branch = 'allow'
                 commit = 'ask'
             }
+            propose    = 'ask'
             task       = 'allow'
             skill      = 'allow'
             memory     = 'allow'
@@ -826,6 +830,7 @@ function Remove-OcUntrustedProjectFields {
     param($Mapped)
 
     $skipped = @()
+    if ($Mapped.ContainsKey('validation')) { $Mapped.Remove('validation'); $skipped += 'validation' }
     if ($null -eq $Mapped -or $Mapped -isnot [System.Collections.IDictionary]) { return $skipped }
 
     foreach ($key in @('plugins', 'mcp', 'permission', 'permissions', 'security', 'search', 'instructions')) {

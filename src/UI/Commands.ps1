@@ -22,6 +22,19 @@ function Get-OcSlashCommandList {
         @{ name = '/skill'; description = 'Show a skill body' },
         @{ name = '/plugins'; description = 'List loaded plugins' },
         @{ name = '/mcp'; description = 'Show MCP servers; restart <name>' },
+        @{ name = '/why'; description = 'Explain current permission decisions without execution' },
+        @{ name = '/propose'; description = 'Import a file-change proposal JSON' },
+        @{ name = '/proposals'; description = 'List local file proposals' },
+        @{ name = '/apply'; description = 'Apply a reviewed proposal with conflict checks' },
+        @{ name = '/verify'; description = 'Run native checks or an explicitly approved trusted recipe' },
+        @{ name = '/deliver'; description = 'Create a local handoff report from recorded results' },
+        @{ name = '/checkpoint'; description = 'Capture or restore the latest recorded user turn' },
+        @{ name = '/budget'; description = 'Inspect or set cumulative task bounds' },
+        @{ name = '/preset'; description = 'Import or export a no-secret team preset' },
+        @{ name = '/compat'; description = 'Check a PowerShell file for target-version risks' },
+        @{ name = '/index'; description = 'Build an explicit local text index' },
+        @{ name = '/finddoc'; description = 'Find cited local text evidence' },
+        @{ name = '/knowledge'; description = 'Use the native-file-only knowledge agent' },
         @{ name = '/doctor'; description = 'Inspect environment offline; online explicitly tests the API' },
         @{ name = '/context'; description = 'Show context metadata without exporting file contents' },
         @{ name = '/status'; description = 'Show configuration and session status' },
@@ -358,6 +371,15 @@ function Invoke-OcSlashCommand {
     else {
         $command = $trimmed.Substring(0, $space).ToLowerInvariant()
         $arguments = $trimmed.Substring($space + 1).Trim()
+    }
+
+    if ($command -in @('/why','/propose','/proposals','/apply','/verify','/deliver','/checkpoint','/budget','/preset','/compat','/index','/finddoc','/knowledge')) {
+        try {
+            $productResult = Invoke-OcProductCommand -Name $command -Arguments $arguments -ReadOnly ([bool]$script:PermissionOptions.ReadOnly)
+            Write-OcColorLine -Text (Format-OcProductReport -Report $productResult) -Color 'muted' -NoTranslate
+        } catch { Write-OcError $_.Exception.Message }
+        $result.Handled = $true
+        return $result
     }
 
     switch ($command) {

@@ -551,7 +551,10 @@ function Add-OcSnapshot {
         if ($size -gt 5MB) { return $null }
     }
 
-    $sequence = @($script:Session.snapshots).Count + 1
+    $sequence = 1
+    # Hashtable keys are not properties to Measure-Object on Windows PowerShell 5.1, so the
+    # next sequence is computed by hand rather than with -Property seq.
+    foreach ($existing in @($script:Session.snapshots)) { if ([int]$existing.seq -ge $sequence) { $sequence = [int]$existing.seq + 1 } }
     $snapshotRoot = Join-Path (Get-OcProjectDataDir -ProjectRoot $projectRoot) (Join-Path 'snapshots' (Join-Path $script:Session.id ([string]$sequence)))
     $storedPath = $null
 
@@ -566,6 +569,10 @@ function Add-OcSnapshot {
     }
 
     $entry = @{
+        turn    = @($script:Session.messages | Where-Object { $_.role -eq 'user' }).Count
+        completed = $false
+        afterHash = ''
+        afterExists = $false
         seq     = $sequence
         time    = Get-OcNowIso
         tool    = $Tool

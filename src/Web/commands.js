@@ -11,6 +11,19 @@ let commands = [
   { name: "/undo", description: "Restore the last file change, or all with /undo all" },
   { name: "/compact", description: "Compact the conversation context" },
   { name: "/todo", description: "Show the session todo list" },
+  { name: "/why", description: "Explain current permission decisions without execution" },
+  { name: "/propose", description: "Import a file-change proposal JSON" },
+  { name: "/proposals", description: "List local file proposals" },
+  { name: "/apply", description: "Apply a reviewed proposal with conflict checks" },
+  { name: "/verify", description: "Run native checks or an explicitly approved trusted recipe" },
+  { name: "/deliver", description: "Create a local handoff report from recorded results" },
+  { name: "/checkpoint", description: "Capture or restore the latest recorded user turn" },
+  { name: "/budget", description: "Inspect or set cumulative task bounds" },
+  { name: "/preset", description: "Import or export a no-secret team preset" },
+  { name: "/compat", description: "Check a PowerShell file for target-version risks" },
+  { name: "/index", description: "Build an explicit local text index" },
+  { name: "/finddoc", description: "Find cited local text evidence" },
+  { name: "/knowledge", description: "Use the native-file-only knowledge agent" },
   { name: "/doctor", description: "Inspect environment offline; online explicitly tests the API" },
   { name: "/context", description: "Show context metadata without exporting file contents" },
   { name: "/status", description: "Show configuration and session status" },
@@ -314,6 +327,19 @@ export function createDispatcher(services) {
         services.toast(t("setting.language") + ": " + args, "success");
         return true;
       }
+      case "/why":
+      case "/propose":
+      case "/proposals":
+      case "/apply":
+      case "/verify":
+      case "/deliver":
+      case "/checkpoint":
+      case "/budget":
+      case "/preset":
+      case "/compat":
+      case "/index":
+      case "/finddoc":
+      case "/knowledge":
       case "/doctor":
       case "/context": {
         try {

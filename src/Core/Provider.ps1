@@ -13,44 +13,22 @@ function Get-OcChatCompletionsUrl {
 }
 
 function Invoke-OcChat {
-    param(
-        $Provider,
-        $Model,
-        $Messages,
-        $Tools,
-        [scriptblock]$OnDelta = $null,
-        [scriptblock]$OnReasoning = $null,
-        $Options = $null,
-        [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
-    )
-
-    if ($null -eq $Options) { $Options = @{} }
-
-    switch ($Provider.type) {
-        'anthropic' {
-            return Invoke-OcAnthropicChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
-                -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken
+    param($Provider,$Model,$Messages,$Tools,[scriptblock]$OnDelta=$null,[scriptblock]$OnReasoning=$null,$Options=$null,[Threading.CancellationToken]$CancellationToken=[Threading.CancellationToken]::None)
+    if($null -eq $Options){$Options=@{}}
+    $meter=-not(Get-OcValue -Object $Options -Path 'SkipProductBudget' -Default $false)
+    if($meter){Enter-OcProductBudget -Kind 'request'}
+    $result=$null
+    switch($Provider.type){
+        'anthropic'{$result=Invoke-OcAnthropicChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken}
+        'databricks'{
+            $token=Get-OcDatabricksToken -Provider $Provider
+            try{$result=Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken}
+            catch{if($_.Exception.Data['StatusCode'] -eq 401){$token=Get-OcDatabricksToken -Provider $Provider -ForceRefresh;$result=Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken}else{throw}}
         }
-        'databricks' {
-            $token = Get-OcDatabricksToken -Provider $Provider
-            try {
-                return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
-                    -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken
-            }
-            catch {
-                if ($_.Exception.Data['StatusCode'] -eq 401) {
-                    $token = Get-OcDatabricksToken -Provider $Provider -ForceRefresh
-                    return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
-                        -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -ApiKey $token -CancellationToken $CancellationToken
-                }
-                throw
-            }
-        }
-        default {
-            return Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools `
-                -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken
-        }
+        default{$result=Invoke-OcOpenAiChat -Provider $Provider -Model $Model -Messages $Messages -Tools $Tools -OnDelta $OnDelta -OnReasoning $OnReasoning -Options $Options -CancellationToken $CancellationToken}
     }
+    if($meter){Add-OcProductUsage -Usage $result.usage -ProviderType ([string]$Provider.type)}
+    return $result
 }
 
 function ConvertTo-OcOpenAiMessages {

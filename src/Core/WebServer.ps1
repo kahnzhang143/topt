@@ -749,6 +749,19 @@ function Invoke-OcWebCommand {
         return @{ ok = $false; kind = 'error'; error = ('This session is read-only (-ReadOnly), so it cannot run /' + $command + '.') }
     }
 
+    if ($command -in @('why','propose','proposals','apply','verify','deliver','checkpoint','budget','preset','compat','index','finddoc','knowledge')) {
+        try {
+            $result = Invoke-OcProductCommand -Name $command -Arguments $Arguments -ReadOnly ([bool]$State.ReadOnly) -BudgetLedger $State.ProductBudget
+            if ($command -eq 'knowledge') { $State.AgentName = 'topt-docs' }
+            if ($command -eq 'budget' -and $Arguments) { $State.ProductBudget = Get-OcProductBudgetLedger }
+            if ($command -eq 'deliver') {
+                $md = '### Work handoff' + "`n`n" + '[Download Markdown](/api/product/download?id=' + $result.id + '&format=md) | [Download JSON](/api/product/download?id=' + $result.id + '&format=json)' + "`n`n" + (Format-OcProductReport -Report $result)
+                return @{ ok=$true; kind='product'; markdown=$md; data=$result }
+            }
+            return @{ ok = $true; kind = 'product'; markdown = (Format-OcProductReport -Report $result); data = $result }
+        } catch { return @{ ok = $false; kind = 'error'; error = $_.Exception.Message } }
+    }
+
     switch ($command) {
         'diff' {
             $relative = @()
@@ -1330,6 +1343,8 @@ function Start-OcWebTurn {
                 # mcp__ tool, and plugin hooks and tools were missing in this runspace.
                 Initialize-OcHostTools -WithMcp
                 $State.McpProcessIds = @(Get-OcMcpProcessIds)
+                Initialize-OcProductBudget -Session (Get-OcSession)
+                $State.ProductBudget = Get-OcProductBudgetLedger
                 Set-OcContextSink -Sink ({ param($snapshot) $State.ContextSnapshot = $snapshot }.GetNewClosure())
 
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
@@ -1476,6 +1491,22 @@ function Invoke-OcWebRequest {
         return
     }
 
+    if ($method -eq 'GET' -and $path -eq '/api/product/download') {
+        try {
+            $id = [string]$request.QueryString['id']
+            $format = [string]$request.QueryString['format']
+            if ($format -notin @('json','md')) { throw 'Only JSON/Markdown downloads are supported.' }
+            [void](Read-OcProductObject -Kind 'deliveries' -Id $id)
+            $file = Get-OcProductFile -Kind 'deliveries' -Id $id
+            if ($format -eq 'md') { $file = [IO.Path]::ChangeExtension($file,'.md') }
+            if (-not (Test-OcPathWithin -Path $file -Root (Get-OcDataDir))) { throw 'Artifact escaped its data root.' }
+            if ((Get-Item -LiteralPath $file).Length -gt 8MB) { throw 'Artifact is too large.' }
+            $Context.Response.Headers['Content-Disposition'] = 'attachment; filename="topt-' + $id + '.' + $format + '"'
+            Send-OcWebResponse -Context $Context -StatusCode 200 -ContentType 'application/octet-stream' -Body ([IO.File]::ReadAllBytes($file))
+        } catch { Send-OcWebJson -Context $Context -StatusCode 400 -Object @{error='Artifact unavailable or not allowed.'} }
+        return
+    }
+
     if ($method -eq 'GET' -and $path -eq '/api/commands') {
         Send-OcWebJson -Context $Context -Object @{ commands = @(Get-OcWebCommands); tools = @(Get-OcToolNames) }
         return
@@ -1491,7 +1522,8 @@ function Invoke-OcWebRequest {
         }
         # Commands that change the session (compact/undo) pass through the same coordinator
         # as the session endpoints: they must not run under a running turn.
-        $mutating = (([string]$name).Trim().TrimStart('/').ToLowerInvariant() -in @('compact', 'undo'))
+        $mutating = (([string]$name).Trim().TrimStart('/').ToLowerInvariant() -in @('compact', 'undo', 'propose', 'apply', 'verify', 'deliver', 'checkpoint', 'budget', 'preset', 'index', 'knowledge'))
+        if (([string]$name).Trim().TrimStart('/').ToLowerInvariant() -eq 'budget' -and [string]::IsNullOrWhiteSpace($arguments)) { $mutating = $false }
         if ($mutating) {
             $version = -1
             if ($null -ne $body.version) { $version = [int]$body.version }

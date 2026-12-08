@@ -361,6 +361,9 @@ function Invoke-OcToolCore {
     )
 
     $tool = Get-OcTool -Name $Name
+    try { Enter-OcProductBudget -Kind 'tool' }
+    catch { [void](Set-OcLastToolStatus -ErrorCode 'BUDGET_EXCEEDED' -Ok $false); return $_.Exception.Message }
+
     if ($null -eq $tool) {
         [void](Set-OcLastToolStatus -ErrorCode 'ARGUMENT_ERROR' -Ok $false)
         return "Unknown tool: $Name"
@@ -806,6 +809,21 @@ function Register-OcBuiltinTools {
         }
         required = @('questions')
     } -Handler { param($a) Invoke-OcQuestionTool -Arguments $a }
+    Register-OcTool -Name 'verify' -Description 'Run bounded native syntax checks on project PowerShell/JSON/XML files. Does not execute project code. Returns passed/failed/skipped; validation failures are marked explicitly.' -Permission 'read' -PathResource $true -Parameters @{
+        type = 'object'; properties = @{ path = @{ type = 'string' } }
+    } -Handler {
+        param($a)
+        $report = Invoke-OcProjectVerification -Path $(if($a.path){[string]$a.path}else{'.'})
+        if ($report.failed -gt 0) { [void](Set-OcLastToolStatus -ErrorCode 'VALIDATION_FAILED' -Ok $false) }
+        return (ConvertTo-OcJson -InputObject $report -Pretty)
+    }
+    Register-OcTool -Name 'finddoc' -Description 'Search an explicitly built local text index. Returns authorized unchanged file chunks with line ranges and hashes. No network. Tell the user to run /index if the index is missing.' -Permission 'read' -Resource { param($a) 'local-document-index' } -Parameters @{
+        type = 'object'; properties = @{ query = @{ type = 'string' }; limit = @{ type = 'integer' } }; required = @('query')
+    } -Handler { param($a) ConvertTo-OcJson -InputObject (Search-OcDocumentIndex -Query ([string]$a.query) -Limit $(if($a.limit){[int]$a.limit}else{8})) -Pretty }
+    Register-OcTool -Name 'propose' -Description 'Propose 1-20 complete file replacements without writing workspace files. Returns a reviewable ID; only the user can run /apply. Files must be readable, non-sensitive and inside this workspace.' -Permission 'propose' -Resource { param($a) 'file-proposal' } -Parameters @{
+        type = 'object'; properties = @{ title = @{ type = 'string' }; edits = @{ type = 'array'; items = @{ type = 'object'; properties = @{ path = @{ type = 'string' }; content = @{ type = 'string' } }; required = @('path','content') } } }; required = @('edits')
+    } -Handler { param($a) Format-OcProductReport -Report (New-OcFileProposal -Edits $a.edits -Title ([string]$a.title)) }
+
 }
 
 function Get-OcProjectFiles {
@@ -920,7 +938,7 @@ function Invoke-OcWriteTool {
 
     # Snapshot before the existence check: a file that does not exist yet still needs a
     # snapshot, so /undo can remove it again.
-    Add-OcSnapshot -Path $path -Tool 'write' | Out-Null
+    $productSnapshot = Add-OcSnapshot -Path $path -Tool 'write'
 
     if (Test-Path -LiteralPath $path) {
         $info = Read-OcTextFile -Path $path
@@ -935,6 +953,7 @@ function Invoke-OcWriteTool {
     # Atomic: the target is replaced through a temporary neighbour, so a failure (or a
     # killed process) can never leave a half written file behind.
     Write-OcTextFileAtomic -Path $path -Text $content -Encoding $encoding -HasBom $hasBom
+    Complete-OcProductSnapshot -Path $path -Snapshot $productSnapshot
     $relative = Format-OcPath -Path $path -Root $projectRoot
     $lineCount = @($content -split "`r?`n").Count
     $result = "Wrote $relative ($($content.Length) chars, $lineCount lines)."
@@ -983,9 +1002,10 @@ function Invoke-OcEditTool {
         $updated = $updatedNormalized
     }
 
-    Add-OcSnapshot -Path $path -Tool 'edit' | Out-Null
+    $productSnapshot = Add-OcSnapshot -Path $path -Tool 'edit'
     # Atomic, like write: an edit must not truncate the file it is editing.
     Write-OcTextFileAtomic -Path $path -Text $updated -Encoding $info.Encoding -HasBom $info.HasBom
+    Complete-OcProductSnapshot -Path $path -Snapshot $productSnapshot
 
     $diff = @(Get-OcLineDiff -OldText $original -NewText $updated -MaxLines 120)
     $lines = @()
@@ -2270,8 +2290,9 @@ function Invoke-OcPatchTool {
             # (a truncated file), the rollback has to restore this file too. Leaving it
             # out restored the earlier files and left the current one damaged.
             $written += $state
-            Add-OcSnapshot -Path $path -Tool 'patch' | Out-Null
+            $productSnapshot = Add-OcSnapshot -Path $path -Tool 'patch'
             Write-OcTextFileAtomic -Path $path -Text $updated -Encoding $state.Info.Encoding -HasBom $state.Info.HasBom
+            Complete-OcProductSnapshot -Path $path -Snapshot $productSnapshot
         }
     }
     catch {
@@ -2370,7 +2391,7 @@ function Invoke-OcParallelTasks {
         foreach ($item in $planned) {
             $powerShell = [powershell]::Create()
             [void]$powerShell.AddScript({
-                    param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
+                    param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath, $ProductBudget)
                     # A worker returns a *structured* result. Returning only text lost the
                     # outcome: a subagent that failed inside the worker runspace was
                     # reported as a successful batch by the parent.
@@ -2386,6 +2407,7 @@ function Invoke-OcParallelTasks {
                         # ones silently loses the plugin gate (a plugin that blocks read was
                         # bypassed by parallel tasks).
                         Initialize-OcHostTools
+                        Set-OcProductBudgetLedger -Ledger $ProductBudget
                         $answer = [string](Invoke-OcSubagent -Description $Description -Prompt $PromptText -AgentName $AgentName)
                         $status = Get-OcLastToolStatus
                         $outcome.text = $answer
@@ -2409,6 +2431,7 @@ function Invoke-OcParallelTasks {
             [void]$powerShell.AddArgument($autoYes)
             [void]$powerShell.AddArgument($nonInteractive)
             [void]$powerShell.AddArgument($configPath)
+            [void]$powerShell.AddArgument((Get-OcProductBudgetLedger))
 
             $handle = $powerShell.BeginInvoke()
             $jobs += @{

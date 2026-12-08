@@ -9,6 +9,7 @@ import { createComposer } from "./composer.js";
 import { createSettings } from "./settings.js";
 import { createPalette, createDispatcher, loadCommands, getCommands, createCommandBar } from "./commands.js";
 import { toast, toastError } from "./toast.js";
+import { normalizeGlass, resolveGlass, readGlassEnvironment } from "./glass.js";
 
 const $ = function (id) { return document.getElementById(id); };
 
@@ -57,6 +58,8 @@ const els = {
   settingLanguage: $("setting-language"),
   settingTheme: $("setting-theme"),
   settingAccent: $("setting-accent"),
+  settingGlass: $("setting-glass"),
+  glassEffective: $("glass-effective"),
   settingMode: $("setting-mode"),
   advancedForm: $("advanced-form"),
   advancedSave: $("advanced-save"),
@@ -135,9 +138,31 @@ function applyAccent(accent) {
   try { localStorage.setItem("topt-accent", next); } catch { /* ignore */ }
 }
 
+let glassPreference = 'auto';
+function renderGlass() {
+  const effective = resolveGlass(glassPreference, readGlassEnvironment());
+  document.documentElement.setAttribute('data-glass', effective);
+  if (els.settingGlass) els.settingGlass.value = glassPreference;
+  if (els.glassEffective) els.glassEffective.textContent = t('glass.effective') + ' ' + t('glass.' + effective);
+}
+function applyGlass(value) {
+  glassPreference = normalizeGlass(value);
+  try { localStorage.setItem('topt-glass', glassPreference); } catch { /* local preference only */ }
+  renderGlass();
+}
+try { glassPreference = normalizeGlass(localStorage.getItem('topt-glass')); } catch { /* default auto */ }
+renderGlass();
+if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', renderGlass);
+for (const query of ['(prefers-reduced-transparency: reduce)', '(prefers-contrast: more)', '(forced-colors: active)']) {
+  const media = window.matchMedia(query);
+  if (media.addEventListener) media.addEventListener('change', renderGlass);
+  else if (media.addListener) media.addListener(renderGlass);
+}
+
 function setLanguage(lang) {
   setLang(lang);
   applyI18n(document);
+  renderGlass();
   // Re-render so translated labels embedded in the transcript follow the switch.
   loadCurrentSession();
 }
@@ -246,6 +271,7 @@ const services = {
   clearView: function () { transcript.clear(); },
   applyTheme: applyTheme,
   applyAccent: applyAccent,
+  applyGlass: applyGlass,
   resolveTheme: function (preference) { return resolveTheme(preference); },
   setLanguage: function (lang) { setLanguage(lang); },
   refreshState: function () { return refreshState(); },
@@ -261,6 +287,7 @@ const settings = createSettings({
   languageSelect: els.settingLanguage,
   themeSelect: els.settingTheme,
   accentSelect: els.settingAccent,
+  glassSelect: els.settingGlass,
   modeLabel: els.settingMode,
   advancedForm: els.advancedForm,
   advancedSave: els.advancedSave,
@@ -301,7 +328,10 @@ function commandBarItems() {
       subtitle: command.description || "",
       kind: t("cmd.kind.command"),
       icon: "terminal",
-      run: function () { dispatch(command.name); }
+      run: function () {
+        if (['/why','/propose','/apply','/preset','/compat','/finddoc'].includes(command.name)) { composer.setValue(command.name + ' '); composer.focus(); }
+        else { dispatch(command.name); }
+      }
     });
   });
 

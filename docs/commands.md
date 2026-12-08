@@ -55,3 +55,7 @@ CLI 交互命令与输入技巧。
 - `/context` — last-request metadata or a pre-request path inventory, not a body dump.
 
 Standalone CLI: `-Doctor [-Json]` or `-DoctorOnline`. [Details](first-batch.md).
+
+## Product workflows
+
+See [product workflows](product-workflows.md) for /why, /propose, /apply, /verify, /deliver, /checkpoint, /budget, /preset, /compat, /index, /finddoc and /knowledge. Destructive operators require user invocation and retain current policy/ReadOnly. See [material modes](liquid-glass.md) for browser-local low-load appearance.

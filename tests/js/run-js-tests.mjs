@@ -749,4 +749,20 @@ for (const command of ['/doctor', '/context']) {
 
 console.log('Final tests: ' + tests + ' Failed: ' + failures);
 console.log("JS tests: " + tests + "  Failed: " + failures);
+
+const productGlass = await import(pathToFileURL(path.join(webDir, 'glass.js')));
+test('glass auto uses static lightweight surfaces when browser or device is constrained', () => {
+  assertEqual('lite', productGlass.resolveGlass('auto', {backdrop: false}));
+  assertEqual('lite', productGlass.resolveGlass('balanced', {backdrop: true, memory: 4, cores: 8}));
+  assertEqual('lite', productGlass.resolveGlass('auto', {backdrop: true, saveData: true}));
+  assertEqual('off', productGlass.resolveGlass('balanced', {backdrop: true, forcedColors: true}));
+  assertEqual('balanced', productGlass.resolveGlass('auto', {backdrop: true, memory: 8, cores: 8}));
+});
+test('glass preferences normalize and never require network or animation', () => {
+  assertEqual('auto', productGlass.normalizeGlass('unknown'));
+  assertEqual('lite', productGlass.resolveGlass('lite', {backdrop: true, cores: 32}));
+  assertEqual('off', productGlass.resolveGlass('off', {backdrop: true}));
+});
+
+console.log('Final JS tests: '+tests+' Failed: '+failures);
 process.exit(failures === 0 ? 0 : 1);

@@ -148,7 +148,7 @@ function Get-OcDoctorReport {
                 $probeModel.reasoning = $false
                 $probeModel.reasoningEfforts = @()
                 try {
-                    $response = Invoke-OcChat -Provider $probeProvider -Model $probeModel -Messages @(@{ role = 'user'; content = 'Reply briefly with OK.' }) -Tools @() -Options @{ MaxTokens = 32; ReasoningEffort = 'none'; RequestTimeout = 15; ChunkTimeout = 15 }
+                    $response = Invoke-OcChat -Provider $probeProvider -Model $probeModel -Messages @(@{ role = 'user'; content = 'Reply briefly with OK.' }) -Tools @() -Options @{ SkipProductBudget = $true; MaxTokens = 32; ReasoningEffort = 'none'; RequestTimeout = 15; ChunkTimeout = 15 }
                     & $add 'connection' 'ok' 'Explicit online probe completed. It sent no project files, history, skills or memories. It may incur provider charges.'
                 }
                 catch {

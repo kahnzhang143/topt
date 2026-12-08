@@ -12,6 +12,7 @@ export function createSettings(options) {
   const languageSelect = options.languageSelect;
   const themeSelect = options.themeSelect;
   const accentSelect = options.accentSelect;
+  const glassSelect = options.glassSelect;
   const modeLabel = options.modeLabel;
   const advancedForm = options.advancedForm;
   const advancedSave = options.advancedSave;
@@ -166,6 +167,7 @@ export function createSettings(options) {
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
     if (accentSelect) { services.applyAccent(accentSelect.value); }
+    if (glassSelect && services.applyGlass) { services.applyGlass(glassSelect.value); }
     // The server only knows dark/light, so "follow the system" is sent as the colour it
     // currently resolves to (that keeps the CLI in step with what is on screen), while the
     // page keeps following the OS locally.

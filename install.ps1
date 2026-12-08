@@ -22,6 +22,8 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'topt'),
     [switch]$AddToPath,
     [switch]$Uninstall,
+    [switch]$KeepBackup,
+    [switch]$PassThru,
     # Overrides the safety checks around recursive removal. Only use it when the
     # directory really is a topt install you want gone.
     [switch]$Force
@@ -238,7 +240,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
     }
     elseif ($publish.backupPath -and (Test-Path -LiteralPath $publish.backupPath)) {
         $keepReason = Get-InstallBackupKeepReason -Directory $publish.backupPath
-        if ($keepReason) {
+        if ($KeepBackup -or $keepReason) {
             Write-InstallNote ('Kept the previous install at ' + $publish.backupPath + ': ' + $keepReason)
         }
         else {
@@ -272,6 +274,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershe
             Write-InstallOk ('Removed legacy install ' + $legacyInstallDir)
         }
     }
+    if ($PassThru) { Write-Output @{ installPath = $installFull; backupPath = $publish.backupPath } }
+
 }
 finally {
     if (Test-Path -LiteralPath $stagingDir) {

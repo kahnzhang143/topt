@@ -439,6 +439,7 @@ function Invoke-OcAgentTurn {
     try {
         $config = Get-OcConfig
         $session = Get-OcSession
+        Initialize-OcProductBudget -Session $session
         $model = Get-OcCurrentModel -AgentName $script:CurrentAgent
 
         $processedText = Invoke-OcPluginUserMessage -Text $Text
@@ -1114,7 +1115,7 @@ function Get-OcParallelToolResults {
         foreach ($item in $items) {
             $powerShell = [powershell]::Create()
             [void]$powerShell.AddScript({
-                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive, $ConfigPath)
+                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive, $ConfigPath, $ProductBudget)
                     Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                     # The parent's -Config file is carried over: re-discovering the
                     # configuration would drop a gateway or policy file that is not in
@@ -1126,8 +1127,9 @@ function Get-OcParallelToolResults {
                     Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
                     $script:CurrentAgent = $AgentName
                     Initialize-OcHostTools
+                    Set-OcProductBudgetLedger -Ledger $ProductBudget
                     return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
-                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath)
+                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath).AddArgument((Get-OcProductBudgetLedger))
             $handle = $powerShell.BeginInvoke()
             $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
         }

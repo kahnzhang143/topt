@@ -1,0 +1,23 @@
+{
+  "model": "company/coding",
+  "providers": {
+    "company": {
+      "type": "openai",
+      "baseURL": "https://gateway.example.invalid/v1",
+      "apiKeyEnv": [
+        "COMPANY_MODEL_API_KEY"
+      ],
+      "models": {
+        "coding": {
+          "name": "Coding model",
+          "context": 32768,
+          "output": 4096
+        }
+      }
+    }
+  },
+  "ui": {
+    "language": "zh",
+    "theme": "dark"
+  }
+}
