@@ -158,15 +158,11 @@ export function createSettings(options) {
     // They are also only sent when they differ from what the server last reported, so saving a
     // theme change does not churn the session.
     const model = modelSelect.value;
-    if (model && model !== savedGeneral.model) {
-      tasks.push(postSessionChange("/api/model", { model: model }, { retryOnConflict: true }));
-      savedGeneral.model = model;
-    }
     const agent = agentSelect.value;
-    if (agent && agent !== savedGeneral.agent) {
-      tasks.push(postSessionChange("/api/agent", { agent: agent }, { retryOnConflict: true }));
-      savedGeneral.agent = agent;
-    }
+    const changedModel = Boolean(model) && model !== savedGeneral.model;
+    const changedAgent = Boolean(agent) && agent !== savedGeneral.agent;
+    if (changedModel) { tasks.push(postSessionChange("/api/model", { model: model }, { retryOnConflict: true })); }
+    if (changedAgent) { tasks.push(postSessionChange("/api/agent", { agent: agent }, { retryOnConflict: true })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
     if (accentSelect) { services.applyAccent(accentSelect.value); }
@@ -176,6 +172,10 @@ export function createSettings(options) {
     try { await postJson("/api/theme", { theme: services.resolveTheme(themeSelect.value) }); } catch (err) { /* best effort */ }
     try {
       await Promise.all(tasks);
+      // Only recorded once the server confirmed it: remembering a value the request failed to
+      // apply would silently skip it on the next save.
+      if (changedModel) { savedGeneral.model = model; }
+      if (changedAgent) { savedGeneral.agent = agent; }
       services.setLanguage(languageSelect.value);
       services.refreshState();
       services.toast(t("setting.saved"), "success");
