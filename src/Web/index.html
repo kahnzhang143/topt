@@ -69,7 +69,7 @@
         </div>
       </header>
 
-      <div id="messages" class="messages" role="log" aria-live="polite">
+      <div id="messages" class="messages" role="log">
         <div class="empty" id="empty">
           <div class="empty-logo">topt</div>
           <p data-i18n="empty.title">用自然语言描述任务，开始对话</p>
@@ -207,6 +207,10 @@
   </div>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <!-- The transcript is no longer a live region: every streamed token would be announced.
+       Turn-level milestones go here instead. -->
+  <div class="sr-only" id="sr-live" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

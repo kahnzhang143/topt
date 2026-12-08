@@ -33,6 +33,18 @@ export function createSettings(options) {
 
   let lastFocus = null;
 
+  // The drawer lists come from the server, so they get placeholders while the request is in
+  // flight instead of an empty panel.
+  function skeletonList(listEl, rows) {
+    if (!listEl) { return; }
+    listEl.innerHTML = "";
+    for (let index = 0; index < (rows || 3); index++) {
+      const row = document.createElement("div");
+      row.className = "skeleton-row";
+      listEl.appendChild(row);
+    }
+  }
+
   function activateTab(name) {
     el.querySelectorAll(".tab").forEach(function (tab) {
       tab.classList.toggle("active", tab.getAttribute("data-tab") === name);
@@ -146,6 +158,7 @@ export function createSettings(options) {
   }
 
   function loadMemory(query) {
+    skeletonList(memoryList);
     const url = "/api/memory" + (query ? "?query=" + encodeURIComponent(query) : "");
     getJson(url).then(function (info) { renderMemory(info.items || []); }).catch(function () {});
   }
@@ -200,6 +213,7 @@ export function createSettings(options) {
   }
 
   function loadSkills() {
+    skeletonList(skillList);
     getJson("/api/skills").then(function (info) { renderSkills(info.items || []); }).catch(function () {});
   }
 
@@ -246,6 +260,7 @@ export function createSettings(options) {
   }
 
   function loadMcp() {
+    skeletonList(mcpList);
     getJson("/api/mcp").then(function (info) { renderMcp(info.items || []); }).catch(function () {});
   }
 

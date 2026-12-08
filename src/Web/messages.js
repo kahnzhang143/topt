@@ -106,8 +106,21 @@ export function createTranscript(options) {
     return container.scrollHeight - container.scrollTop - container.clientHeight < 200;
   }
 
-  function scrollToBottom() {
-    if (container) { container.scrollTop = container.scrollHeight; }
+  function scrollToBottom(smooth) {
+    if (!container) { return; }
+    // Only the explicit "back to bottom" is smooth: during streaming an animated scroll
+    // cannot keep up and would leave the view trailing the text.
+    if (smooth && container.scrollTo) {
+      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+      return;
+    }
+    container.scrollTop = container.scrollHeight;
+  }
+
+  // The caret marks the block the provider is still writing into; it is dropped as soon as
+  // the block is finished (a tool call, a reasoning block or the end of the turn).
+  function endStreamingText(block) {
+    if (block && block.el) { block.el.classList.remove("streaming"); }
   }
 
   function autoScroll(force) {
@@ -246,6 +259,7 @@ export function createTranscript(options) {
     head.className = "md-head";
     const tail = document.createElement("div");
     tail.className = "md-tail";
+    md.classList.add("streaming");
     md.appendChild(head);
     md.appendChild(tail);
     block.appendChild(md);
@@ -293,6 +307,7 @@ export function createTranscript(options) {
     const turn = ensureTurn();
     turn.toolRun = null;
     turn.lastToolCard = null;
+    endStreamingText(turn.textBlock);
     turn.textBlock = null;
     if (!turn.reason) {
       const details = document.createElement("details");
@@ -346,6 +361,7 @@ export function createTranscript(options) {
 
   function addTool(name, argsRaw, id) {
     const turn = ensureTurn();
+    endStreamingText(turn.textBlock);
     turn.textBlock = null;
     const card = buildToolCard(name, argsRaw);
     if (id) { card.el.setAttribute("data-id", id); }
@@ -627,6 +643,7 @@ export function createTranscript(options) {
     if (current) {
       const turn = current;
       if (usage) { turn.usage = usage; }
+      endStreamingText(turn.textBlock);
       if (turn.usage) { renderTurnFoot(turn, turn.usage); }
       if (turn.textBlock && !turn.textBlock.text.trim()) {
         turn.textBlock.el.innerHTML = '<span class="muted-note">' + escapeHtml(t("msg.emptyReply")) + "</span>";

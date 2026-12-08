@@ -38,6 +38,7 @@ const els = {
   usageChip: $("usage-chip"),
   usagePopover: $("usage-popover"),
   messages: $("messages"),
+  srLive: $("sr-live"),
   scrollBottom: $("scroll-bottom"),
   input: $("input"),
   send: $("send"),
@@ -357,6 +358,21 @@ function setBusy(busy) {
   state.busy = busy;
   composer.setBusy(busy);
   if (!busy) { setActivity(null); }
+}
+
+/* ---------------- live region ---------------- */
+
+// Announcements are turn-level on purpose: a screen reader that followed every streamed token
+// would be unintelligible, so only milestones reach it.
+let lastAnnouncement = "";
+
+function announce(text) {
+  if (!els.srLive) { return; }
+  // The region is already populated: re-writing the same string is a no-op for some
+  // readers, so alternate a trailing space to force a fresh announcement.
+  const next = text === lastAnnouncement ? text + " " : text;
+  lastAnnouncement = text;
+  els.srLive.textContent = next;
 }
 
 /* ---------------- usage chip + popover ---------------- */
@@ -712,6 +728,7 @@ function handleEvent(event) {
       break;
     case "error":
       transcript.showError(event.message);
+      announce(t("sr.turnFailed") + ": " + String(event.message || ""));
       break;
     case "notice":
       transcript.showNotice(String(event.markdown || ""), String(event.kind || "info"));
@@ -725,6 +742,7 @@ function handleEvent(event) {
       transcript.endTurn(state.lastUsage);
       setBusy(false);
       state.lastUsage = null;
+      announce(t("sr.turnDone"));
       refreshState();
       break;
     default:
@@ -777,7 +795,7 @@ els.settingsBtn.addEventListener("click", function () { settings.open("general")
 els.newSession.addEventListener("click", newSession);
 els.sessionSearch.addEventListener("input", function () { sidebar.setQuery(els.sessionSearch.value); });
 
-els.scrollBottom.addEventListener("click", function () { transcript.scrollToBottom(); });
+els.scrollBottom.addEventListener("click", function () { transcript.scrollToBottom(true); });
 els.messages.addEventListener("scroll", function () {
   els.scrollBottom.classList.toggle("hidden", transcript.isNearBottom());
 });
@@ -808,7 +826,20 @@ document.addEventListener("keydown", function (event) {
 
 /* ---------------- boot ---------------- */
 
+// The first /api/state can take a moment; placeholder rows make the wait read as loading
+// instead of "there are no sessions".
+function showSessionSkeleton() {
+  if (!els.sessionList) { return; }
+  els.sessionList.innerHTML = "";
+  for (let index = 0; index < 3; index++) {
+    const row = document.createElement("div");
+    row.className = "skeleton-row";
+    els.sessionList.appendChild(row);
+  }
+}
+
 restoreSidebar();
+showSessionSkeleton();
 applyI18n(document);
 loadCommands().then(function () { /* palette reads the refreshed list */ });
 // postSessionChange retries a rejected session change (409) once, after reloading the view

@@ -65,6 +65,23 @@ export function createSidebar(options) {
     }, 3000);
   }
 
+  // Roving focus in the session list: the rows already are buttons, so the arrow keys should
+  // move between them like a listbox instead of tabbing through every session.
+  listEl.addEventListener("keydown", function (event) {
+    const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
+    if (keys.indexOf(event.key) < 0) { return; }
+    const buttons = Array.prototype.slice.call(listEl.querySelectorAll(".session-open"));
+    if (!buttons.length) { return; }
+    const at = buttons.indexOf(document.activeElement);
+    let next = at;
+    if (event.key === "ArrowDown") { next = at < 0 ? 0 : Math.min(buttons.length - 1, at + 1); }
+    else if (event.key === "ArrowUp") { next = at < 0 ? buttons.length - 1 : Math.max(0, at - 1); }
+    else if (event.key === "Home") { next = 0; }
+    else { next = buttons.length - 1; }
+    event.preventDefault();
+    buttons[next].focus();
+  });
+
   function render() {
     listEl.innerHTML = "";
     const visible = filtered();
