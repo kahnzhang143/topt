@@ -19,6 +19,28 @@ function formatMs(ms) {
   return (value / 1000).toFixed(1) + " s";
 }
 
+// Cache hit rate of one response. Providers disagree on what "input" means: OpenAI-compatible
+// ones count the cached prefix *inside* the prompt tokens, while Anthropic reports the uncached
+// input separately from the cache read/write. The server resolves that and sends promptTokens;
+// the input+cacheRead fallback only keeps sessions written before that field working.
+export function cacheHitPercent(usage) {
+  if (!usage) { return null; }
+  const read = Number(usage.cacheRead || 0);
+  if (!(read > 0)) { return null; }
+  const prompt = Number(usage.promptTokens || 0);
+  const total = prompt > 0 ? prompt : Number(usage.input || 0) + read;
+  if (!(total > 0)) { return null; }
+  return Math.min(100, Math.round((read / total) * 100));
+}
+
+export function formatDuration(seconds) {
+  const value = Number(seconds) || 0;
+  if (value <= 0) { return ""; }
+  if (value < 60) { return value.toFixed(1) + "s"; }
+  const minutes = Math.floor(value / 60);
+  return minutes + "m" + Math.round(value - minutes * 60) + "s";
+}
+
 function parseArgs(raw) {
   if (raw === null || raw === undefined || raw === "") { return null; }
   if (typeof raw === "object") { return raw; }
@@ -148,6 +170,7 @@ export function createTranscript(options) {
   let pageSize = PAGE_SIZE;
   let historyTurns = [];
   let historyUsage = null;
+  let historyMeta = {};
   // Absolute index of the first rendered turn, so a turn element can still say which turn it
   // is when only a window of the history is in the DOM (retry/edit rewind by that index).
   let renderedBaseIndex = 0;
@@ -682,22 +705,50 @@ export function createTranscript(options) {
   function renderTurnFoot(turn, usage) {
     if (!usage) { turn.foot.classList.add("hidden"); return; }
     const parts = [];
+    // The visible line stays short; everything else is in the tooltip, so the foot does not
+    // become a wall of numbers.
+    const detail = [];
+
     if (usage.model) { parts.push(escapeHtml(usage.model)); }
     if (usage.contextLimit) {
-      const percent = Math.min(100, Math.round((Number(usage.contextUsed || 0) / usage.contextLimit) * 100));
+      const used = Number(usage.contextUsed || 0);
+      const percent = Math.min(100, Math.round((used / usage.contextLimit) * 100));
       parts.push(escapeHtml(t("usage.context") + " " + percent + "%"));
+      detail.push(t("usage.context") + ": " + formatTokens(used) + " / " + formatTokens(usage.contextLimit));
     }
+    const seconds = formatDuration(usage.seconds);
+    if (seconds) { parts.push(escapeHtml(seconds)); }
     if (usage.input !== undefined || usage.output !== undefined) {
-      parts.push(escapeHtml("tok " + formatTokens(usage.input) + "/" + formatTokens(usage.output)));
+      parts.push(escapeHtml(t("usage.input") + " " + formatTokens(usage.input) + " " + t("usage.output") + " " + formatTokens(usage.output)));
     }
-    if (usage.cacheRead) {
-      parts.push(escapeHtml(t("usage.cache") + " " + formatTokens(usage.cacheRead)));
-    }
-    if (usage.seconds) {
-      parts.push(escapeHtml(Number(usage.seconds).toFixed(1) + "s"));
-    }
+    const hit = cacheHitPercent(usage);
+    if (hit !== null) { parts.push(escapeHtml(t("usage.cache") + " " + hit + "%")); }
+    if (usage.cacheRead) { detail.push(t("usage.cacheRead") + ": " + formatTokens(usage.cacheRead)); }
+    if (usage.cacheWrite) { detail.push(t("usage.cacheWrite") + ": " + formatTokens(usage.cacheWrite)); }
+    if (usage.promptTokens) { detail.push(t("usage.prompt") + ": " + formatTokens(usage.promptTokens)); }
+    if (usage.steps > 1) { detail.push(t("usage.steps") + ": " + usage.steps); }
+
     if (!parts.length) { turn.foot.classList.add("hidden"); return; }
     turn.foot.innerHTML = parts.join('<span class="sep">·</span>');
+    turn.foot.title = detail.join("  ·  ");
+    turn.foot.classList.remove("hidden");
+  }
+
+  // A turn saved before per-turn usage existed has none of its own; the session totals are
+  // then labelled as such instead of being presented as this turn's numbers.
+  function sessionUsageLine(turn, usage) {
+    if (!usage) { turn.foot.classList.add("hidden"); return; }
+    const parts = [];
+    const detail = [];
+    if (usage.model) { parts.push(escapeHtml(usage.model)); }
+    parts.push(escapeHtml(t("usage.session")));
+    parts.push(escapeHtml(formatTokens(usage.input) + " / " + formatTokens(usage.output)));
+    const hit = cacheHitPercent(usage);
+    if (hit !== null) { parts.push(escapeHtml(t("usage.cache") + " " + hit + "%")); }
+    if (usage.cacheRead) { detail.push(t("usage.cacheRead") + ": " + formatTokens(usage.cacheRead)); }
+    if (usage.cacheWrite) { detail.push(t("usage.cacheWrite") + ": " + formatTokens(usage.cacheWrite)); }
+    turn.foot.innerHTML = parts.join('<span class="sep">·</span>');
+    turn.foot.title = detail.join("  ·  ");
     turn.foot.classList.remove("hidden");
   }
 
@@ -715,7 +766,8 @@ export function createTranscript(options) {
       const turn = current;
       if (usage) { turn.usage = usage; }
       endStreamingText(turn.textBlock);
-      if (turn.usage) { renderTurnFoot(turn, turn.usage); }
+      if (turn.sessionTotals) { sessionUsageLine(turn, turn.usage); }
+      else if (turn.usage) { renderTurnFoot(turn, turn.usage); }
       if (turn.textBlock && !turn.textBlock.text.trim()) {
         turn.textBlock.el.innerHTML = '<span class="muted-note">' + escapeHtml(t("msg.emptyReply")) + "</span>";
       }
@@ -739,8 +791,9 @@ export function createTranscript(options) {
     autoScroll();
   }
 
-  function renderTurns(turns, usage) {
+  function renderTurns(turns, usage, meta) {
     const all = turns || [];
+    historyMeta = meta || {};
     if (!all.length) {
       container.innerHTML = "";
       emptyEl = null;
@@ -784,14 +837,14 @@ export function createTranscript(options) {
     renderedBaseIndex = start;
     if (start > 0) { container.appendChild(earlierButton(start)); }
     for (let index = start; index < historyTurns.length; index++) {
-      renderHistoryTurn(historyTurns[index], historyUsage);
+      renderHistoryTurn(historyTurns[index], index === historyTurns.length - 1);
     }
     if (previousTop > 0) {
       container.scrollTop = previousTop + (container.scrollHeight - previousHeight);
     }
   }
 
-  function renderHistoryTurn(turn, usage) {
+  function renderHistoryTurn(turn, isLast) {
     beginTurn(turn.user, turn.images);
     const live = current;
     (turn.blocks || []).forEach(function (block) {
@@ -815,7 +868,34 @@ export function createTranscript(options) {
       note.textContent = t("msg.stopped");
       live.body.insertBefore(note, live.meta);
     }
-    endTurn(usage);
+    if (turn.usage) {
+      endTurn(turn.usage);
+      return;
+    }
+    // No per-turn usage (a session written before it was recorded): only the last turn shows
+    // the session totals, labelled as session totals, instead of every turn repeating them.
+    if (isLast && historyUsage) {
+      live.sessionTotals = true;
+      endTurn(sessionUsageForFoot());
+      return;
+    }
+    endTurn(null);
+  }
+
+  // The session counters plus the model/window the server reported, so an older session can
+  // still show the cache hit rate and which model was in use.
+  function sessionUsageForFoot() {
+    const base = historyUsage || {};
+    return {
+      model: base.model || historyMeta.model || '',
+      input: base.input,
+      output: base.output,
+      cacheRead: base.cacheRead,
+      cacheWrite: base.cacheWrite,
+      promptTokens: base.promptTokens,
+      contextLimit: base.contextLimit || historyMeta.contextLimit || 0,
+      contextUsed: base.contextUsed || 0
+    };
   }
 
   return {

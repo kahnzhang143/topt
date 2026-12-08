@@ -449,10 +449,11 @@ function Get-OcWebState {
     $usage = $null
     if ($session) {
         $usage = @{
-            input      = [int]$session.usage.input
-            output     = [int]$session.usage.output
-            cacheRead  = [int]$session.usage.cacheRead
-            cacheWrite = [int]$session.usage.cacheWrite
+            input        = [int]$session.usage.input
+            output       = [int]$session.usage.output
+            cacheRead    = [int]$session.usage.cacheRead
+            cacheWrite   = [int]$session.usage.cacheWrite
+            promptTokens = [int]$session.usage.promptTokens
         }
         $sessionInfo = @{
             id        = [string]$session.id
@@ -549,6 +550,37 @@ function Get-OcWebTurns {
                 }
             }
             $current.cancelled = [bool]$message.cancelled
+            # A turn runs several steps (one response per tool batch), so the foot shows the
+            # turn's totals: the tokens add up, the model/context figures come from the last
+            # step, and steps counts how many responses it took.
+            if ($message.usage) {
+                $usage = $current.usage
+                if ($null -eq $usage) {
+                    $usage = @{
+                        model        = ''
+                        input        = 0
+                        output       = 0
+                        cacheRead    = 0
+                        cacheWrite   = 0
+                        promptTokens = 0
+                        contextUsed  = 0
+                        contextLimit = 0
+                        seconds      = 0.0
+                        steps        = 0
+                    }
+                }
+                $usage.input = [int]$usage.input + [int]$message.usage.input
+                $usage.output = [int]$usage.output + [int]$message.usage.output
+                $usage.cacheRead = [int]$usage.cacheRead + [int]$message.usage.cacheRead
+                $usage.cacheWrite = [int]$usage.cacheWrite + [int]$message.usage.cacheWrite
+                $usage.promptTokens = [int]$usage.promptTokens + [int]$message.usage.promptTokens
+                $usage.seconds = [Math]::Round([double]$usage.seconds + [double]$message.usage.seconds, 2)
+                $usage.steps = [int]$usage.steps + 1
+                if ($message.usage.model) { $usage.model = [string]$message.usage.model }
+                $usage.contextUsed = [int]$message.usage.contextUsed
+                $usage.contextLimit = [int]$message.usage.contextLimit
+                $current.usage = $usage
+            }
             continue
         }
 
@@ -1411,10 +1443,23 @@ function Invoke-OcWebRequest {
 
     if ($method -eq 'GET' -and $path -eq '/api/session/current') {
         $session = $script:Session
+        # model/contextLimit let a turn that predates per-turn usage (an older session) still
+        # show more than a bare token count.
+        $stateContextLimit = 0
+        $stateModel = ''
+        if ($session) { $stateModel = [string]$session.model }
+        try {
+            $resolved = Get-OcCurrentModel -AgentName $State.AgentName
+            if (-not $stateModel) { $stateModel = [string]$resolved.display }
+            $stateContextLimit = [int]$resolved.context
+        }
+        catch { }
         $payload = @{
-            ok    = $true
-            turns = @(Get-OcWebTurns -Session $session)
-            usage = $(if ($session) { @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite } } else { $null })
+            ok           = $true
+            turns        = @(Get-OcWebTurns -Session $session)
+            model        = $stateModel
+            contextLimit = $stateContextLimit
+            usage        = $(if ($session) { @{ input = [int]$session.usage.input; output = [int]$session.usage.output; cacheRead = [int]$session.usage.cacheRead; cacheWrite = [int]$session.usage.cacheWrite; promptTokens = [int]$session.usage.promptTokens } } else { $null })
         }
         Send-OcWebJson -Context $Context -Object $payload
         return

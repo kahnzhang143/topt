@@ -2214,6 +2214,54 @@ Run-Test 'reliability: an atomic write leaves the original intact when the targe
     Assert-Equal 'replacement' ([System.IO.File]::ReadAllText($file)) 'the write succeeds once the lock is released'
 }
 
+Run-Test 'web: a turn foot keeps its own usage, aggregated over the steps' {
+    # A reloaded transcript used to show only the session totals on every turn, because the
+    # per-turn usage was never stored. The assistant message now carries it, and a turn that
+    # took several steps (one response per tool batch) reports the sum.
+    $session = @{
+        id       = 'usage-turn-1'
+        messages = @(
+            @{ role = 'user'; content = 'do it'; display = 'do it'; at = '2026-01-01T00:00:00Z' },
+            @{ role = 'assistant'; content = ''; tool_calls = @(@{ id = 'c1'; function = @{ name = 'read'; arguments = '{}' } }); at = '2026-01-01T00:00:01Z'; usage = @{ model = 'mock/mock-text'; input = 120; output = 20; cacheRead = 80; cacheWrite = 10; promptTokens = 210; contextUsed = 400; contextLimit = 32000; seconds = 1.5 } },
+            @{ role = 'tool'; tool_call_id = 'c1'; name = 'read'; content = 'ok'; ok = $true },
+            @{ role = 'assistant'; content = 'done'; at = '2026-01-01T00:00:03Z'; usage = @{ model = 'mock/mock-text'; input = 300; output = 40; cacheRead = 200; cacheWrite = 0; promptTokens = 300; contextUsed = 900; contextLimit = 32000; seconds = 2.5 } }
+        )
+        usage    = @{ input = 420; output = 60; cacheRead = 280; cacheWrite = 10; promptTokens = 510 }
+    }
+
+    $turns = @(Get-OcWebTurns -Session $session)
+    Assert-Equal 1 $turns.Count 'one user message makes one turn'
+    $usage = $turns[0].usage
+    Assert-True ($null -ne $usage) 'the turn carries its own usage'
+    Assert-Equal 420 ([int]$usage.input) 'the steps add up'
+    Assert-Equal 60 ([int]$usage.output) 'the steps add up'
+    Assert-Equal 280 ([int]$usage.cacheRead) 'the steps add up'
+    Assert-Equal 10 ([int]$usage.cacheWrite) 'the steps add up'
+    Assert-Equal 510 ([int]$usage.promptTokens) 'the prompt total adds up'
+    Assert-Equal 2 ([int]$usage.steps) 'two responses were counted'
+    Assert-Equal 900 ([int]$usage.contextUsed) 'the last step wins for context'
+    Assert-Equal 32000 ([int]$usage.contextLimit) 'the last step wins for the window'
+    Assert-Equal 'mock/mock-text' ([string]$usage.model) 'the model is kept'
+    Assert-Equal 4 ([double]$usage.seconds) 'the step durations add up'
+}
+
+Run-Test 'session: the usage totals keep the provider-aware prompt count' {
+    # input is not the prompt size for every provider (Anthropic excludes the cached part),
+    # so the caller passes the resolved total and the session accumulates that.
+    $project = New-OcTestProject 'usage-prompt-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text' -Agent 'build'
+    Set-OcSession -Session $session -Path (Get-OcSessionPath -ProjectRoot $project -Id $session.id)
+    Add-OcSessionUsage -InputTokens 100 -OutputTokens 10 -CacheReadTokens 40 -CacheWriteTokens 5 -PromptTokens 145
+    Add-OcSessionUsage -InputTokens 50 -OutputTokens 5
+    $usage = (Get-OcSession).usage
+    Assert-Equal 150 ([int]$usage.input) 'input still adds up'
+    Assert-Equal 15 ([int]$usage.output) 'output still adds up'
+    Assert-Equal 40 ([int]$usage.cacheRead) 'cache read still adds up'
+    Assert-Equal 5 ([int]$usage.cacheWrite) 'cache write still adds up'
+    Assert-Equal 195 ([int]$usage.promptTokens) 'the explicit prompt total plus the fallback input'
+}
+
 Run-Test 'skill: discovery, frontmatter and load' {
     $project = New-OcTestProject 'skill-project'
     $skillDir = Join-Path $project '.opencode\skills\demo'
@@ -4872,6 +4920,19 @@ try {
         Assert-Equal 0 $process.ExitCode ("run failed: " + $errorText)
         Assert-Match 'MOCK_TOOL_OK' $text
         Assert-Match 'alpha beta' $text
+
+        # The turn's own usage is written with the assistant message, so a reloaded transcript
+        # can show that turn's model/context/tokens/cache instead of only the session total.
+        $sessions = @(Get-OcSessionList -ProjectRoot $project)
+        Assert-True ($sessions.Count -ge 1) 'the run saved a session'
+        $saved = Read-OcJsonFile -Path $sessions[0].path
+        $assistant = @($saved.messages | Where-Object { $_.role -eq 'assistant' -and $_.usage })
+        Assert-True ($assistant.Count -ge 1) 'an assistant message carries its own usage'
+        Assert-True ([int]$assistant[0].usage.input -gt 0) 'the prompt tokens were recorded'
+        Assert-True ([int]$assistant[0].usage.promptTokens -gt 0) 'the provider-aware prompt total was recorded'
+        Assert-True ([int]$assistant[0].usage.contextLimit -gt 0) 'the context window was recorded'
+        Assert-True ([int]$assistant[0].usage.contextUsed -gt 0) 'the context size was recorded'
+        Assert-True (([string]$assistant[0].usage.model).Length -gt 0) 'the model was recorded'
     }
 
     Run-Test 'agent: the model thinking is kept in the session and exported' {

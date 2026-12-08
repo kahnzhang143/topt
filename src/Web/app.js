@@ -3,7 +3,7 @@ import { hydrateIcons } from "./icons.js";
 import { t, setLang, getLang, applyI18n } from "./i18n.js";
 import { gateEvent, beginRequest, endRequest, adoptTurn, adoptCancelAnswer } from "./turngate.js";
 import { getJson, postJson, connectStream, postSessionChange, setSessionVersion, setStaleSessionHandler } from "./api.js";
-import { createTranscript } from "./messages.js";
+import { createTranscript, cacheHitPercent, formatDuration } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
 import { createComposer } from "./composer.js";
 import { createSettings } from "./settings.js";
@@ -453,20 +453,28 @@ function readUsageField(source, soft, hard) {
 function renderUsageChip(contextUsed, contextLimit, usage) {
   const info = usage || {};
   const used = Number(contextUsed || info.contextUsed || 0);
+  // The topbar popover is the *session* view, so the session counters win over the per-turn
+  // ones the live event also carries (each turn's own numbers are in its foot).
   usageInfo = {
     contextUsed: used,
     contextLimit: Number(contextLimit || 0),
+    model: info.model || (state.snapshot && state.snapshot.model) || "",
     input: readUsageField(info, "sessionInput", "input"),
     output: readUsageField(info, "sessionOutput", "output"),
-    cacheRead: readUsageField(info, "cacheRead", "cacheRead")
+    cacheRead: readUsageField(info, "sessionCacheRead", "cacheRead"),
+    cacheWrite: readUsageField(info, "sessionCacheWrite", "cacheWrite"),
+    promptTokens: readUsageField(info, "sessionPromptTokens", "promptTokens"),
+    seconds: info.seconds || null
   };
 
   let label = "";
-  if (usageInfo.contextLimit) {
+  // The context figure is only known once a turn has reported it. Before that, "0%" would be
+  // a claim we cannot back, so the chip falls back to the session counters instead.
+  if (usageInfo.contextLimit && used > 0) {
     const percent = Math.min(100, Math.round((used / usageInfo.contextLimit) * 100));
     label = t("usage.context") + " " + percent + "%";
   } else if (usageInfo.input !== null || usageInfo.output !== null) {
-    label = "tok " + formatCount(usageInfo.input) + "/" + formatCount(usageInfo.output);
+    label = t("usage.session") + " " + formatCount(usageInfo.input) + "/" + formatCount(usageInfo.output);
   }
 
   if (!label) {
@@ -505,13 +513,19 @@ function renderUsagePopover() {
   popover.appendChild(head);
 
   const rows = [];
+  if (usageInfo.model) { rows.push(usageRow(t("meta.model"), usageInfo.model)); }
   if (usageInfo.input !== null) { rows.push(usageRow(t("usage.input"), formatCount(usageInfo.input))); }
   if (usageInfo.output !== null) { rows.push(usageRow(t("usage.output"), formatCount(usageInfo.output))); }
-  if (usageInfo.cacheRead) { rows.push(usageRow(t("usage.cache"), formatCount(usageInfo.cacheRead))); }
-  if (usageInfo.contextLimit) {
+  const hit = cacheHitPercent(usageInfo);
+  if (hit !== null) { rows.push(usageRow(t("usage.cache"), hit + "%")); }
+  if (usageInfo.cacheRead) { rows.push(usageRow(t("usage.cacheRead"), formatCount(usageInfo.cacheRead))); }
+  if (usageInfo.cacheWrite) { rows.push(usageRow(t("usage.cacheWrite"), formatCount(usageInfo.cacheWrite))); }
+  if (usageInfo.promptTokens) { rows.push(usageRow(t("usage.prompt"), formatCount(usageInfo.promptTokens))); }
+  if (usageInfo.contextLimit && usageInfo.contextUsed > 0) {
     const percent = Math.min(100, Math.round((usageInfo.contextUsed / usageInfo.contextLimit) * 100));
     rows.push(usageRow(t("usage.context"), formatCount(usageInfo.contextUsed) + " / " + formatCount(usageInfo.contextLimit) + "  (" + percent + "%)"));
   }
+  if (usageInfo.seconds) { rows.push(usageRow(t("usage.elapsed"), formatDuration(usageInfo.seconds))); }
   if (!rows.length) {
     const empty = document.createElement("div");
     empty.className = "pv-empty";
@@ -594,11 +608,10 @@ async function refreshState() {
       transcript.addPermission(info.permission);
     }
     if (info.usage) {
-      renderUsageChip(info.usage.input, info.contextLimit, {
-        sessionInput: info.usage.input,
-        sessionOutput: info.usage.output,
+      renderUsageChip(state.lastUsage ? state.lastUsage.contextUsed : 0, info.contextLimit, Object.assign({}, info.usage, {
+        model: info.model,
         contextUsed: state.lastUsage ? state.lastUsage.contextUsed : 0
-      });
+      }));
     }
     settings.refreshAbout(info);
     return info;
@@ -614,7 +627,10 @@ async function loadCurrentSession() {
     // A history load that resolves after the user switched session or workspace must not
     // paint the new session with the old one's turns (the identity changed meanwhile).
     if (state.sessionIdentity && state.sessionIdentity !== identity) { return; }
-    transcript.renderTurns(payload.turns || [], payload.usage);
+    transcript.renderTurns(payload.turns || [], payload.usage, {
+      model: payload.model,
+      contextLimit: payload.contextLimit
+    });
     // renderTurns wipes the container, so a pending question *and* a pending permission
     // card have to be re-added here: the turn is blocked on one of them and the card used
     // to stay gone until another event (or the timeout) rebuilt it.

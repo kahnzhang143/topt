@@ -515,16 +515,21 @@ function Export-OcSessionMarkdown {
 }
 
 function Add-OcSessionUsage {
-    param([int]$InputTokens, [int]$OutputTokens, [int]$CacheReadTokens = 0, [int]$CacheWriteTokens = 0)
+    param([int]$InputTokens, [int]$OutputTokens, [int]$CacheReadTokens = 0, [int]$CacheWriteTokens = 0, [int]$PromptTokens = -1)
 
     $session = Get-OcSession
-    if (-not $session.usage) { $session.usage = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0 } }
+    if (-not $session.usage) { $session.usage = @{ input = 0; output = 0; cacheRead = 0; cacheWrite = 0; promptTokens = 0 } }
     if ($null -eq $session.usage.cacheRead) { $session.usage.cacheRead = 0 }
     if ($null -eq $session.usage.cacheWrite) { $session.usage.cacheWrite = 0 }
+    if ($null -eq $session.usage.promptTokens) { $session.usage.promptTokens = 0 }
     $session.usage.input = [int]$session.usage.input + [Math]::Max(0, $InputTokens)
     $session.usage.output = [int]$session.usage.output + [Math]::Max(0, $OutputTokens)
     $session.usage.cacheRead = [int]$session.usage.cacheRead + [Math]::Max(0, $CacheReadTokens)
     $session.usage.cacheWrite = [int]$session.usage.cacheWrite + [Math]::Max(0, $CacheWriteTokens)
+    # The true prompt size, which differs from `input` per provider family (see the caller).
+    # Callers that do not know it leave -1 and the input count is used.
+    $addPrompt = if ($PromptTokens -ge 0) { $PromptTokens } else { [Math]::Max(0, $InputTokens) }
+    $session.usage.promptTokens = [int]$session.usage.promptTokens + $addPrompt
 }
 
 function Add-OcSnapshot {

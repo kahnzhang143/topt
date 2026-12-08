@@ -529,6 +529,32 @@ test("diff: the side-by-side markup marks empty cells and drops the +/- prefix",
   assert(escaped.indexOf("<img") < 0, "markup in a diff line must be escaped");
 });
 
+/* ---------------- usage ---------------- */
+
+test("usage: the cache hit rate follows the provider's prompt accounting", () => {
+  // OpenAI-compatible: the cached prefix is already inside the prompt count.
+  assertEqual(50, messages.cacheHitPercent({ input: 2000, cacheRead: 1000, promptTokens: 2000 }));
+  // Anthropic: the uncached input is reported separately, so the prompt total is the sum.
+  assertEqual(25, messages.cacheHitPercent({ input: 1000, cacheRead: 1000, promptTokens: 4000 }));
+  // A session written before promptTokens existed falls back to input + cacheRead.
+  assertEqual(50, messages.cacheHitPercent({ input: 1000, cacheRead: 1000 }));
+});
+
+test("usage: a cache hit rate is only reported when there is something to report", () => {
+  assertEqual(null, messages.cacheHitPercent(null), "no usage, no percentage");
+  assertEqual(null, messages.cacheHitPercent({ input: 500 }), "no cache read, no percentage");
+  assertEqual(null, messages.cacheHitPercent({ input: 0, cacheRead: 0 }), "nothing read, nothing to divide");
+  assertEqual(100, messages.cacheHitPercent({ input: 0, cacheRead: 400, promptTokens: 400 }), "a fully cached prompt is 100%");
+  assertEqual(100, messages.cacheHitPercent({ input: 10, cacheRead: 990, promptTokens: 100 }), "never above 100%");
+});
+
+test("usage: a duration is only shown for a positive number of seconds", () => {
+  assertEqual("", messages.formatDuration(0), "no duration, no text");
+  assertEqual("", messages.formatDuration(null), "a missing duration is not 0.0s");
+  assertEqual("3.5s", messages.formatDuration(3.5), "seconds keep one decimal");
+  assertEqual("2m5s", messages.formatDuration(125), "a long turn reads as minutes");
+});
+
 /* ---------------- api (session version) ---------------- */
 let testAsync = async function (name, body) {
   tests++;

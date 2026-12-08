@@ -614,33 +614,60 @@ function Invoke-OcAgentTurn {
                 }
             }
 
+            # Per-turn usage: a reloaded transcript has to show that turn's own model, context,
+            # tokens and cache hit, not just the session total. promptTokens is resolved per
+            # provider family here, where the semantics are known (Anthropic reports the
+            # uncached input separately from the cache read/write; OpenAI-compatible providers
+            # already fold the cached part into the prompt count).
+            $promptTokens = [int]$response.usage.input
+            if ([string]$model.providerConfig.type -eq 'anthropic') {
+                $promptTokens = [int]$response.usage.input + [int]$response.usage.cacheRead + [int]$response.usage.cacheWrite
+            }
             $assistantMessage = @{
                 role       = 'assistant'
                 content    = $response.text
                 tool_calls = @($response.toolCalls)
                 at         = Get-OcNowIso
+                usage      = @{
+                    model        = $model.display
+                    input        = [int]$response.usage.input
+                    output       = [int]$response.usage.output
+                    cacheRead    = [int]$response.usage.cacheRead
+                    cacheWrite   = [int]$response.usage.cacheWrite
+                    promptTokens = $promptTokens
+                    contextUsed  = 0
+                    contextLimit = [int]$model.context
+                    seconds      = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+                }
             }
             # Keep the thinking with the message: the export is the only place where the
             # user can read it again (it is streamed, never stored by the provider).
             if ($response.reasoning) { $assistantMessage.reasoning = [string]$response.reasoning }
             $messages += $assistantMessage
+            # The same figure the live usage event reports, so live and reloaded agree.
+            $assistantMessage.usage.contextUsed = (Get-OcMessagesTokens -Messages $messages)
             Add-OcSessionMessage -Message $assistantMessage | Out-Null
             Add-OcSessionUsage -InputTokens ([int]$response.usage.input) -OutputTokens ([int]$response.usage.output) `
-                -CacheReadTokens ([int]$response.usage.cacheRead) -CacheWriteTokens ([int]$response.usage.cacheWrite)
+                -CacheReadTokens ([int]$response.usage.cacheRead) -CacheWriteTokens ([int]$response.usage.cacheWrite) `
+                -PromptTokens $promptTokens
             Save-OcSession
 
             if ($Json) {
                 Write-OcJsonEvent -Type 'usage' -Data @{
-                    model         = $model.display
-                    input         = [int]$response.usage.input
-                    output        = [int]$response.usage.output
-                    cacheRead     = [int]$response.usage.cacheRead
-                    cacheWrite    = [int]$response.usage.cacheWrite
-                    contextUsed   = (Get-OcMessagesTokens -Messages $messages)
-                    contextLimit  = [int]$model.context
-                    seconds       = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
-                    sessionInput  = [int]$session.usage.input
-                    sessionOutput = [int]$session.usage.output
+                    model              = $model.display
+                    input              = [int]$response.usage.input
+                    output             = [int]$response.usage.output
+                    cacheRead          = [int]$response.usage.cacheRead
+                    cacheWrite         = [int]$response.usage.cacheWrite
+                    promptTokens       = $promptTokens
+                    contextUsed        = (Get-OcMessagesTokens -Messages $messages)
+                    contextLimit       = [int]$model.context
+                    seconds            = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+                    sessionInput       = [int]$session.usage.input
+                    sessionOutput      = [int]$session.usage.output
+                    sessionCacheRead   = [int]$session.usage.cacheRead
+                    sessionCacheWrite  = [int]$session.usage.cacheWrite
+                    sessionPromptTokens = [int]$session.usage.promptTokens
                 }
             }
 

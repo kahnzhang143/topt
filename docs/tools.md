@@ -87,7 +87,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 输出 | `options.maxInstructionChars` | 20000 | 单个指令文件（如 AGENTS.md）字符上限，0 = 不限 |
 | 输出 | `options.undo` | true | 记录文件快照以支持 `/undo` |
 | 输出 | `options.autoLint` | true | 编辑后自动 lint / 语法检查 |
-| 界面 | `ui.showUsage` | true | 每轮显示模型 / 上下文 / token / 耗时 |
+| 界面 | `ui.showUsage` | true | 每轮显示模型 / 上下文 / token / 缓存命中率 / 耗时 |
 | 界面 | `ui.showThinking` | true | 实时打印思考过程 |
 | 界面 | `ui.banner` | true | 启动横幅 |
 | 搜索 | `search.provider` | duckduckgo | websearch 默认后端：duckduckgo / brave / bing / searxng |
