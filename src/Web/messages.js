@@ -91,6 +91,48 @@ function diffHtml(lines) {
   return parts.join("");
 }
 
+// Pair each run of removed lines with the added ones next to it, which is what you want when
+// a small edit is buried in a long file. Meta lines span the full width.
+function diffSplitRows(lines) {
+  const rows = [];
+  let dels = [];
+  let adds = [];
+  const flush = function () {
+    const count = Math.max(dels.length, adds.length);
+    for (let index = 0; index < count; index++) {
+      rows.push({ left: dels[index] || null, right: adds[index] || null });
+    }
+    dels = [];
+    adds = [];
+  };
+  lines.forEach(function (line) {
+    if (line.kind === "del") { dels.push(line); return; }
+    if (line.kind === "add") { adds.push(line); return; }
+    flush();
+    rows.push({ meta: line });
+  });
+  flush();
+  return rows;
+}
+
+function diffSplitHtml(lines) {
+  const parts = ['<div class="diff split">'];
+  diffSplitRows(lines).forEach(function (row) {
+    if (row.meta) {
+      parts.push('<div class="d-line d-meta"><span class="d-text">' + escapeHtml(row.meta.text) + "</span></div>");
+      return;
+    }
+    // The +/- already says which side a line is on, so it is not repeated inside the cell.
+    const cell = function (line, cls) {
+      const text = line ? String(line.text).replace(/^[+-]/, "") : "";
+      return '<span class="d-cell ' + cls + (line ? "" : " d-blank") + '"><span class="d-text">' + escapeHtml(text) + "</span></span>";
+    };
+    parts.push('<div class="d-line d-pair">' + cell(row.left, "d-del") + cell(row.right, "d-add") + "</div>");
+  });
+  parts.push("</div>");
+  return parts.join("");
+}
+
 export function createTranscript(options) {
   const container = options.container;
   const onRetry = options.onRetry || function () {};
@@ -554,11 +596,25 @@ export function createTranscript(options) {
       const title = document.createElement("span");
       title.textContent = t("tool.diff");
       head.appendChild(title);
+      // Unified by default, side by side on demand: a two-line change inside a long edit is
+      // much easier to read paired than as two far-apart hunks.
+      const diffHost = document.createElement("div");
+      let splitMode = false;
+      const renderDiff = function () { diffHost.innerHTML = splitMode ? diffSplitHtml(diffLines) : diffHtml(diffLines); };
+      const toggle = actionButton("split", t("tool.diffSplit"), function (button) {
+        splitMode = !splitMode;
+        const label = splitMode ? t("tool.diffUnified") : t("tool.diffSplit");
+        button.title = label;
+        button.setAttribute("aria-label", label);
+        button.classList.toggle("on", splitMode);
+        renderDiff();
+      });
+      head.appendChild(toggle);
+      toggle.classList.add("diff-toggle");
       head.appendChild(copyButton(function () { return diffLines.map(function (line) { return line.text; }).join("\n"); }));
       sec.appendChild(head);
-      const diffWrap = document.createElement("div");
-      diffWrap.innerHTML = diffHtml(diffLines);
-      sec.appendChild(diffWrap.firstChild);
+      renderDiff();
+      sec.appendChild(diffHost);
       card.body.appendChild(sec);
     }
 

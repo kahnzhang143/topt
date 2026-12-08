@@ -132,6 +132,112 @@ export function createPalette(element) {
   };
 }
 
+/* ---------------- command bar (Ctrl+K) ---------------- */
+
+// A modal palette with its own filter box: unlike the composer palette it has to search
+// things that are not typed into the message box (sessions, settings tabs, commands).
+export function createCommandBar(options) {
+  const el = options.el;
+  const input = options.input;
+  const listEl = options.listEl;
+
+  let items = [];
+  let visible = [];
+  let selected = 0;
+  let lastFocus = null;
+
+  function matches(item, needle) {
+    if (!needle) { return true; }
+    return (item.title + " " + (item.subtitle || "") + " " + (item.keywords || "")).toLowerCase().indexOf(needle) >= 0;
+  }
+
+  function rowFor(item, index) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "cmdbar-item" + (index === selected ? " selected" : "");
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", index === selected ? "true" : "false");
+    row.innerHTML = '<span class="palette-icon">' + iconMarkup(item.icon || "chevronRight", 15) + "</span>" +
+      '<span class="palette-main"><span class="palette-title"></span><span class="palette-sub"></span></span>' +
+      '<span class="cmdbar-kind"></span>';
+    row.querySelector(".palette-title").textContent = item.title;
+    row.querySelector(".palette-sub").textContent = item.subtitle || "";
+    row.querySelector(".cmdbar-kind").textContent = item.kind || "";
+    // mousedown, not click: the input would lose focus and the list would re-render first.
+    row.addEventListener("mousedown", function (event) {
+      event.preventDefault();
+      choose(item);
+    });
+    return row;
+  }
+
+  function render() {
+    listEl.innerHTML = "";
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "palette-empty";
+      empty.textContent = t("cmd.none");
+      listEl.appendChild(empty);
+      return;
+    }
+    visible.forEach(function (item, index) { listEl.appendChild(rowFor(item, index)); });
+  }
+
+  function filter(query) {
+    const needle = String(query || "").trim().toLowerCase();
+    visible = items.filter(function (item) { return matches(item, needle); });
+    selected = 0;
+    render();
+  }
+
+  function choose(item) {
+    close();
+    if (item && item.run) { item.run(); }
+  }
+
+  function open(buildItems) {
+    lastFocus = document.activeElement;
+    items = (buildItems && buildItems()) || [];
+    el.classList.remove("hidden");
+    input.value = "";
+    filter("");
+    input.focus();
+  }
+
+  function close() {
+    el.classList.add("hidden");
+    listEl.innerHTML = "";
+    if (lastFocus && lastFocus.focus) { lastFocus.focus(); }
+  }
+
+  function isOpen() { return !el.classList.contains("hidden"); }
+
+  input.addEventListener("input", function () { filter(input.value); });
+  input.addEventListener("keydown", function (event) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (visible.length) { selected = (selected + 1) % visible.length; render(); }
+    }
+    else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (visible.length) { selected = (selected - 1 + visible.length) % visible.length; render(); }
+    }
+    else if (event.key === "Enter") {
+      event.preventDefault();
+      if (visible.length) { choose(visible[selected]); }
+    }
+    else if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  });
+  el.addEventListener("click", function (event) {
+    if (event.target.closest("[data-close]")) { close(); }
+  });
+
+  return { open: open, close: close, isOpen: isOpen };
+}
+
 /* ---------------- dispatcher ---------------- */
 
 export function createDispatcher(services) {

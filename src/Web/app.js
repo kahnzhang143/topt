@@ -7,7 +7,7 @@ import { createTranscript } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
 import { createComposer } from "./composer.js";
 import { createSettings } from "./settings.js";
-import { createPalette, createDispatcher, loadCommands, getCommands } from "./commands.js";
+import { createPalette, createDispatcher, loadCommands, getCommands, createCommandBar } from "./commands.js";
 import { toast, toastError } from "./toast.js";
 
 const $ = function (id) { return document.getElementById(id); };
@@ -39,6 +39,9 @@ const els = {
   usagePopover: $("usage-popover"),
   messages: $("messages"),
   srLive: $("sr-live"),
+  cmdbar: $("cmdbar"),
+  cmdbarInput: $("cmdbar-input"),
+  cmdbarList: $("cmdbar-list"),
   scrollBottom: $("scroll-bottom"),
   input: $("input"),
   send: $("send"),
@@ -280,6 +283,57 @@ const settings = createSettings({
 });
 
 const dispatch = createDispatcher(services);
+
+/* ---------------- command bar (Ctrl+K) ---------------- */
+
+const commandBar = createCommandBar({ el: els.cmdbar, input: els.cmdbarInput, listEl: els.cmdbarList });
+
+const SETTINGS_TABS = ["general", "advanced", "memory", "skills", "mcp", "about"];
+
+// Commands, sessions and settings tabs in one search: the things a user reaches for
+// mid-session but would otherwise have to remember a slash command or open a drawer for.
+function commandBarItems() {
+  const items = [];
+
+  (getCommands() || []).forEach(function (command) {
+    items.push({
+      title: command.name,
+      subtitle: command.description || "",
+      kind: t("cmd.kind.command"),
+      icon: "terminal",
+      run: function () { dispatch(command.name); }
+    });
+  });
+
+  const snapshot = state.snapshot || {};
+  (snapshot.sessions || []).slice(0, 12).forEach(function (session) {
+    items.push({
+      title: session.title || session.id,
+      subtitle: session.id,
+      keywords: session.id,
+      kind: t("cmd.kind.session"),
+      icon: "file",
+      run: function () { openSession(session.id); }
+    });
+  });
+
+  SETTINGS_TABS.forEach(function (tab) {
+    items.push({
+      title: t("tab." + tab),
+      subtitle: t("action.settings"),
+      kind: t("cmd.kind.setting"),
+      icon: "settings",
+      run: function () { settings.open(tab); }
+    });
+  });
+
+  return items;
+}
+
+function toggleCommandBar() {
+  if (commandBar.isOpen()) { commandBar.close(); return; }
+  commandBar.open(commandBarItems);
+}
 
 const sidebar = createSidebar({
   listEl: els.sessionList,
@@ -807,7 +861,7 @@ document.addEventListener("keydown", function (event) {
   if (!meta) { return; }
   if (event.key === "k" || event.key === "K") {
     event.preventDefault();
-    composer.focus();
+    toggleCommandBar();
   } else if (event.key === "b" || event.key === "B") {
     event.preventDefault();
     toggleSidebar();

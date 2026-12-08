@@ -208,6 +208,17 @@
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
+  <div class="cmdbar hidden" id="cmdbar" role="dialog" aria-modal="true" aria-label="命令面板">
+    <div class="cmdbar-backdrop" data-close="1"></div>
+    <div class="cmdbar-panel">
+      <div class="cmdbar-search">
+        <span class="palette-icon" data-icon="search"></span>
+        <input id="cmdbar-input" class="cmdbar-input" type="text" autocomplete="off" spellcheck="false" data-i18n-ph="cmd.placeholder" role="combobox" aria-expanded="true" aria-controls="cmdbar-list">
+      </div>
+      <div class="cmdbar-list" id="cmdbar-list" role="listbox"></div>
+    </div>
+  </div>
+
   <!-- The transcript is no longer a live region: every streamed token would be announced.
        Turn-level milestones go here instead. -->
   <div class="sr-only" id="sr-live" role="status" aria-live="polite" aria-atomic="true"></div>
