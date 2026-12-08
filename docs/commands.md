@@ -48,3 +48,10 @@ CLI 交互命令与输入技巧。
 ---
 
 [← 返回 README](../README.md)
+
+## Diagnostics and context
+
+- `/doctor` — offline environment check; `/doctor online` explicitly calls the configured API and may be charged.
+- `/context` — last-request metadata or a pre-request path inventory, not a body dump.
+
+Standalone CLI: `-Doctor [-Json]` or `-DoctorOnline`. [Details](first-batch.md).

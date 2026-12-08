@@ -216,3 +216,8 @@ Select provider number/id:
 - 不支持 opencode 的 npm 插件包与 `package` 运行时
 - `providers.<id>.package` 仅用于推断协议类型
 - 仅实现 opencode.json 的一个实用子集，未知字段会被忽略
+
+
+## First-batch lightweight features
+
+Offline `-Doctor` / `/doctor`, metadata-only `/context`, and six bundled text skills. Explicit online probes may be charged. See [first-batch details](docs/first-batch.md).

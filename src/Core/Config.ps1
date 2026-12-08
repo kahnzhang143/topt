@@ -73,6 +73,7 @@ function Get-OcDefaultConfig {
         plugins     = @()
         skills      = @{
             paths = @()
+            builtinEnabled = $true
         }
         memory      = @{
             enabled    = $true

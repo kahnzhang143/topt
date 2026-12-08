@@ -860,6 +860,16 @@ function Invoke-OcWebCommand {
             }
             return @{ ok = $true; kind = 'todo'; markdown = ($md -join "`n"); data = @{ todos = $todos } }
         }
+        'doctor' {
+            if ($Arguments -and $Arguments -ne 'online') { return @{ ok = $false; error = 'Usage: /doctor [online]' } }
+            if ($Arguments -eq 'online' -and $State.Busy) { return @{ ok = $false; error = 'Finish the current turn before an online connection probe.' } }
+            $report = Get-OcDoctorReport -UseCurrent -Online:($Arguments -eq 'online')
+            return @{ ok = $true; kind = 'doctor'; markdown = (Format-OcDoctorReport -Report $report); data = $report }
+        }
+        'context' {
+            $report = Get-OcContextReport -Snapshot $State.ContextSnapshot
+            return @{ ok = $true; kind = 'context'; markdown = (Format-OcContextReport -Report $report); data = $report }
+        }
         'status' { return (Get-OcWebStatus -State $State) }
         'workspace' {
             # Split verb from argument instead of lowercasing the whole string: that
@@ -1320,6 +1330,7 @@ function Start-OcWebTurn {
                 # mcp__ tool, and plugin hooks and tools were missing in this runspace.
                 Initialize-OcHostTools -WithMcp
                 $State.McpProcessIds = @(Get-OcMcpProcessIds)
+                Set-OcContextSink -Sink ({ param($snapshot) $State.ContextSnapshot = $snapshot }.GetNewClosure())
 
                 [void](Invoke-OcAgentTurn -Text $Text -Quiet $true -Json $true -Attachments $Attachments)
             }
@@ -2206,6 +2217,7 @@ function Start-OcWebServer {
         BusyLock       = New-Object object
         # Bumped by every session change; a client that sends a stale version is refused.
         SessionVersion = 0
+        ContextSnapshot = $null
         PendingLock    = New-Object object
         SessionLock    = New-Object object
         Pending        = New-Object System.Collections.ArrayList

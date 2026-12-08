@@ -465,7 +465,8 @@ function Invoke-OcAgentTurn {
             Write-OcJsonEvent -Type 'user' -Data @{ text = $displayText; files = @($expanded.Files); images = $turnAttachments.Count }
         }
 
-        $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText
+        $contextSources = New-Object System.Collections.Generic.List[object]
+        $systemPrompt = Build-OcSystemPrompt -AgentName $script:CurrentAgent -UserQuery $wireText -ContextSources $contextSources
         $summaryMessages = @($session.messages | Where-Object {
                 $_.role -eq 'system' -and ([string]$_.content) -match '^<conversation_summary>'
             })
@@ -563,6 +564,7 @@ function Invoke-OcAgentTurn {
             try {
                 try {
                     if ($spinnerEnabled) { $waitSpinner = Start-OcSpinner -Label 'waiting for model' }
+                    Set-OcContextSnapshot -Messages $messages -Sources $contextSources -Tools $tools -Model $model -AgentName $script:CurrentAgent -Session $session
                     $response = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools $tools `
                         -OnDelta $onDelta -OnReasoning $onReasoning `
                         -Options @{

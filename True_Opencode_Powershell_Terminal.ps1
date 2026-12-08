@@ -31,6 +31,8 @@ param(
     [int]$MaxToolOutputLines = -1,
     [switch]$DebugLog,
     [switch]$NoColor,
+    [switch]$Doctor,
+    [switch]$DoctorOnline,
     [switch]$Version,
     [switch]$Help
 )
@@ -71,6 +73,8 @@ Options:
                         (default 50000, or options.maxToolOutput in config)
   -MaxToolOutputLines <n>  Tool output truncation in lines, 0 = unlimited
                         (default 2000, or options.maxToolOutputLines in config)
+  -Doctor               Offline environment check; no session or model request
+  -DoctorOnline         Explicit small API probe (may incur charges)
   -DebugLog             Write debug logs
   -NoColor              Disable ANSI colors
 
@@ -93,6 +97,14 @@ Config:
 }
 
 if (-not (Test-Path -LiteralPath $modulePath)) {
+    if (($Doctor -or $DoctorOnline) -and $Json) {
+        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; checks = @(@{ id = 'module'; status = 'error'; message = 'Module file is missing. Reinstall from a trusted release.' }) } | ConvertTo-Json -Depth 10
+        exit 1
+    }
+    if (($Doctor -or $DoctorOnline) -and $Json) {
+        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; readyForChat = $false; checks = @(@{ id = 'module'; status = 'error'; message = 'The topt module is missing. Verify the distribution.' }) } | ConvertTo-Json -Depth 10
+        exit 1
+    }
     Write-Host "error: module not found at $modulePath" -ForegroundColor Red
     exit 1
 }
@@ -101,9 +113,29 @@ try {
     Import-Module $modulePath -Force -ErrorAction Stop -WarningAction SilentlyContinue
 }
 catch {
+    if (($Doctor -or $DoctorOnline) -and $Json) {
+        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; checks = @(@{ id = 'module'; status = 'error'; message = 'Module load failed. Check release integrity and PowerShell compatibility.' }) } | ConvertTo-Json -Depth 10
+        exit 1
+    }
+    if (($Doctor -or $DoctorOnline) -and $Json) {
+        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; readyForChat = $false; checks = @(@{ id = 'module'; status = 'error'; message = 'The topt module could not load. Verify its integrity and PowerShell compatibility.' }) } | ConvertTo-Json -Depth 10
+        exit 1
+    }
     Write-Host "error: failed to load topt module: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
     exit 1
+}
+
+if ($Doctor -or $DoctorOnline) {
+    if ($Run -or $Web -or ($Prompt -and $Prompt.Count -gt 0)) {
+        [Console]::Error.WriteLine('Doctor mode cannot be combined with a task or -Web.')
+        exit 2
+    }
+    $report = Get-OcDoctorReport -Options @{ Project = $Project; Config = $Config; Model = $Model; Agent = $Agent } -Online:$DoctorOnline
+    if ($Json) { $report | ConvertTo-Json -Depth 20 }
+    else { Write-Output (Format-OcDoctorReport -Report $report) }
+    if ($report.errors -gt 0) { exit 1 }
+    exit 0
 }
 
 $runText = $Run

@@ -11,6 +11,8 @@ let commands = [
   { name: "/undo", description: "Restore the last file change, or all with /undo all" },
   { name: "/compact", description: "Compact the conversation context" },
   { name: "/todo", description: "Show the session todo list" },
+  { name: "/doctor", description: "Inspect environment offline; online explicitly tests the API" },
+  { name: "/context", description: "Show context metadata without exporting file contents" },
   { name: "/status", description: "Show configuration and session status" },
   { name: "/export", description: "Export the session to Markdown" },
   { name: "/init", description: "Create an AGENTS.md template" },
@@ -310,6 +312,16 @@ export function createDispatcher(services) {
         await postJson("/api/language", { language: args });
         services.setLanguage(args);
         services.toast(t("setting.language") + ": " + args, "success");
+        return true;
+      }
+      case "/doctor":
+      case "/context": {
+        try {
+          const result = await postJson("/api/command", { name: name, args: args });
+          services.showNotice(result.markdown || "", result.kind || "info");
+        } catch (err) {
+          services.toast(err.message || t("toast.requestFailed"), "error");
+        }
         return true;
       }
       case "/model":

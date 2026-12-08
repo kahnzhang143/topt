@@ -12,6 +12,7 @@ function Set-OcOutputMode {
 
 function Write-OcModeLine {
     param([string]$Text, [string]$Color)
+    if ($script:OcDiagnosticQuiet) { return }
     if ($script:OcOutputMode -eq 'interactive') {
         Write-OcColorLine -Text $Text -Color $Color
     }

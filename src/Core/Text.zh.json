@@ -242,5 +242,13 @@
   "Discovered {0} model(s).": "已发现 {0} 个模型。",
   "Model discovery failed: {0}": "模型发现失败：{0}",
   "Provider {0} already exists. Use /connect {0} to edit it.": "服务商 {0} 已存在，用 /connect {0} 编辑。",
-  "Set this in your PowerShell profile: $env:{0} = <your-key>": "在 PowerShell 配置文件中设置：$env:{0} = <your-key>"
+  "Set this in your PowerShell profile: $env:{0} = <your-key>": "在 PowerShell 配置文件中设置：$env:{0} = <your-key>",
+  "Environment self-check": "环境自检",
+  "Context source inventory": "上下文来源清单",
+  "No model request is made unless online is explicitly selected.": "除非明确选择 online，否则不会调用模型。",
+  "Metadata from the last constructed model request, not a full wire audit or a future-request guarantee.": "最近一次构造模型请求时的元数据，不是完整传输审计，也不保证下一请求完全相同。",
+  "No model request snapshot yet. Paths below are inventory only; no file contents were loaded.": "尚无模型请求快照。以下只是路径清单，本命令未加载文件正文。",
+  "This report omits file bodies, memory contents, image data and credentials. Token counts are estimates; it is not DLP or an OS sandbox.": "报告不含文件正文、记忆内容、图片数据或凭据。Token 为估算；这不是 DLP 或操作系统沙箱。",
+  "Inspect environment offline; online explicitly tests the API": "离线检查环境；online 明确测试 API",
+  "Show context metadata without exporting file contents": "查看上下文元数据，不导出文件正文"
 }

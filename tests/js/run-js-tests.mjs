@@ -713,5 +713,40 @@ test("theme: the light primary button darkens on hover instead of eating its own
 });
 
 console.log("");
+
+
+async function testFirstBatch(name, body) {
+  tests += 1;
+  try { await body(); console.log('PASS  ' + name); }
+  catch (err) { failures += 1; console.log('FAIL  ' + name); console.log('      ' + err.message); }
+}
+
+const firstBatchCommands = await import(pathToFileURL(path.join(webDir, 'commands.js')));
+for (const command of ['/doctor', '/context']) {
+  await testFirstBatch('readonly feature command ' + command + ' does not mutate/retry the session', async () => {
+    const oldFetch = globalThis.fetch;
+    const requests = [];
+    const notices = [];
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200, json: async () => ({ kind: command.slice(1), markdown: 'metadata only' }) };
+    };
+    try {
+      const dispatch = firstBatchCommands.createDispatcher({
+        showNotice(text, kind) { notices.push({ text, kind }); },
+        toast() { throw new Error('Unexpected diagnostic error'); }
+      });
+      assertEqual(await dispatch(command), true);
+      assertEqual(requests.length, 1);
+      assertEqual(requests[0].url, '/api/command');
+      assertEqual(requests[0].body.name, command);
+      assertEqual(requests[0].body.version, undefined);
+      assertEqual(notices.length, 1);
+      assertEqual(notices[0].text, 'metadata only');
+    } finally { globalThis.fetch = oldFetch; }
+  });
+}
+
+console.log('Final tests: ' + tests + ' Failed: ' + failures);
 console.log("JS tests: " + tests + "  Failed: " + failures);
 process.exit(failures === 0 ? 0 : 1);

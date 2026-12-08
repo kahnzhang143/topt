@@ -13,6 +13,7 @@ $coreOrder = @(
     'Provider',
     'Session',
     'Permission',
+    'Diagnostics',
     'Prompt',
     'Tools',
     'Subagent',

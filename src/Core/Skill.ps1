@@ -50,6 +50,17 @@ function Get-OcSkillSearchPaths {
     # the root would both resolve outside the project.
     $entries = New-Object System.Collections.Generic.List[object]
 
+    $config = Get-OcConfig
+    $builtinEnabled = ConvertTo-OcBool -Value (Get-OcValue -Object $config -Path 'skills.builtinEnabled' -Default $true) -Default $true
+    if ($builtinEnabled) {
+        $moduleRoot = $script:ModuleRoot
+        if (-not $moduleRoot) { $moduleRoot = Split-Path -Parent $PSScriptRoot }
+        $builtinRoot = Join-Path $moduleRoot 'Skills'
+        if (Test-Path -LiteralPath $builtinRoot -PathType Container) {
+            [void]$entries.Add(@{ Path = $builtinRoot; Source = 'builtin'; AuthorityRoot = $moduleRoot })
+        }
+    }
+
     $dataDir = Get-OcDataDir
     [void]$entries.Add(@{ Path = (Join-Path $dataDir 'skills'); Source = 'global'; AuthorityRoot = $dataDir })
 
@@ -116,7 +127,13 @@ function Get-OcSkills {
                 if ($first) { $description = $first.Trim() }
             }
 
-            $skills[$name.ToLowerInvariant()] = @{
+            $key = $name.ToLowerInvariant()
+            if ($skills.ContainsKey($key) -and $skills[$key].source -eq 'builtin' -and $entry.Source -ne 'builtin') {
+                Write-OcLogOnce -Key ('builtin-skill-shadow:' + $key) -Message ('Ignored a skill shadowing the bundled name: ' + $key)
+                continue
+            }
+            $skills[$key] = @{
+                source      = [string]$entry.Source
                 name        = $name
                 description = $description
                 version     = [string]$parsed.meta['version']

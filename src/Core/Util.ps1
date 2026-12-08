@@ -2,6 +2,7 @@
 
 $script:OcVersion = '0.1.0'
 $script:OcDebug = $false
+$script:OcDiagnosticQuiet = $false
 $script:OcLogPath = $null
 $script:OcDataDir = $null
 $script:OcLogOnceKeys = @{}

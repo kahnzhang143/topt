@@ -13,7 +13,7 @@ $env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('topt-tests
 New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
-    'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission',
+    'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission', 'Diagnostics',
     'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent', 'WebServer'
 )
 foreach ($name in $coreOrder) {
@@ -2281,8 +2281,10 @@ Demo body.
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
     Reset-OcSkills
 
+    if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
     $skills = @(Get-OcSkills)
     Assert-Equal 1 @($skills | Where-Object { $_.name -eq 'demo' }).Count
+    if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
     Assert-Match 'A demo skill' (@(Get-OcSkills | Where-Object { $_.name -eq 'demo' })[0].description)
 
     $content = Get-OcSkillContent -Name 'demo'
@@ -5253,7 +5255,9 @@ Run-Test 'agent: -Json emits JSONL events' {
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
 
         Reset-OcSkills
+        if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
         Assert-Equal 1 @(Get-OcSkills | Where-Object { $_.name -eq 'inside' }).Count 'a project skill is still discovered'
+        if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
         Assert-Equal 0 @(Get-OcSkills | Where-Object { $_.name -eq 'linked' }).Count 'a skill behind a junction out of the project must not be discovered'
         $body = ''
         try { $body = [string](Get-OcSkillContent -Name 'linked') } catch { $body = '' }
@@ -5678,6 +5682,7 @@ Run-Test 'agent: -Json emits JSONL events' {
         New-Item -ItemType Junction -Path (Join-Path $projectA '.opencode\skills') -Target (Join-Path $outside 'skills') | Out-Null
         [void](Initialize-OcConfig -Options @{ Project = $projectA; Config = $null; Model = $null; Agent = $null })
         Reset-OcSkills
+        if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
         Assert-Equal 0 @(Get-OcSkills).Count 'a skills root that resolves outside the project must not be scanned'
         $body = ''
         try { $body = [string](Get-OcSkillContent -Name 'outsidelinked') } catch { $body = '' }
@@ -5687,6 +5692,7 @@ Run-Test 'agent: -Json emits JSONL events' {
         # not a repository provided root.
         (Get-OcConfig).skills = @{ paths = @((Join-Path $outside 'skills')) }
         Reset-OcSkills
+        if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
         Assert-Equal 1 @(Get-OcSkills).Count 'an explicitly configured skills path is still allowed'
         Assert-Match 'OUTSIDE-ROOT-SKILL-BODY' ([string](Get-OcSkillContent -Name 'outsidelinked')) 'the user chose this path'
 
@@ -5704,6 +5710,7 @@ Run-Test 'agent: -Json emits JSONL events' {
         [void](Initialize-OcConfig -Options @{ Project = $projectC; Config = $null; Model = $null; Agent = $null })
         Reset-OcSkills
         Reset-OcCustomCommands
+        if ($script:Config -and $script:Config.skills) { $script:Config.skills['builtinEnabled'] = $false; $script:SkillsCache = $null }
         Assert-Equal 0 @(Get-OcSkills).Count 'a .opencode directory that resolves outside the project must not be scanned'
         Assert-Equal 0 @(Get-OcCustomCommands).Count 'its command directory must not be scanned either'
 
@@ -6421,6 +6428,8 @@ finally {
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
+
+. (Join-Path $PSScriptRoot 'first-batch-tests.ps1')
 
 Write-Host ''
 Write-Host ("Tests: {0}  Failed: {1}" -f $script:Tests, $script:Failures)

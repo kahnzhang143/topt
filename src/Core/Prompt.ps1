@@ -63,6 +63,7 @@ function Test-OcContextRoot {
 }
 
 function Get-OcInstructionsContext {
+    param($ContextSources = $null)
     $config = Get-OcConfig
     $projectRoot = Get-OcProjectRoot
     $parts = @()
@@ -82,7 +83,10 @@ function Get-OcInstructionsContext {
     foreach ($path in $candidates) {
         if (-not $path -or $seen.ContainsKey($path.ToLowerInvariant())) { continue }
         $seen[$path.ToLowerInvariant()] = $true
-        if (-not (Test-Path -LiteralPath $path)) { continue }
+        if (-not (Test-Path -LiteralPath $path)) {
+            Add-OcContextSource -Sources $ContextSources -Kind 'instruction' -Name $path -Status 'missing' -Reason 'File is absent.'
+            continue
+        }
 
         # Instruction paths come from config, so they can point anywhere. Only files
         # inside the project or the user's own data directory are read (through links
@@ -92,22 +96,28 @@ function Get-OcInstructionsContext {
         if (Test-OcPathWithin -Path $path -Root $dataDir) { $root = $dataDir }
         $read = Read-OcContextFile -Path $path -Root $root
         if (-not $read.Allowed) {
+            Add-OcContextSource -Sources $ContextSources -Kind 'instruction' -Name $path -Status 'excluded' -Reason $read.Reason
             Write-OcLogOnce -Key ("instructions-skipped:" + $path) -Message ("instruction file ignored (" + $read.Reason + "): " + $path)
             continue
         }
         $text = $read.Text
         $instructionCap = Get-OcOptionLimit -Key 'maxInstructionChars' -Default 20000
         if ($instructionCap -gt 0 -and $text.Length -gt $instructionCap) { $text = $text.Substring(0, $instructionCap) + "`n[truncated]" }
-        if (($total + $text.Length) -gt 40000) { break }
+        if (($total + $text.Length) -gt 40000) {
+            Add-OcContextSource -Sources $ContextSources -Kind 'instruction' -Name $path -Status 'budget-skipped' -Reason 'Instruction character budget.'
+            break
+        }
         $relative = Format-OcPath -Path $path -Root $projectRoot
         $parts += "<instructions path=`"$relative`">`n$text`n</instructions>"
         $total += $text.Length
+        Add-OcContextSource -Sources $ContextSources -Kind 'instruction' -Name $relative -Characters $text.Length
     }
 
     return ($parts -join "`n`n")
 }
 
 function Get-OcSkillsContext {
+    param($ContextSources = $null)
     try {
         $skills = @(Get-OcSkills)
     }
@@ -121,6 +131,7 @@ function Get-OcSkillsContext {
         $description = [string]$skill.description
         if ($description.Length -gt 200) { $description = $description.Substring(0, 200) + '...' }
         $lines += ("- {0}: {1}" -f $skill.name, $description)
+        Add-OcContextSource -Sources $ContextSources -Kind ('skill-catalog:' + [string]$skill.source) -Name ([string]$skill.name) -Characters ($skill.name.Length + $description.Length) -Reason 'Name and description only; the body is loaded separately by the skill tool.'
     }
     $lines += '</available_skills>'
     $lines += 'Use the skill tool to load a skill when its description matches the task.'
@@ -128,7 +139,7 @@ function Get-OcSkillsContext {
 }
 
 function Get-OcMemoryPrompt {
-    param([string]$Query = '')
+    param([string]$Query = '', $ContextSources = $null)
 
     $config = Get-OcConfig
     if (-not $config.memory -or $config.memory.enabled -eq $false) { return '' }
@@ -154,6 +165,7 @@ function Get-OcMemoryPrompt {
         if ($tokens -gt $budget) { break }
         $parts += $entry
         $budget -= $tokens
+        Add-OcContextSource -Sources $ContextSources -Kind ('memory:' + [string]$item.scope) -Name ([string]$item.id) -Characters $entry.Length -Reason 'Memory content is not included in this metadata.'
     }
     $parts += '</memory>'
     if ($parts.Count -le 2) { return '' }
@@ -181,7 +193,8 @@ function Get-OcEnvironmentContext {
 function Build-OcSystemPrompt {
     param(
         [string]$AgentName = 'build',
-        [string]$UserQuery = ''
+        [string]$UserQuery = '',
+        $ContextSources = $null
     )
 
     $config = Get-OcConfig
@@ -210,10 +223,11 @@ Cite file paths and line numbers. Do not edit files. Prioritize findings by seve
         $mode = 'You are in BUILD mode with full tool access. Make focused changes and verify them.'
     }
 
-    $instructions = Get-OcInstructionsContext
-    $skills = Get-OcSkillsContext
-    $memory = Get-OcMemoryPrompt -Query $UserQuery
+    $instructions = Get-OcInstructionsContext -ContextSources $ContextSources
+    $skills = Get-OcSkillsContext -ContextSources $ContextSources
+    $memory = Get-OcMemoryPrompt -Query $UserQuery -ContextSources $ContextSources
     $environment = Get-OcEnvironmentContext
+    Add-OcContextSource -Sources $ContextSources -Kind 'environment' -Name 'runtime and project metadata' -Characters $environment.Length -Reason 'Existing environment prompt; no raw environment variable values in the report.'
 
     # memory.autoExtract is a prompt level feature: the model decides what is durable
     # enough to keep, and writes it with the memory tool.

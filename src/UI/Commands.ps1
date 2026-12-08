@@ -22,6 +22,8 @@ function Get-OcSlashCommandList {
         @{ name = '/skill'; description = 'Show a skill body' },
         @{ name = '/plugins'; description = 'List loaded plugins' },
         @{ name = '/mcp'; description = 'Show MCP servers; restart <name>' },
+        @{ name = '/doctor'; description = 'Inspect environment offline; online explicitly tests the API' },
+        @{ name = '/context'; description = 'Show context metadata without exporting file contents' },
         @{ name = '/status'; description = 'Show configuration and session status' },
         @{ name = '/output'; description = 'Show or set the tool output and read limits' },
         @{ name = '/init'; description = 'Create an AGENTS.md template' },
@@ -658,6 +660,20 @@ function Invoke-OcSlashCommand {
                     Write-OcBlankLine
                 }
             }
+            $result.Handled = $true
+        }
+        '/doctor' {
+            if ($arguments -and $arguments -ne 'online') {
+                Write-OcWarning 'Usage: /doctor [online]'
+            }
+            else {
+                $report = Get-OcDoctorReport -UseCurrent -Online:($arguments -eq 'online')
+                Write-OcColorLine -Text (Format-OcDoctorReport -Report $report) -Color 'muted' -NoTranslate
+            }
+            $result.Handled = $true
+        }
+        '/context' {
+            Write-OcColorLine -Text (Format-OcContextReport -Report (Get-OcContextReport)) -Color 'muted' -NoTranslate
             $result.Handled = $true
         }
         '/status' {
