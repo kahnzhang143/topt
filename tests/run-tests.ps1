@@ -2062,6 +2062,32 @@ Run-Test 'agent: parallel read-only tool calls' {
     Assert-Equal 0 $blocked.Count
 }
 
+Run-Test 'a parallel read batch reports a budget refusal instead of success' {
+    $project = New-OcTestProject 'parallel-budget-project'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    $script:PermissionOptions = @{ Yes = $true; ReadOnly = $false; NonInteractive = $true }
+    $script:PermissionAlways = @{}
+    Initialize-OcTools
+    Write-OcTextFile -Path (Join-Path $project 'one.txt') -Text 'alpha'
+    Write-OcTextFile -Path (Join-Path $project 'two.txt') -Text 'beta'
+    $script:Session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text'
+    try {
+        # Only one tool call is allowed: the second worker has to come back as failed, and
+        # the parent must not turn the budget message back into a success.
+        Set-OcTaskBudget -Requests 0 -Tools 1 -Tokens 0 | Out-Null
+        $calls = @(
+            @{ id = 'b1'; function = @{ name = 'read'; arguments = '{"path":"one.txt"}' } },
+            @{ id = 'b2'; function = @{ name = 'read'; arguments = '{"path":"two.txt"}' } }
+        )
+        $results = Get-OcParallelToolResults -Calls $calls -AgentName 'build'
+        Assert-Equal 2 $results.Count
+        Assert-Equal 1 @($script:OcParallelToolStatus.Values | Where-Object { -not $_.ok -and $_.errorCode -eq 'BUDGET_EXCEEDED' }).Count
+        Assert-Equal 1 @($script:OcParallelToolStatus.Values | Where-Object { $_.ok }).Count
+    }
+    finally { $script:OcProductBudget = $null; Remove-Item -LiteralPath $project -Recurse -Force }
+}
+
 Run-Test 'git: status and staged diff' {
     $project = New-OcTestProject 'git-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })

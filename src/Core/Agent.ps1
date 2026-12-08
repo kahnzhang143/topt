@@ -720,6 +720,7 @@ function Invoke-OcAgentTurn {
                     $argumentError = $_.Exception.Message
                 }
 
+                $parallelStatus = $null
                 if ($argumentError) {
                     if (-not $Quiet) { Write-OcToolStart -Name $toolName -Arguments $null -Source $source }
                     $toolResult = "Invalid JSON arguments for tool '$toolName': $argumentError"
@@ -731,6 +732,7 @@ function Invoke-OcAgentTurn {
                     $callId = [string]$call.id
                     if ($parallelResults.ContainsKey($callId)) {
                         $toolResult = $parallelResults[$callId]
+                        if ($script:OcParallelToolStatus -and $script:OcParallelToolStatus.ContainsKey($callId)) { $parallelStatus = $script:OcParallelToolStatus[$callId] }
                     }
                     else {
                         # The plugin hooks and the permission check live in Invoke-OcTool, so
@@ -741,11 +743,12 @@ function Invoke-OcAgentTurn {
                     }
                 }
 
-                # A reported status is authoritative (success or failure). Text
-                # classification is only used when nothing reported one: that is the
-                # case for a parallel batch result, which runs in its own runspace.
+                # A reported status is authoritative (success or failure). A parallel batch
+                # carries its own reported status back; text classification is only the last
+                # resort for a result that arrived as bare text.
                 $toolStatus = Get-OcLastToolStatus
                 if ($argumentError) { $toolStatus = @{ ok = $false; errorCode = 'ARGUMENT_ERROR' } }
+                elseif ($parallelStatus) { $toolStatus = $parallelStatus }
                 elseif (-not $toolStatus.reported) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
                 $toolOk = [bool]$toolStatus.ok
                 $toolErrorCode = [string]$toolStatus.errorCode
@@ -1060,7 +1063,10 @@ function Get-OcParallelToolResults {
 
     # Only side-effect free, path-scoped tools are safe to run concurrently.
     $allowedNames = @('read', 'grep', 'glob', 'list', 'lint')
-    $results = @{}
+    $results = @{}; $statuses = @{}
+    # The worker's structured status travels out of band; the returned values stay the tool
+    # text so existing callers are unchanged.
+    $script:OcParallelToolStatus = @{}
     if ($Calls.Count -lt 2 -or $Calls.Count -gt 4) { return $results }
 
     # Plugin hooks are script blocks and cannot cross runspace boundaries safely.
@@ -1128,7 +1134,12 @@ function Get-OcParallelToolResults {
                     $script:CurrentAgent = $AgentName
                     Initialize-OcHostTools
                     Set-OcProductBudgetLedger -Ledger $ProductBudget
-                    return [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
+                    # Return the tool text *and* the reported status. A budget refusal or a
+                    # deny is a real failure; returning only the text let the parent guess
+                    # from the message and record a refused call as ok.
+                    $text = [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
+                    $status = Get-OcLastToolStatus
+                    return @{ text = $text; ok = [bool]$status.ok; errorCode = [string]$status.errorCode }
                 }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath).AddArgument((Get-OcProductBudgetLedger))
             $handle = $powerShell.BeginInvoke()
             $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
@@ -1141,7 +1152,13 @@ function Get-OcParallelToolResults {
             catch {
                 $output = "Tool '$($job.item.name)' failed: $($_.Exception.Message)"
             }
-            if ($null -eq $output) {
+            $last = $null
+            if ($null -ne $output) { $last = @($output) | Select-Object -Last 1 }
+            if ($last -is [Collections.IDictionary] -and $last.Contains('text')) {
+                $results[$job.item.id] = [string]$last.text
+                $statuses[$job.item.id] = @{ ok = [bool]$last.ok; errorCode = [string]$last.errorCode; reported = $true }
+            }
+            elseif ($null -eq $output) {
                 $results[$job.item.id] = ''
             }
             else {
@@ -1155,5 +1172,6 @@ function Get-OcParallelToolResults {
         }
     }
 
+    $script:OcParallelToolStatus = $statuses
     return $results
 }

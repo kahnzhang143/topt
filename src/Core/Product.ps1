@@ -101,13 +101,38 @@ function Get-OcWhyReport {
     $checks = @(@{ action = $plan.action; resource = $plan.resource })
     foreach ($alias in @($plan.aliases)) { $checks += @{ action = $plan.action; resource = $alias } }
     foreach ($sensitive in @($plan.sensitive)) { $checks += @{ action = 'sensitive'; resource = $sensitive } }
-    $rows = @(); $decision = 'allow'
+    $rows = @(); $ruleDecision = 'allow'
     foreach ($check in $checks) {
         $value = Get-OcPermissionDecision -Action $check.action -Resource ([string]$check.resource)
-        $decision = Get-OcStricterPermissionDecision -Current $decision -Next $value
+        $ruleDecision = Get-OcStricterPermissionDecision -A $ruleDecision -B $value
         $rows += @{ action = $check.action; resource = Protect-OcDiagnosticText -Text ([string]$check.resource); decision = $value; rule = Get-OcWhyRuleOrigin -Action ([string]$check.action) -Resource ([string]$check.resource) }
     }
-    return @{ kind = 'why'; tool = $ToolName; decision = $decision; checks = $rows; readOnly = [bool]$script:PermissionOptions.ReadOnly; agent = [string]$script:CurrentAgent; note = 'This explains rules without reading file contents or executing the operation. It is not an OS sandbox.' }
+    # The rule layer is not the whole gate: a call is also refused when the current agent
+    # does not offer the tool, or when its path leaves the project while
+    # external_directory is denied. Both are evaluated without reading a file or executing.
+    $tool = Get-OcTool -Name $ToolName
+    $knownTool = [bool]$tool
+    $policy = Get-OcAgentToolPolicy
+    $agentAllowed = $true
+    if ($policy.Restricted -and $ToolName -notin $policy.Tools) { $agentAllowed = $false }
+    $externalDecision = 'not-applicable'
+    if ($knownTool -and $tool.ContainsKey('pathResource') -and [bool]$tool.pathResource -and $Resource -and $Resource -ne '*') {
+        try {
+            $full = Resolve-OcPath -Path $Resource -Base (Get-OcProjectRoot)
+            $outputsDir = Join-Path (Get-OcDataDir) 'outputs'
+            if (-not (Test-OcPathWithin -Path $full -Root (Get-OcProjectRoot)) -and -not (Test-OcPathWithin -Path $full -Root $outputsDir)) {
+                $externalDecision = Get-OcPermissionDecision -Action 'external_directory' -Resource $full
+            }
+        }
+        catch { $externalDecision = 'unknown' }
+    }
+    $decision = $ruleDecision
+    if (-not $knownTool) { $decision = 'deny' }
+    if (-not $agentAllowed) { $decision = Get-OcStricterPermissionDecision -A $decision -B 'deny' }
+    if ($externalDecision -in @('deny','ask')) { $decision = Get-OcStricterPermissionDecision -A $decision -B $externalDecision }
+    $rows += @{ action = 'capability'; resource = $ToolName; decision = $(if ($knownTool -and $agentAllowed) { 'allow' } else { 'deny' }); rule = @{ source = ('agent:' + [string]$script:CurrentAgent); patterns = @(); note = 'Agent tool allowlist.' } }
+    if ($externalDecision -ne 'not-applicable') { $rows += @{ action = 'external_directory'; resource = Protect-OcDiagnosticText -Text $Resource; decision = $externalDecision; rule = Get-OcWhyRuleOrigin -Action 'external_directory' -Resource $Resource } }
+    return @{ kind = 'why'; tool = $ToolName; knownTool = $knownTool; decision = $decision; ruleDecision = $ruleDecision; agentAllowed = $agentAllowed; externalPath = $externalDecision; checks = $rows; readOnly = [bool]$script:PermissionOptions.ReadOnly; agent = [string]$script:CurrentAgent; note = 'Combines the permission rules, the current agent tool allowlist and the external-path gate, without reading file contents or executing the operation. It is not an OS sandbox or a full dry run.' }
 }
 
 function New-OcFileProposal {
@@ -172,6 +197,9 @@ function Invoke-OcApplyProposalCore {
         $states += $state
     }
     $written = @()
+    # An operation id ties every snapshot this apply creates together, so a rollback can
+    # remove exactly its own entries and leave earlier, still-valid snapshots alone.
+    $applyOp = 'proposal-' + [guid]::NewGuid().ToString('N')
     try {
         foreach ($state in $states) {
             # Recheck immediately before commit; this is not a filesystem-wide transaction.
@@ -179,20 +207,35 @@ function Invoke-OcApplyProposalCore {
             if ($now.hash -ne $state.hash -or $now.exists -ne $state.exists) { throw ('Concurrent change: ' + $state.relative) }
             $written += $state
             $productSnapshot = Add-OcSnapshot -Path $state.path -Tool 'proposal'
+            if ($productSnapshot) { $productSnapshot.op = $applyOp; $state.snapshotPath = [string]$productSnapshot.path } else { $state.snapshotPath = $null }
             Write-OcTextFileAtomic -Path $state.path -Text $state.newText -Encoding $state.encoding -HasBom $state.bom
             Complete-OcProductSnapshot -Path $state.path -Snapshot $productSnapshot
         }
     }
     catch {
-        $original = $_; $failed = @()
+        $original = $_; $failed = @(); $rolledBack = @()
         foreach ($state in $written) {
             try {
                 $now = Get-OcProductFileState -Path $state.path
-                if ($now.hash -eq $state.hash -and $now.exists -eq $state.exists) { continue }
+                if ($now.hash -eq $state.hash -and $now.exists -eq $state.exists) { $rolledBack += $state; continue }
                 if ($now.hash -ne $state.expectedAfterHash) { throw 'File changed during apply; not overwriting it during rollback.' }
                 if ($state.exists) { Write-OcTextFileAtomic -Path $state.path -Text $state.text -Encoding $state.encoding -HasBom $state.bom }
                 elseif (Test-Path -LiteralPath $state.path) { Remove-Item -LiteralPath $state.path -Force -ErrorAction Stop }
+                $rolledBack += $state
             } catch { $failed += $state.relative }
+        }
+        # A snapshot whose file is back to its original content must not stay behind: it
+        # would claim a completed write whose afterHash no longer matches the file, and the
+        # next checkpoint would treat the whole path as an external modification. A file
+        # whose rollback failed keeps its snapshot as recovery evidence, and no snapshot
+        # created before this operation is ever touched.
+        if ($script:Session) {
+            $restoredPaths = @{}
+            foreach ($state in $rolledBack) { if ($state.snapshotPath) { $restoredPaths[$state.snapshotPath] = $true } }
+            if ($restoredPaths.Count) {
+                $script:Session.snapshots = @($script:Session.snapshots | Where-Object { -not ($_.op -eq $applyOp -and $restoredPaths.ContainsKey([string]$_.path)) })
+                Save-OcSession
+            }
         }
         if ($failed.Count) { throw ('Apply failed; rollback failed for ' + ($failed -join ', ') + '. ' + $original.Exception.Message) }
         throw $original
@@ -224,7 +267,7 @@ function Get-OcProductTextFiles {
 
 function Invoke-OcProjectVerification {
     param([string]$Path = '.', [string]$Recipe = '', [switch]$Run, [bool]$ReadOnly = $false)
-    $results = @()
+    $results = @(); $inputs = @()
     if ($Recipe) {
         if (-not $Run) { throw 'Project commands require explicit /verify recipe:<name> --run.' }
         Assert-OcWritesAllowed -Action 'execute a validation recipe' -ReadOnly ($ReadOnly -or [bool]$script:PermissionOptions.ReadOnly) | Out-Null
@@ -251,6 +294,7 @@ function Invoke-OcProjectVerification {
             $name = Format-OcPath -Path $file.FullName -Root (Get-OcProjectRoot)
             try { $state = Get-OcProductFileState -Path $file.FullName -Content }
             catch { $results += @{ path = $name; check = 'read'; status = 'skipped'; detail = 'Outside scope, linked, sensitive, unreadable or too large.' }; continue }
+            $inputs += @{ path = $state.relative; hash = $state.hash }
             try {
                 switch ($file.Extension.ToLowerInvariant()) {
                     { $_ -in @('.ps1','.psm1') } {
@@ -270,7 +314,11 @@ function Invoke-OcProjectVerification {
             } catch { $results += @{ path = $name; check = 'syntax'; status = 'fail'; detail = Protect-OcDiagnosticText -Text $_.Exception.Message } }
         }
     }
-    $report = @{ kind = 'verification'; at = Get-OcNowIso; passed = @($results | Where-Object { $_.status -eq 'pass' }).Count; failed = @($results | Where-Object { $_.status -eq 'fail' }).Count; skipped = @($results | Where-Object { $_.status -eq 'skipped' }).Count; results = $results; note = 'Syntax/test results are not proof of business correctness; skipped files are not passed.' }
+    $turn = 0
+    if ($script:Session) { $turn = @($script:Session.messages | Where-Object { $_.role -eq 'user' }).Count }
+    # 'inputs' records the hash of every file this run checked, so a later delivery can tell
+    # whether the tree still matches what was verified.
+    $report = @{ kind = 'verification'; at = Get-OcNowIso; turn = $turn; scope = $(if ($Recipe) { 'recipe' } else { 'project-files' }); passed = @($results | Where-Object { $_.status -eq 'pass' }).Count; failed = @($results | Where-Object { $_.status -eq 'fail' }).Count; skipped = @($results | Where-Object { $_.status -eq 'skipped' }).Count; results = $results; inputs = $inputs; note = 'Syntax/test results are not proof of business correctness; skipped files are not passed.' }
     $script:Session.productVerification = $report; Save-OcSession
     return $report
 }
@@ -279,13 +327,34 @@ function New-OcDeliveryReport {
     $session = Get-OcSession
     $secrets = @()
     foreach ($provider in (Get-OcConfig).providers.Values) { $key = Get-OcProviderApiKey -Provider $provider; if ($key) { $secrets += [string]$key } }
+    $turn = @($session.messages | Where-Object { $_.role -eq 'user' }).Count
     $user = @($session.messages | Where-Object { $_.role -eq 'user' } | Select-Object -Last 1)
     $files = @($session.snapshots | ForEach-Object { Format-OcPath -Path $_.path -Root (Get-OcProjectRoot) } | Sort-Object -Unique)
     $calls = @($session.messages | Where-Object { $_.role -eq 'tool' } | ForEach-Object { @{ name = $_.name; ok = $_.ok; errorCode = $_.errorCode } })
-    $obj = @{ version = 1; kind = 'delivery'; id = 'd-' + (Get-OcStringHash -Text ([guid]::NewGuid().ToString()) -Length 16); projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); sessionId = $session.id; createdAt = Get-OcNowIso; goal = $(if ($user.Count) { Protect-OcDiagnosticText -Text ([string]$user[0].display) -Secrets $secrets -Limit 300 } else { '' }); recordedFiles = $files; calls = $calls; verification = $session.productVerification; note = 'Recorded file tools only. Shell/DB/network side effects are not fully tracked. Local handoff, not a tamper-proof compliance audit.' }
+    # A verification only describes the files it hashed. Deliver re-reads those hashes so a
+    # check that ran before the latest edit is reported as stale, never as a fresh "Passed".
+    $verification = $null
+    if ($session.productVerification) {
+        $v = $session.productVerification
+        $changed = @(); $stale = $false
+        foreach ($input in @($v.inputs)) {
+            try {
+                $now = Get-OcProductFileState -Path ([string]$input.path)
+                if ($now.hash -ne [string]$input.hash) { $stale = $true; $changed += [string]$input.path }
+            }
+            catch { $stale = $true; $changed += [string]$input.path }
+        }
+        $verification = @{ at = $v.at; turn = $v.turn; scope = $v.scope; passed = $v.passed; failed = $v.failed; skipped = $v.skipped; stale = $stale; changedFiles = @($changed | Sort-Object -Unique); note = $(if ($stale) { 'Files changed after this check; the result is historical. Re-run /verify.' } else { 'Syntax/test only; not proof of business correctness.' }) }
+    }
+    $obj = @{ version = 1; kind = 'delivery'; id = 'd-' + (Get-OcStringHash -Text ([guid]::NewGuid().ToString()) -Length 16); projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); sessionId = $session.id; createdAt = Get-OcNowIso; goal = $(if ($user.Count) { Protect-OcDiagnosticText -Text ([string]$user[0].display) -Secrets $secrets -Limit 300 } else { '' }); goalTurn = $turn; scope = 'session'; recordedFiles = $files; calls = $calls; verification = $verification; note = 'Goal is the latest user message; recorded files and calls cover the whole session and may predate it. Shell/DB/network side effects are not fully tracked. Local handoff, not a tamper-proof compliance audit.' }
     $path = Save-OcProductObject -Kind 'deliveries' -Object $obj
-    $md = "# Work handoff`n`nGoal: " + $obj.goal + "`n`n## Recorded files`n" + (@($files | ForEach-Object { '- `' + (Protect-OcDiagnosticText -Text $_) + '`' }) -join "`n")
-    $md += "`n`n## Verification`n" + $(if ($obj.verification) { 'Passed: ' + $obj.verification.passed + '; failed: ' + $obj.verification.failed + '; skipped: ' + $obj.verification.skipped } else { 'Not run.' })
+    $md = "# Work handoff`n`nGoal (latest turn): " + $obj.goal + "`n`n## Recorded files (session scope)`n" + (@($files | ForEach-Object { '- `' + (Protect-OcDiagnosticText -Text $_) + '`' }) -join "`n")
+    $md += "`n`n## Verification`n"
+    if ($verification) {
+        $md += 'Passed: ' + $verification.passed + '; failed: ' + $verification.failed + '; skipped: ' + $verification.skipped + ' (checked at ' + $verification.at + ', turn ' + $verification.turn + ', scope ' + $verification.scope + ').'
+        if ($verification.stale) { $md += "`n`nStale: these files changed after the check: " + ((@($verification.changedFiles | ForEach-Object { '`' + (Protect-OcDiagnosticText -Text $_) + '`' })) -join ', ') + '. Re-run /verify before trusting it.' }
+    }
+    else { $md += 'Not run.' }
     $md += "`n`n" + $obj.note
     $mdPath = [IO.Path]::ChangeExtension($path,'.md'); Write-OcTextFileAtomic -Path $mdPath -Text $md -Encoding ([Text.UTF8Encoding]::new($false)) -HasBom $false
     return @{ kind = 'delivery'; id = $obj.id; path = $path; markdownPath = $mdPath; report = $obj }
@@ -464,7 +533,12 @@ function ConvertTo-OcTeamPreset {
             }
             # Definitions cannot smuggle headers/body/API keys/commands into a no-secret preset.
             if ($out.models -is [Collections.IDictionary]) {
-                $models = @{}; foreach ($name in $out.models.Keys) { $def = $out.models[$name]; $m = @{}; if ($def -is [Collections.IDictionary]) { foreach ($key in @('id','name','context','output','tools','vision','reasoning')) { if ($def.Contains($key)) { $m[$key] = $def[$key] } } }; $models[$name] = $m }; $out.models = $models
+                # 'modelID' is what actually goes on the wire (see Copy-OcModelDefinition and
+                # Invoke-OcOpenAiChat). Exporting only the local alias 'id' silently turned a
+                # model back into its nickname on import, so a coding alias reached the
+                # provider as a non-existent model. Both aliases are kept: the map key is the
+                # local id and 'modelID' stays the real request id.
+                $models = @{}; foreach ($name in $out.models.Keys) { $def = $out.models[$name]; $m = @{}; if ($def -is [Collections.IDictionary]) { foreach ($key in @('id','modelID','name','context','output','tools','vision','reasoning')) { if ($def.Contains($key)) { $m[$key] = $def[$key] } } }; $models[$name] = $m }; $out.models = $models
             }
             $providers[$id] = $out
         }
@@ -485,7 +559,7 @@ function Export-OcTeamPreset {
     $relative = Format-OcPath -Path $target -Root (Get-OcProjectRoot)
     if ((Get-OcPermissionDecision -Action 'edit' -Resource $relative) -eq 'deny') { throw 'Preset export is denied by file policy.' }
     Write-OcTextFileAtomic -Path $target -Text (ConvertTo-OcJson -InputObject $preset -Pretty) -Encoding ([Text.UTF8Encoding]::new($false)) -HasBom $false
-    return @{ kind = 'preset'; action = 'export'; path = $target; note = 'No keys, plugins, MCP, script hooks or trust grants are exported. Review endpoint/model names before sharing.' }
+    return @{ kind = 'preset'; action = 'export'; path = $target; note = 'No keys, plugins, MCP, script hooks or trust grants are exported. Model definitions keep their wire modelID, but provider authentication other than apiKeyEnv is not carried, so a provider that relies on CLI auth or an inline key does not round trip. Review endpoint/model names before sharing.' }
 }
 function Import-OcTeamPreset {
     param([string]$Path,[switch]$Apply)
@@ -503,19 +577,26 @@ function Build-OcDocumentIndex {
     if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'Index root must be a directory.' }
     $files = @(Get-OcProductTextFiles -Root $root -Extensions @('.md','.txt','.csv','.json','.jsonc'))
     if ($files.Count -gt 200) { throw 'Index supports at most 200 candidate files; select a smaller root.' }
-    $items = @(); $bytes = 0; $skipped = 0
+    $items = @(); $bytes = 0; $skipped = 0; $partial = @(); $totalLines = 0; $indexedLines = 0
     foreach ($f in $files) {
         try { $state = Get-OcProductFileState -Path $f.FullName -Content } catch { $skipped++; continue }
         $bytes += [Text.Encoding]::UTF8.GetByteCount($state.text); if ($bytes -gt 10MB) { throw 'Index text exceeds 10 MiB.' }
         $lines = @($state.text -split "`n"); $count = [Math]::Min($lines.Count,3000)
+        $totalLines += $lines.Count; $indexedLines += $count
+        # Only the first 3000 lines of a file are indexed. Recording that here keeps the
+        # report honest: an empty search hit must not read as "the document does not have it".
+        if ($count -lt $lines.Count) { $partial += $state.relative }
         for ($i=0;$i -lt $count;$i+=40) {
             $end = [Math]::Min($i+39,$count-1)
             $items += @{ path = $state.relative; hash = $state.hash; start = $i+1; end = $end+1; text = ($lines[$i..$end] -join "`n") }
         }
     }
-    $obj = @{ version = 1; kind = 'index'; id = 'local'; projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); createdAt = Get-OcNowIso; items = $items; skipped = $skipped; note = 'Explicit text-only lexical index, 200 files/10 MiB; no embedding/network/background watcher.' }
+    $partial = @($partial | Sort-Object -Unique)
+    $note = 'Explicit text-only lexical index, 200 files/10 MiB, up to 3000 lines per file; no embedding/network/background watcher.'
+    if ($partial.Count) { $note += ' Partial coverage for ' + $partial.Count + ' file(s) longer than 3000 lines; read/grep those tails directly.' }
+    $obj = @{ version = 1; kind = 'index'; id = 'local'; projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); createdAt = Get-OcNowIso; items = $items; skipped = $skipped; totalLines = $totalLines; indexedLines = $indexedLines; partialFiles = $partial; truncated = [bool]$partial.Count; note = $note }
     Save-OcProductObject -Kind 'indices' -Object $obj | Out-Null
-    return @{ kind = 'index'; chunks = $items.Count; skipped = $skipped; root = $root; note = $obj.note }
+    return @{ kind = 'index'; chunks = $items.Count; skipped = $skipped; root = $root; totalLines = $totalLines; indexedLines = $indexedLines; partialFiles = $partial; truncated = [bool]$partial.Count; note = $note }
 }
 function Search-OcDocumentIndex {
     param([string]$Query,[int]$Limit = 8)
@@ -529,7 +610,10 @@ function Search-OcDocumentIndex {
         $score=0; foreach ($term in $terms) { if ([string]$chunk.text -match [regex]::Escape($term)) { $score++ }; if ($key.ToLowerInvariant().Contains($term)) { $score+=2 } }
         if ($score -gt 0) { $results += @{ path = $key; start = $chunk.start; end = $chunk.end; score = $score; hash = $state.hash; text = $chunk.text } }
     }
-    return @{ kind = 'document-results'; query = Protect-OcDiagnosticText -Text $Query; results = @($results | Sort-Object -Property @{ Expression = { [int]$_.score } } -Descending | Select-Object -First ([Math]::Max(1,[Math]::Min($Limit,20)))); note = 'Local lexical evidence only; changed or newly disallowed files omitted. Rebuild stale index explicitly.' }
+    $partialFiles = @($index.partialFiles)
+    $note = 'Local lexical evidence only; changed or newly disallowed files omitted. Rebuild stale index explicitly.'
+    if ($partialFiles.Count) { $note += ' The index only covers the first 3000 lines of: ' + ((@($partialFiles | Select-Object -First 10)) -join ', ') + '. Use read/grep for the rest of those files.' }
+    return @{ kind = 'document-results'; query = Protect-OcDiagnosticText -Text $Query; results = @($results | Sort-Object -Property @{ Expression = { [int]$_.score } } -Descending | Select-Object -First ([Math]::Max(1,[Math]::Min($Limit,20)))); truncated = [bool]($partialFiles.Count); partialFiles = $partialFiles; note = $note }
 }
 
 function Format-OcProductReport {

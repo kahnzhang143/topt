@@ -90,3 +90,71 @@ Run-Test 'model native verify marks validation failures without executing code' 
     try{Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:Session=New-OcSession -ProjectRoot $root -Model 'mock/sample';$script:CurrentAgent='build';$script:PermissionOptions=@{ReadOnly=$true;Yes=$true};Initialize-OcTools;Invoke-OcTool -Name verify -Arguments @{path='bad.json'}|Out-Null;Assert-Equal 'VALIDATION_FAILED' (Get-OcLastToolStatus).errorCode}
     finally{Remove-Item -LiteralPath $root -Recurse -Force}
 }
+Run-Test 'preset keeps the wire modelID, not just the local alias' {
+    $root=New-OcTestProject 'preset-modelid'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null
+        $raw=@{providers=@{p=@{type='openai';baseURL='https://example.invalid/v1';apiKeyEnv='X';models=@{coding=@{id='coding';modelID='real-model-v2';name='Coding';context=32768;output=4096;tools=$true}}}}}
+        $clean=ConvertTo-OcTeamPreset -Raw $raw
+        Assert-Equal 'real-model-v2' ([string]$clean.providers['p'].models['coding'].modelID)
+        Assert-Equal 'real-model-v2' ([string](Copy-OcModelDefinition -Key 'coding' -Raw $clean.providers['p'].models['coding']).modelID)
+        Assert-Equal 'wire-only-model' ([string](Copy-OcModelDefinition -Key 'other' -Raw @{id='wire-only-model'}).modelID)
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
+Run-Test 'why reflects agent capability and the external path gate' {
+    $root=New-OcTestProject 'why-gates'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;Initialize-OcTools
+        $script:CurrentAgent='build';$script:Config.permissions['read']=@{'*'='allow'};$script:Config.permissions['external_directory']=@{'*'='deny'}
+        Assert-Equal 'allow' (Get-OcWhyReport -ToolName read -Resource 'inside.txt').decision
+        $outside=Get-OcWhyReport -ToolName read -Resource '..\outside.txt'
+        Assert-Equal 'deny' $outside.decision;Assert-Equal 'deny' $outside.externalPath
+        $unknown=Get-OcWhyReport -ToolName no-such-tool -Resource 'x'
+        Assert-Equal 'deny' $unknown.decision;Assert-Equal $false $unknown.knownTool
+        $script:Config.agents['nowrite']=@{tools=@('read')};$script:CurrentAgent='nowrite'
+        $cap=Get-OcWhyReport -ToolName write -Resource 'a.txt'
+        Assert-Equal $false $cap.agentAllowed;Assert-Equal 'deny' $cap.decision
+    }finally{$script:CurrentAgent='build';Remove-Item -LiteralPath $root -Recurse -Force}
+}
+Run-Test 'a rolled-back apply removes only the snapshots it created' {
+    $root=New-OcTestProject 'apply-rollback';Write-OcTextFile -Path (Join-Path $root 'a.txt') -Text 'origA';Write-OcTextFile -Path (Join-Path $root 'b.txt') -Text 'origB'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:Session=New-OcSession -ProjectRoot $root -Model 'mock/sample';$script:Session.messages=@(@{role='user';content='turn'})
+        $script:PermissionOptions=@{ReadOnly=$false;Yes=$true;NonInteractive=$true};Initialize-OcTools
+        [void](Add-OcSnapshot -Path (Join-Path $root 'a.txt') -Tool 'edit');Write-OcTextFile -Path (Join-Path $root 'a.txt') -Text 'changedA'
+        $before=@($script:Session.snapshots).Count
+        # The second write targets a path whose parent is a file, so the first write is rolled back.
+        $p=New-OcFileProposal -Edits @(@{path='b.txt';content='newB'},@{path='blocker\c.txt';content='newC'})
+        Write-OcTextFile -Path (Join-Path $root 'blocker') -Text 'blockfile'
+        Assert-Throws {Invoke-OcApplyProposal -Id $p.id}
+        Assert-Equal 'origB' (Read-OcTextFile -Path (Join-Path $root 'b.txt')).Text
+        Assert-Equal $before @($script:Session.snapshots).Count
+        Assert-Equal 1 @($script:Session.snapshots | Where-Object { $_.path -like '*a.txt' }).Count
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
+Run-Test 'a delivery marks a verification that predates later edits as stale' {
+    $root=New-OcTestProject 'delivery-stale';'{"ok":true}'|Set-Content -LiteralPath (Join-Path $root 'ok.json') -Encoding UTF8
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:Session=New-OcSession -ProjectRoot $root -Model 'mock/sample';$script:Session.messages=@(@{role='user';content='task'})
+        $script:PermissionOptions=@{ReadOnly=$true;Yes=$true}
+        Assert-Equal 1 (Invoke-OcProjectVerification -Path 'ok.json').passed
+        Assert-Equal $false (New-OcDeliveryReport).report.verification.stale
+        '{bad'|Set-Content -LiteralPath (Join-Path $root 'ok.json') -Encoding UTF8
+        $stale=New-OcDeliveryReport
+        Assert-Equal $true $stale.report.verification.stale
+        Assert-Match 'Stale' ([IO.File]::ReadAllText($stale.markdownPath))
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
+Run-Test 'index reports partial coverage past the per-file line cap' {
+    $root=New-OcTestProject 'index-partial'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:PermissionOptions=@{ReadOnly=$true;Yes=$true}
+        $lines=@(1..3500|ForEach-Object{"line $_"});$lines[3300]='tail-marker-here'
+        Set-Content -LiteralPath (Join-Path $root 'big.md') -Value $lines
+        $report=Build-OcDocumentIndex
+        Assert-Equal $true $report.truncated;Assert-Equal 3000 $report.indexedLines;Assert-True ($report.totalLines -gt 3000)
+        Assert-True (@($report.partialFiles) -contains 'big.md')
+        $hit=Search-OcDocumentIndex 'tail-marker-here'
+        Assert-Equal 0 @($hit.results).Count;Assert-Equal $true $hit.truncated
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
