@@ -7,7 +7,7 @@ import { createTranscript } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
 import { createComposer } from "./composer.js";
 import { createSettings } from "./settings.js";
-import { createPalette, createDispatcher, loadCommands } from "./commands.js";
+import { createPalette, createDispatcher, loadCommands, getCommands } from "./commands.js";
 import { toast, toastError } from "./toast.js";
 
 const $ = function (id) { return document.getElementById(id); };
@@ -156,8 +156,68 @@ try {
 const transcript = createTranscript({
   container: els.messages,
   onEdit: function (text, turnEl) { editTurn(turnEl, text); },
-  onRetry: function (text, turnEl) { retryTurn(turnEl, text); }
+  onRetry: function (text, turnEl) { retryTurn(turnEl, text); },
+  emptyExtra: decorateEmptyState
 });
+
+// The empty state is built by the transcript whenever it is (re)rendered, so it has to be a
+// function of the state at that moment, not a one-off decoration.
+function decorateEmptyState(node) {
+  const snapshot = state.snapshot || {};
+
+  const recent = (snapshot.sessions || []).slice(0, 4);
+  if (recent.length) {
+    const block = document.createElement("div");
+    block.className = "empty-block";
+    const title = document.createElement("div");
+    title.className = "empty-block-title";
+    title.textContent = t("empty.recent");
+    block.appendChild(title);
+    const list = document.createElement("div");
+    list.className = "empty-actions";
+    recent.forEach(function (item) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "empty-action";
+      button.textContent = item.title || item.id;
+      button.title = item.id;
+      button.addEventListener("click", function () { openSession(item.id); });
+      list.appendChild(button);
+    });
+    block.appendChild(list);
+    node.appendChild(block);
+  }
+
+  const wanted = ["/help", "/status", "/diff", "/compact", "/export"];
+  const commands = (getCommands() || []).filter(function (item) {
+    return item && wanted.indexOf(item.name) >= 0;
+  }).slice(0, wanted.length);
+  if (commands.length) {
+    const block = document.createElement("div");
+    block.className = "empty-block";
+    const title = document.createElement("div");
+    title.className = "empty-block-title";
+    title.textContent = t("empty.commands");
+    block.appendChild(title);
+    const list = document.createElement("div");
+    list.className = "empty-actions";
+    commands.forEach(function (item) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "empty-action";
+      button.textContent = item.name;
+      button.title = item.description || item.name;
+      // Prefill instead of running: the user still gets to add arguments.
+      button.addEventListener("click", function () {
+        composer.setValue(item.name + " ");
+        composer.focus();
+      });
+      list.appendChild(button);
+    });
+    block.appendChild(list);
+    node.appendChild(block);
+  }
+}
 
 const palette = createPalette(els.palette);
 

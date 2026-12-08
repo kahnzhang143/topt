@@ -133,6 +133,11 @@ export function createTranscript(options) {
       '<ul class="empty-hints"><li><code>/</code> ' + escapeHtml(t("empty.slash")) + "</li>" +
       "<li><code>@</code> " + escapeHtml(t("empty.file")) + "</li>" +
       "<li><code>Shift+Enter</code> " + escapeHtml(t("empty.newline")) + "</li></ul>";
+    // Recent sessions / commands come from the host (it owns the state and the composer),
+    // so the placeholder stays a pure shell here.
+    if (options.emptyExtra) {
+      try { options.emptyExtra(node); } catch (err) { /* a decoration must never break the view */ }
+    }
     emptyEl = node;
     return node;
   }
@@ -218,7 +223,7 @@ export function createTranscript(options) {
     container.appendChild(turn);
     autoScroll(true);
 
-    current = { el: turn, body: assistantBody, meta: meta, foot: foot, textBlock: null, reason: null, pending: [], questions: [], permissions: [], usage: null };
+    current = { el: turn, body: assistantBody, meta: meta, foot: foot, textBlock: null, reason: null, toolRun: null, lastToolCard: null, pending: [], questions: [], permissions: [], usage: null };
     return current;
   }
 
@@ -230,6 +235,9 @@ export function createTranscript(options) {
   function startTextBlock() {
     const turn = ensureTurn();
     turn.reason = null;
+    // A paragraph ends the tool run: the next call starts a fresh group.
+    turn.toolRun = null;
+    turn.lastToolCard = null;
     const block = document.createElement("div");
     block.className = "block text";
     const md = document.createElement("div");
@@ -283,6 +291,8 @@ export function createTranscript(options) {
 
   function appendReasoning(chunk) {
     const turn = ensureTurn();
+    turn.toolRun = null;
+    turn.lastToolCard = null;
     turn.textBlock = null;
     if (!turn.reason) {
       const details = document.createElement("details");
@@ -340,11 +350,61 @@ export function createTranscript(options) {
     const card = buildToolCard(name, argsRaw);
     if (id) { card.el.setAttribute("data-id", id); }
     card.el.dataset.startedAt = String(card.startedAt);
-    turn.body.insertBefore(card.el, turn.meta);
+
+    // The first call stays standalone; the second consecutive one starts a run and adopts the
+    // first card, so a long burst of tool calls reads as one collapsible row instead of
+    // burying the answer. A text or reasoning block ends the run (the callers reset it).
+    if (!turn.toolRun && turn.lastToolCard && turn.lastToolCard.parentNode === turn.body) {
+      turn.toolRun = newToolRun(turn);
+      turn.toolRun.body.appendChild(turn.lastToolCard);
+      turn.toolRun.count = 1;
+    }
+    if (turn.toolRun) {
+      turn.toolRun.body.appendChild(card.el);
+      turn.toolRun.count += 1;
+      card.run = turn.toolRun;
+      updateToolRun(turn.toolRun);
+    }
+    else {
+      turn.body.insertBefore(card.el, turn.meta);
+    }
+    turn.lastToolCard = card.el;
     turn.pending.push(card);
     ensureCardTicker();
     autoScroll();
     return card;
+  }
+
+  function updateToolRun(run) {
+    if (!run) { return; }
+    run.text.textContent = t("tool.groupCount", run.count);
+    run.el.classList.toggle("has-failure", run.failed > 0);
+  }
+
+  function newToolRun(turn) {
+    const el = document.createElement("details");
+    el.className = "tool-group";
+    el.open = true;
+    const summary = document.createElement("summary");
+    const icon = document.createElement("span");
+    icon.className = "tool-group-icon";
+    icon.innerHTML = iconMarkup("wrench", 13);
+    const text = document.createElement("span");
+    text.className = "tool-group-text";
+    const chevron = document.createElement("span");
+    chevron.className = "tool-group-chevron";
+    chevron.textContent = "›";
+    summary.appendChild(icon);
+    summary.appendChild(text);
+    summary.appendChild(chevron);
+    const body = document.createElement("div");
+    body.className = "tool-group-body";
+    el.appendChild(summary);
+    el.appendChild(body);
+    turn.body.insertBefore(el, turn.meta);
+    const run = { el: el, body: body, text: text, count: 0, failed: 0 };
+    updateToolRun(run);
+    return run;
   }
 
   // A running tool card keeps counting, so a slow command never looks frozen.
@@ -461,6 +521,10 @@ export function createTranscript(options) {
     card.el.classList.remove("running");
     card.el.classList.add(ok ? "done" : "failed");
     card.status.innerHTML = '<span class="dot-mini"></span>' + (hasMs ? escapeHtml(formatMs(elapsed)) : "");
+    if (!ok && card.run) {
+      card.run.failed += 1;
+      updateToolRun(card.run);
+    }
 
     const output = spec.text === undefined || spec.text === null ? "" : String(spec.text);
     const diffLines = buildDiffLines(card.name, card.args);
@@ -579,6 +643,8 @@ export function createTranscript(options) {
         return parts.join("\n\n");
       }));
       turn.meta.appendChild(actions);
+      // A long run is folded once the turn is over; a short one stays readable as-is.
+      if (turn.toolRun && !expandDetails && turn.toolRun.count >= 3) { turn.toolRun.el.open = false; }
       turn.pending = [];
       current = null;
     }

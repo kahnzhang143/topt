@@ -40,6 +40,9 @@ export async function loadCommands() {
     if (payload && payload.commands) { setCommands(payload.commands); }
   } catch (err) { /* keep the built-in list */ }
 }
+
+// The empty state offers a few of these, so the list has to be readable from outside.
+export function getCommands() { return commands; }
 /* ---------------- palette ---------------- */
 
 export function createPalette(element) {
