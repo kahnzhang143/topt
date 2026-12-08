@@ -10,6 +10,7 @@ export function createSettings(options) {
   const agentSelect = options.agentSelect;
   const languageSelect = options.languageSelect;
   const themeSelect = options.themeSelect;
+  const accentSelect = options.accentSelect;
   const modeLabel = options.modeLabel;
   const advancedForm = options.advancedForm;
   const advancedSave = options.advancedSave;
@@ -68,7 +69,8 @@ export function createSettings(options) {
         agentSelect.appendChild(optionEl);
       });
       languageSelect.value = info.hasLanguage ? (info.language || "zh") : getLang();
-      themeSelect.value = document.documentElement.getAttribute("data-theme") || info.theme || "dark";
+      themeSelect.value = themeSelect.value || document.documentElement.getAttribute("data-theme") || info.theme || "dark";
+      if (accentSelect) { accentSelect.value = document.documentElement.getAttribute("data-accent") || "blue"; }
       modeLabel.textContent = info.readOnly ? t("setting.readOnly") : t("setting.readWrite");
       if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
     }).catch(function () {});
@@ -88,7 +90,11 @@ export function createSettings(options) {
     if (agentSelect.value) { tasks.push(postSessionChange("/api/agent", { agent: agentSelect.value })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
-    try { await postJson("/api/theme", { theme: themeSelect.value }); } catch (err) { /* best effort */ }
+    if (accentSelect) { services.applyAccent(accentSelect.value); }
+    // The server only knows dark/light, so "follow the system" is sent as the colour it
+    // currently resolves to (that keeps the CLI in step with what is on screen), while the
+    // page keeps following the OS locally.
+    try { await postJson("/api/theme", { theme: services.resolveTheme(themeSelect.value) }); } catch (err) { /* best effort */ }
     try {
       await Promise.all(tasks);
       services.setLanguage(languageSelect.value);

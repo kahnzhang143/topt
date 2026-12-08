@@ -26,6 +26,8 @@ const els = {
   agentName: $("agent-name"),
   projectName: $("project-name"),
   version: $("version"),
+  crumbProject: $("crumb-project"),
+  themeColor: $("theme-color"),
   settingsBtn: $("settings-btn"),
   connDot: $("conn-dot"),
   connText: $("conn-text"),
@@ -34,6 +36,7 @@ const els = {
   activityText: $("activity-text"),
   cancel: $("cancel"),
   usageChip: $("usage-chip"),
+  usagePopover: $("usage-popover"),
   messages: $("messages"),
   scrollBottom: $("scroll-bottom"),
   input: $("input"),
@@ -49,6 +52,7 @@ const els = {
   settingAgent: $("setting-agent"),
   settingLanguage: $("setting-language"),
   settingTheme: $("setting-theme"),
+  settingAccent: $("setting-accent"),
   settingMode: $("setting-mode"),
   advancedForm: $("advanced-form"),
   advancedSave: $("advanced-save"),
@@ -85,12 +89,46 @@ const state = {
 
 hydrateIcons();
 
-/* ---------------- theme ---------------- */
+/* ---------------- theme + accent ---------------- */
 
+const themeMedia = window.matchMedia("(prefers-color-scheme: light)");
+const ACCENTS = ["blue", "violet", "teal", "amber", "rose"];
+
+// The preference is "system" | "dark" | "light". It stays null until the user picks one, so
+// the server's theme (shared with the CLI) remains the default; once set, it is local and
+// wins over the server - including "system", which the server cannot express.
+let themePreference = null;
+
+function resolveTheme(preference) {
+  if (preference === "light" || preference === "dark") { return preference; }
+  return themeMedia.matches ? "light" : "dark";
+}
+
+function renderTheme(resolved) {
+  document.documentElement.setAttribute("data-theme", resolved);
+  // Mobile browsers paint the address bar from this, so it has to follow the theme.
+  if (els.themeColor) { els.themeColor.setAttribute("content", resolved === "light" ? "#eef1f7" : "#070a11"); }
+  if (els.settingTheme) { els.settingTheme.value = themePreference || resolved; }
+}
+
+// An explicit choice (the settings select, or a restored preference).
 function applyTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
-  try { localStorage.setItem("topt-theme", next); } catch (err) { /* ignore */ }
+  themePreference = (theme === "light" || theme === "dark") ? theme : "system";
+  try { localStorage.setItem("topt-theme", themePreference); } catch (err) { /* ignore */ }
+  renderTheme(resolveTheme(themePreference));
+}
+
+// A theme pushed by the server: it decides until the user has expressed a preference.
+function applyServerTheme(theme) {
+  if (themePreference) { return; }
+  renderTheme(theme === "light" ? "light" : "dark");
+}
+
+function applyAccent(accent) {
+  const next = ACCENTS.indexOf(accent) >= 0 ? accent : "blue";
+  document.documentElement.setAttribute("data-accent", next);
+  if (els.settingAccent) { els.settingAccent.value = next; }
+  try { localStorage.setItem("topt-accent", next); } catch { /* ignore */ }
 }
 
 function setLanguage(lang) {
@@ -100,9 +138,17 @@ function setLanguage(lang) {
   loadCurrentSession();
 }
 
+// The OS can switch while the page is open; only a "system" preference follows it.
+function onSystemThemeChange() {
+  if (themePreference === "system") { renderTheme(resolveTheme("system")); }
+}
+if (themeMedia.addEventListener) { themeMedia.addEventListener("change", onSystemThemeChange); }
+else if (themeMedia.addListener) { themeMedia.addListener(onSystemThemeChange); }
+
 try {
   const savedTheme = localStorage.getItem("topt-theme");
   if (savedTheme) { applyTheme(savedTheme); }
+  applyAccent(localStorage.getItem("topt-accent") || "blue");
 } catch (err) { /* ignore */ }
 
 /* ---------------- transcript + services ---------------- */
@@ -135,6 +181,8 @@ const services = {
   newSession: function () { newSession(); },
   clearView: function () { transcript.clear(); },
   applyTheme: applyTheme,
+  applyAccent: applyAccent,
+  resolveTheme: function (preference) { return resolveTheme(preference); },
   setLanguage: function (lang) { setLanguage(lang); },
   refreshState: function () { return refreshState(); },
   openSettingsTab: function (tab) { settings.open(tab); },
@@ -148,6 +196,7 @@ const settings = createSettings({
   agentSelect: els.settingAgent,
   languageSelect: els.settingLanguage,
   themeSelect: els.settingTheme,
+  accentSelect: els.settingAccent,
   modeLabel: els.settingMode,
   advancedForm: els.advancedForm,
   advancedSave: els.advancedSave,
@@ -250,26 +299,121 @@ function setBusy(busy) {
   if (!busy) { setActivity(null); }
 }
 
-/* ---------------- usage chip ---------------- */
+/* ---------------- usage chip + popover ---------------- */
+
+// What the popover shows: the resolved context figure plus whatever the caller knows. Kept
+// here so the chip and the popover never disagree.
+let usageInfo = null;
+
+function formatCount(value) {
+  const number = Number(value || 0);
+  if (!isFinite(number)) { return "0"; }
+  if (number >= 1000000) { return (number / 1000000).toFixed(1) + "M"; }
+  if (number >= 1000) { return (number / 1000).toFixed(1) + "k"; }
+  return String(Math.round(number));
+}
+
+function readUsageField(source, soft, hard) {
+  if (!source) { return null; }
+  if (source[soft] !== undefined && source[soft] !== null) { return Number(source[soft]); }
+  if (source[hard] !== undefined && source[hard] !== null) { return Number(source[hard]); }
+  return null;
+}
 
 function renderUsageChip(contextUsed, contextLimit, usage) {
   const info = usage || {};
+  const used = Number(contextUsed || info.contextUsed || 0);
+  usageInfo = {
+    contextUsed: used,
+    contextLimit: Number(contextLimit || 0),
+    input: readUsageField(info, "sessionInput", "input"),
+    output: readUsageField(info, "sessionOutput", "output"),
+    cacheRead: readUsageField(info, "cacheRead", "cacheRead")
+  };
+
   let label = "";
-  let title = "";
-  if (contextLimit) {
-    const percent = Math.min(100, Math.round(((contextUsed || info.contextUsed || 0) / contextLimit) * 100));
+  if (usageInfo.contextLimit) {
+    const percent = Math.min(100, Math.round((used / usageInfo.contextLimit) * 100));
     label = t("usage.context") + " " + percent + "%";
-    title = t("usage.context") + " " + (contextUsed || info.contextUsed || 0) + " / " + contextLimit;
-  } else if (info.sessionInput !== undefined || info.sessionOutput !== undefined) {
-    label = "tok " + (info.sessionInput || 0) + "/" + (info.sessionOutput || 0);
+  } else if (usageInfo.input !== null || usageInfo.output !== null) {
+    label = "tok " + formatCount(usageInfo.input) + "/" + formatCount(usageInfo.output);
   }
-  if (!label) { els.usageChip.classList.add("hidden"); return; }
+
+  if (!label) {
+    els.usageChip.classList.add("hidden");
+    closeUsagePopover();
+    return;
+  }
   els.usageChip.textContent = label;
-  els.usageChip.title = title || t("usage.title");
+  els.usageChip.title = t("usage.title");
   els.usageChip.classList.remove("hidden");
+  if (!els.usagePopover.classList.contains("hidden")) { renderUsagePopover(); }
 }
 
-els.usageChip.addEventListener("click", function () { settings.open("about"); });
+function usageRow(label, value) {
+  const row = document.createElement("div");
+  row.className = "pv-row";
+  const name = document.createElement("span");
+  name.className = "pv-label";
+  name.textContent = label;
+  const amount = document.createElement("b");
+  amount.className = "pv-value";
+  amount.textContent = value;
+  row.appendChild(name);
+  row.appendChild(amount);
+  return row;
+}
+
+function renderUsagePopover() {
+  const popover = els.usagePopover;
+  popover.textContent = "";
+  if (!usageInfo) { return; }
+
+  const head = document.createElement("div");
+  head.className = "pv-head";
+  head.textContent = t("usage.title");
+  popover.appendChild(head);
+
+  const rows = [];
+  if (usageInfo.input !== null) { rows.push(usageRow(t("usage.input"), formatCount(usageInfo.input))); }
+  if (usageInfo.output !== null) { rows.push(usageRow(t("usage.output"), formatCount(usageInfo.output))); }
+  if (usageInfo.cacheRead) { rows.push(usageRow(t("usage.cache"), formatCount(usageInfo.cacheRead))); }
+  if (usageInfo.contextLimit) {
+    const percent = Math.min(100, Math.round((usageInfo.contextUsed / usageInfo.contextLimit) * 100));
+    rows.push(usageRow(t("usage.context"), formatCount(usageInfo.contextUsed) + " / " + formatCount(usageInfo.contextLimit) + "  (" + percent + "%)"));
+  }
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "pv-empty";
+    empty.textContent = t("usage.none");
+    popover.appendChild(empty);
+    return;
+  }
+  rows.forEach(function (row) { popover.appendChild(row); });
+}
+
+function openUsagePopover() {
+  renderUsagePopover();
+  els.usagePopover.classList.remove("hidden");
+  els.usageChip.setAttribute("aria-expanded", "true");
+}
+
+function closeUsagePopover() {
+  els.usagePopover.classList.add("hidden");
+  els.usageChip.setAttribute("aria-expanded", "false");
+}
+
+els.usageChip.addEventListener("click", function (event) {
+  event.stopPropagation();
+  if (els.usagePopover.classList.contains("hidden")) { openUsagePopover(); }
+  else { closeUsagePopover(); }
+});
+// Clicking anywhere else, or pressing Esc, dismisses it (it is a glance, not a dialog).
+document.addEventListener("click", function (event) {
+  if (els.usagePopover.classList.contains("hidden")) { return; }
+  if (event.target === els.usageChip) { return; }
+  closeUsagePopover();
+});
 
 /* ---------------- state ---------------- */
 
@@ -292,6 +436,11 @@ async function refreshState() {
     els.agentName.textContent = info.agent || "—";
     els.projectName.textContent = (info.project || "").split(/[\\/]/).pop() || info.project || "—";
     els.projectName.title = info.project || "";
+    // The topbar shows where the session lives: workspace / session title.
+    if (els.crumbProject) {
+      els.crumbProject.textContent = (info.project || "").split(/[\\/]/).filter(Boolean).pop() || t("meta.none");
+      els.crumbProject.title = info.project || "";
+    }
     els.version.textContent = info.version || "—";
     els.sessionTitle.textContent = info.session ? (info.session.title || info.session.id) : t("session.untitled");
     els.sessionTitle.title = info.session ? info.session.id : "";
@@ -299,7 +448,7 @@ async function refreshState() {
     sidebar.setData(info);
     if (info.hasLanguage) { setLang(info.language || getLang()); }
     applyI18n(document);
-    if (info.theme) { applyTheme(info.theme); }
+    if (info.theme) { applyServerTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
     // The server owns the identity of the running turn: a reload mid-turn, or a chat
     // response that arrived before the first event, must pin Stop to the right turn. A
@@ -529,16 +678,41 @@ connectStream({
   onEvent: handleEvent
 });
 
-/* ---------------- sidebar (mobile) ---------------- */
+/* ---------------- sidebar (desktop collapse + mobile drawer) ---------------- */
+
+const narrowQuery = window.matchMedia("(max-width: 900px)");
 
 function openSidebar() { els.app.classList.add("sidebar-open"); }
 function closeSidebar() { els.app.classList.remove("sidebar-open"); }
 
-els.menuBtn.addEventListener("click", function () {
-  els.app.classList.toggle("sidebar-open");
-});
+// One shortcut, two behaviours: on a narrow viewport the sidebar is an overlay that slides
+// in, on a wide one it is a column that collapses. Keeping them separate is what made the
+// old Ctrl+B look broken on desktop (it toggled a class only the overlay styles used).
+function toggleSidebar() {
+  if (narrowQuery.matches) { els.app.classList.toggle("sidebar-open"); return; }
+  const collapsed = els.app.classList.toggle("sidebar-collapsed");
+  els.menuBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  try { localStorage.setItem("topt-sidebar", collapsed ? "collapsed" : "open"); } catch (err) { /* ignore */ }
+}
+
+function restoreSidebar() {
+  if (narrowQuery.matches) { return; }
+  try {
+    if (localStorage.getItem("topt-sidebar") === "collapsed") {
+      els.app.classList.add("sidebar-collapsed");
+      els.menuBtn.setAttribute("aria-expanded", "false");
+    }
+  } catch (err) { /* ignore */ }
+}
+
+els.menuBtn.addEventListener("click", toggleSidebar);
 els.sidebarClose.addEventListener("click", closeSidebar);
 els.sidebarScrim.addEventListener("click", closeSidebar);
+narrowQuery.addEventListener("change", function () {
+  // Crossing the breakpoint invalidates the collapse state of the other layout.
+  if (narrowQuery.matches) { els.app.classList.remove("sidebar-collapsed"); closeSidebar(); }
+  else { closeSidebar(); }
+});
 els.settingsBtn.addEventListener("click", function () { settings.open("general"); });
 els.newSession.addEventListener("click", newSession);
 els.sessionSearch.addEventListener("input", function () { sidebar.setQuery(els.sessionSearch.value); });
@@ -558,15 +732,23 @@ document.addEventListener("keydown", function (event) {
     composer.focus();
   } else if (event.key === "b" || event.key === "B") {
     event.preventDefault();
-    els.app.classList.toggle("sidebar-open");
+    toggleSidebar();
   } else if (event.key === "/") {
     event.preventDefault();
     showShortcuts();
   }
 });
 
+// Esc closes the transient layers, innermost first. The palette and the drawer already
+// handle their own Esc, so this only covers the usage popover.
+document.addEventListener("keydown", function (event) {
+  if (event.key !== "Escape") { return; }
+  if (!els.usagePopover.classList.contains("hidden")) { closeUsagePopover(); }
+});
+
 /* ---------------- boot ---------------- */
 
+restoreSidebar();
 applyI18n(document);
 loadCommands().then(function () { /* palette reads the refreshed list */ });
 // postSessionChange retries a rejected session change (409) once, after reloading the view

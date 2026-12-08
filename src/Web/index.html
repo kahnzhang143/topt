@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" id="theme-color" content="#070a11">
   <title>topt</title>
   <link rel="icon" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
@@ -43,18 +44,25 @@
 
     <main class="main">
       <header class="topbar">
-        <button class="icon-btn menu-btn" id="menu-btn" type="button" data-i18n-title="action.menu" aria-label="菜单" data-icon="menu"></button>
+        <button class="icon-btn menu-btn" id="menu-btn" type="button" data-i18n-title="action.toggleSidebar" aria-label="切换侧边栏" data-icon="menu"></button>
         <div class="status" title="">
           <span class="dot" id="conn-dot"></span>
           <span id="conn-text" data-i18n="conn.connecting">连接中…</span>
         </div>
-        <div class="session-title" id="session-title" data-i18n="session.untitled">新会话</div>
+        <nav class="crumbs" aria-label="位置">
+          <span class="crumb-project" id="crumb-project">—</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span class="session-title" id="session-title" data-i18n="session.untitled">新会话</span>
+        </nav>
         <div class="topbar-right">
           <div class="activity hidden" id="activity" aria-live="polite">
             <span class="spinner"></span>
             <span id="activity-text"></span>
           </div>
-          <button id="usage-chip" class="chip-btn hidden" type="button" title=""></button>
+          <div class="popover-wrap">
+            <button id="usage-chip" class="chip-btn hidden" type="button" aria-haspopup="true" aria-expanded="false" title=""></button>
+            <div class="popover hidden" id="usage-popover" role="dialog" aria-label="用量"></div>
+          </div>
           <button id="cancel" class="btn danger small hidden" type="button">
             <span class="btn-icon" data-icon="stop"></span><span data-i18n="action.stop">停止</span>
           </button>
@@ -132,8 +140,19 @@
           <label class="field">
             <span class="field-label" data-i18n="setting.theme">主题</span>
             <select id="setting-theme" class="select">
+              <option value="system" data-i18n="setting.system">跟随系统</option>
               <option value="dark" data-i18n="setting.dark">深色</option>
               <option value="light" data-i18n="setting.light">浅色</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label" data-i18n="setting.accent">强调色</span>
+            <select id="setting-accent" class="select">
+              <option value="blue" data-i18n="accent.blue">蓝</option>
+              <option value="violet" data-i18n="accent.violet">紫</option>
+              <option value="teal" data-i18n="accent.teal">青</option>
+              <option value="amber" data-i18n="accent.amber">琥珀</option>
+              <option value="rose" data-i18n="accent.rose">玫红</option>
             </select>
           </label>
           <div class="field">

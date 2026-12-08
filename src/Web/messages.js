@@ -203,9 +203,14 @@ export function createTranscript(options) {
     botAvatar.innerHTML = iconMarkup("bot", 15);
     const assistantBody = document.createElement("div");
     assistantBody.className = "assistant-body";
+    // The foot and the per-message actions share one row. Appending the actions straight to
+    // the body left a lone copy button floating under every finished turn.
+    const meta = document.createElement("div");
+    meta.className = "turn-meta";
     const foot = document.createElement("div");
     foot.className = "turn-foot hidden";
-    assistantBody.appendChild(foot);
+    meta.appendChild(foot);
+    assistantBody.appendChild(meta);
     assistantRow.appendChild(botAvatar);
     assistantRow.appendChild(assistantBody);
     turn.appendChild(assistantRow);
@@ -213,7 +218,7 @@ export function createTranscript(options) {
     container.appendChild(turn);
     autoScroll(true);
 
-    current = { el: turn, body: assistantBody, foot: foot, textBlock: null, reason: null, pending: [], questions: [], permissions: [], usage: null };
+    current = { el: turn, body: assistantBody, meta: meta, foot: foot, textBlock: null, reason: null, pending: [], questions: [], permissions: [], usage: null };
     return current;
   }
 
@@ -236,7 +241,7 @@ export function createTranscript(options) {
     md.appendChild(head);
     md.appendChild(tail);
     block.appendChild(md);
-    turn.body.insertBefore(block, turn.foot);
+    turn.body.insertBefore(block, turn.meta);
     turn.textBlock = { el: md, headEl: head, tailEl: tail, head: { headHtml: "", headLength: 0 }, text: "", queued: false };
     return turn.textBlock;
   }
@@ -288,7 +293,7 @@ export function createTranscript(options) {
       const pre = document.createElement("pre");
       details.appendChild(summary);
       details.appendChild(pre);
-      turn.body.insertBefore(details, turn.foot);
+      turn.body.insertBefore(details, turn.meta);
       turn.reason = { el: details, pre: pre, text: "" };
     }
     turn.reason.text += chunk;
@@ -335,7 +340,7 @@ export function createTranscript(options) {
     const card = buildToolCard(name, argsRaw);
     if (id) { card.el.setAttribute("data-id", id); }
     card.el.dataset.startedAt = String(card.startedAt);
-    turn.body.insertBefore(card.el, turn.foot);
+    turn.body.insertBefore(card.el, turn.meta);
     turn.pending.push(card);
     ensureCardTicker();
     autoScroll();
@@ -371,7 +376,7 @@ export function createTranscript(options) {
       onError: function (err) { showError(err && err.message ? err.message : String(err)); }
     });
     turn.questions.push(card);
-    turn.body.insertBefore(card.el, turn.foot);
+    turn.body.insertBefore(card.el, turn.meta);
     autoScroll(true);
     return card;
   }
@@ -404,7 +409,7 @@ export function createTranscript(options) {
       onError: function (err) { showError(err && err.message ? err.message : String(err)); }
     });
     turn.permissions.push(card);
-    turn.body.insertBefore(card.el, turn.foot);
+    turn.body.insertBefore(card.el, turn.meta);
     autoScroll(true);
     return card;
   }
@@ -503,7 +508,7 @@ export function createTranscript(options) {
     box.className = "notice error";
     box.innerHTML = iconMarkup("alert", 15) + "<div class=\"notice-body\"><b>" + escapeHtml(t("msg.error")) +
       "</b><p>" + escapeHtml(String(message || "")) + "</p></div>";
-    turn.body.insertBefore(box, turn.foot);
+    turn.body.insertBefore(box, turn.meta);
     autoScroll();
   }
 
@@ -573,7 +578,7 @@ export function createTranscript(options) {
         turn.el.querySelectorAll(".block.text .md").forEach(function (node) { parts.push(node.innerText); });
         return parts.join("\n\n");
       }));
-      turn.body.appendChild(actions);
+      turn.meta.appendChild(actions);
       turn.pending = [];
       current = null;
     }
@@ -611,7 +616,7 @@ export function createTranscript(options) {
         const note = document.createElement("div");
         note.className = "cancelled-note";
         note.textContent = t("msg.stopped");
-        live.body.insertBefore(note, live.foot);
+        live.body.insertBefore(note, live.meta);
       }
       endTurn(usage);
     });

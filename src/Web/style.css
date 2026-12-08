@@ -33,12 +33,24 @@
   --muted: #9aa4bb;
   --dim: #7c869c;
 
-  --accent: #5b9dff;
-  --accent-2: #8b7bff;
-  --accent-soft: rgba(91, 157, 255, 0.14);
-  --accent-line: rgba(91, 157, 255, 0.34);
-  --accent-ring: rgba(91, 157, 255, 0.26);
-  --accent-glow: rgba(91, 157, 255, 0.42);
+  /* One hue drives every accent surface, so switching the accent is one variable. The
+     lightness is per theme: on a dark panel the accent has to be BRIGHT (it is also used as
+     text and as a glow, and the primary button then carries dark text), while on a light
+     surface it has to be DARK enough for white text. Both were solved against WCAG AA.
+     See the [data-accent] / [data-theme][data-accent] blocks near the end of the file. */
+  --accent-h: 216;
+  --accent-s: 100%;
+  --accent-l: 68%;
+  --accent-2-h: 248;
+  --accent-2-s: 100%;
+  --accent-2-l: 76%;
+  --on-accent: #08101d;
+  --accent: hsl(var(--accent-h), var(--accent-s), var(--accent-l));
+  --accent-2: hsl(var(--accent-2-h), var(--accent-2-s), var(--accent-2-l));
+  --accent-soft: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.16);
+  --accent-line: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.36);
+  --accent-ring: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.26);
+  --accent-glow: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.42);
 
   --success: #3fce93;
   --success-soft: rgba(63, 206, 147, 0.13);
@@ -106,12 +118,14 @@
   --muted: #5b6780;
   --dim: #6d7789;
 
-  --accent: #2563eb;
-  --accent-2: #7c3aed;
-  --accent-soft: rgba(37, 99, 235, 0.10);
-  --accent-line: rgba(37, 99, 235, 0.32);
-  --accent-ring: rgba(37, 99, 235, 0.22);
-  --accent-glow: rgba(37, 99, 235, 0.28);
+  /* A dark accent on a light surface, and white text on the accent (>= 4.5:1 both ways). */
+  --accent-l: 52%;
+  --accent-2-l: 60%;
+  --on-accent: #ffffff;
+  --accent-soft: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.10);
+  --accent-line: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.32);
+  --accent-ring: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.22);
+  --accent-glow: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.28);
 
   --success: #0c8a5d;
   --success-soft: rgba(12, 138, 93, 0.11);
@@ -185,7 +199,8 @@ body {
 .btn.primary {
   background: linear-gradient(120deg, var(--accent), var(--accent-2));
   border-color: transparent;
-  color: #fff;
+  /* Solved per accent: a bright accent in dark mode needs dark text to stay legible. */
+  color: var(--on-accent);
   box-shadow: 0 6px 18px -8px var(--accent-glow), var(--sheen);
 }
 .btn.primary:hover { filter: brightness(1.07); box-shadow: 0 10px 26px -8px var(--accent-glow), var(--sheen); }
@@ -373,7 +388,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
   box-shadow: var(--sheen);
   z-index: 6;
 }
-.menu-btn { display: none; }
+.menu-btn { display: inline-flex; }
 .status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: none; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
 .dot.online { background: var(--success); box-shadow: 0 0 0 3px var(--success-ring); }
@@ -425,6 +440,7 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 
 .turn { margin-bottom: var(--sp-5); }
 .user-row, .assistant-row { display: flex; gap: var(--sp-3); }
+.user-row { flex-direction: row-reverse; }
 .assistant-row { margin-top: var(--sp-3); }
 
 .avatar {
@@ -441,22 +457,35 @@ input, select, textarea, button { font-family: inherit; outline: none; }
   margin-top: 2px;
   box-shadow: var(--shadow-sm);
 }
-.avatar.bot { background: linear-gradient(120deg, var(--accent), var(--accent-2)); color: #fff; border-color: transparent; box-shadow: 0 6px 16px -8px var(--accent-glow); }
+.avatar.bot { background: linear-gradient(120deg, var(--accent), var(--accent-2)); color: var(--on-accent); border-color: transparent; box-shadow: 0 6px 16px -8px var(--accent-glow); }
 
 .user-body, .assistant-body { min-width: 0; flex: 1; }
 .user-body {
-  background: var(--glass-2);
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius);
+  /* Right-aligned bubble that reads as "mine", so the assistant column keeps the width. */
+  flex: 0 1 auto;
+  max-width: min(78%, 680px);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius) var(--radius-xs) var(--radius) var(--radius);
   padding: 10px 14px;
   position: relative;
-  box-shadow: var(--shadow-sm), var(--sheen);
+  box-shadow: var(--shadow-sm);
 }
 .assistant-body { display: flex; flex-direction: column; gap: var(--sp-2); padding-top: 2px; }
 
 .msg-actions { display: flex; gap: 2px; opacity: 0; transition: opacity var(--t-fast); }
 .msg-actions.assistant-actions { opacity: 0.35; }
-.user-body .msg-actions { position: absolute; top: 6px; right: 6px; }
+.user-body .msg-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  /* The bubble is narrow, so the buttons sit on top of its text: give them their own chip
+     instead of letting the glyphs fight the paragraph. */
+  background: var(--glass-strong);
+  border-radius: var(--radius-xs);
+  padding: 1px 2px;
+  box-shadow: var(--shadow-sm);
+}
 .user-body:hover .msg-actions, .assistant-body:hover .msg-actions { opacity: 1; }
 
 .attach-badge { display: inline-flex; align-items: center; gap: 5px; margin-top: 8px; font-size: 11.5px; color: var(--accent); }
@@ -714,6 +743,9 @@ input, select, textarea, button { font-family: inherit; outline: none; }
   transition: border-color var(--t-fast), box-shadow var(--t-fast);
 }
 .composer-box:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-md); }
+/* The textarea must not draw its own outline inside the composer: the box already shows the
+   focus, and two nested rings read as a glitch. */
+#input:focus-visible { outline: none; }
 #input {
   flex: 1;
   min-height: 24px;
@@ -874,6 +906,107 @@ input, select, textarea, button { font-family: inherit; outline: none; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: content-box; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- Accent variants + layout ---------- */
+
+/* Hue per accent; the lightness stays theme-driven unless a hue needs its own (violet is
+   lighter in dark mode so it also passes as text on the panel). */
+[data-accent="violet"] { --accent-h: 262; --accent-2-h: 300; }
+[data-accent="teal"] { --accent-h: 174; --accent-2-h: 196; }
+[data-accent="amber"] { --accent-h: 34; --accent-2-h: 14; }
+[data-accent="rose"] { --accent-h: 336; --accent-2-h: 300; }
+
+[data-theme="dark"][data-accent="violet"] { --accent-l: 72%; --accent-2-l: 72%; }
+
+/* Light mode needs a darker, hue-specific accent: yellow and teal only reach white-text
+   contrast at low lightness, so they are solved per hue instead of shared. */
+[data-theme="light"][data-accent="violet"] { --accent-l: 60%; --accent-2-l: 45%; }
+[data-theme="light"][data-accent="teal"] { --accent-l: 26%; --accent-2-l: 34%; }
+[data-theme="light"][data-accent="amber"] { --accent-l: 34%; --accent-2-l: 43%; }
+[data-theme="light"][data-accent="rose"] { --accent-l: 45%; --accent-2-l: 41%; }
+
+/* Content column: use the extra room on very wide screens instead of leaving huge gutters. */
+@media (min-width: 1560px) {
+  :root { --content: 1040px; }
+}
+
+/* ---------- Topbar: status pill, breadcrumb, usage popover ---------- */
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 10px 4px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-pill);
+  background: var(--glass-2);
+  flex: none;
+}
+
+.crumbs { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.crumb-project {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13px;
+  flex: none;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.crumb-sep { color: var(--dim); flex: none; }
+.crumbs .session-title { min-width: 0; }
+
+.popover-wrap { position: relative; display: flex; }
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 210px;
+  padding: 10px 12px;
+  background: var(--glass-strong);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  z-index: 30;
+  animation: popIn 0.14s var(--ease);
+}
+@keyframes popIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.pv-head {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--dim);
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.pv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; font-size: 12.5px; padding: 3px 0; }
+.pv-label { color: var(--muted); }
+.pv-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+.pv-empty { color: var(--dim); font-size: 12px; }
+
+/* ---------- Turn meta row (foot + message actions on one line) ---------- */
+
+.turn-meta { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-height: 24px; }
+.turn-meta .msg-actions { opacity: 0.4; }
+.turn-meta:hover .msg-actions, .turn-meta:focus-within .msg-actions { opacity: 1; }
+
+/* ---------- Desktop sidebar collapse ---------- */
+
+/* The narrow-viewport overlay is a different mechanism (the .sidebar-open class); this one
+   only applies where the sidebar is a real column. */
+@media (min-width: 901px) {
+  .app { transition: grid-template-columns var(--t-mid); }
+  .app.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
+  /* The sidebar must stay a grid item: display:none would hand column 1 (the 0-width one)
+     to .main and squash the whole transcript. Clip it instead of removing it. */
+  .app.sidebar-collapsed .sidebar { padding: 0; border-right: 0; min-width: 0; overflow: hidden; }
+  .menu-btn { display: inline-flex; }
+}
 
 /* ---------- Glass upgrade ---------- */
 
