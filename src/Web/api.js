@@ -55,7 +55,17 @@ export function setSessionVersion(value) {
 // what the server actually has.
 export function setStaleSessionHandler(handler) { onStaleSession = handler; }
 
-export async function postSessionChange(url, body) {
+// A 409 means this view was built from a version the server has since moved past. Reloading and
+// repeating the request is only safe when the request names its own target: a rename carries
+// the session id, a model or agent change is absolute, so a retry lands on the same thing.
+//
+// A request whose meaning is *relative to the current session* must never be retried: /rewind
+// carries a turn count and /command a verb, so if the reload swapped the session under it, the
+// retry applies the user's action to a different conversation (rewinding B by the number of
+// turns the user counted in A). Those callers have to see the conflict, not have it papered
+// over, so the retry is opt-in rather than the default.
+export async function postSessionChange(url, body, options) {
+  const retryOnConflict = Boolean(options && options.retryOnConflict);
   const send = function () {
     const payload = Object.assign({}, body || {});
     if (sessionVersion >= 0) { payload.version = sessionVersion; }
@@ -66,11 +76,12 @@ export async function postSessionChange(url, body) {
   }
   catch (err) {
     if (!err || err.status !== 409) { throw err; }
-    // The session moved on since this view was built. Reload once and retry, so the user
-    // does not have to notice and repeat the change themselves.
+    // Reload either way: the version in hand is stale, so whatever the caller does next has to
+    // be based on what the server really has rather than on this view.
     if (onStaleSession) {
-      try { await onStaleSession(); } catch (inner) { /* retry with what we have */ }
+      try { await onStaleSession(); } catch (inner) { /* the caller still needs its error */ }
     }
+    if (!retryOnConflict) { throw err; }
     return send();
   }
 }

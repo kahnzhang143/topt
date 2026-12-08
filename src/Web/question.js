@@ -3,6 +3,7 @@
 import { postJson } from "./api.js";
 import { t } from "./i18n.js";
 import { toolIconMarkup } from "./icons.js";
+import { trackComposition, composingNow } from "./composition.js";
 
 export function createQuestionCard(spec, hooks) {
   const events = hooks || {};
@@ -104,7 +105,10 @@ export function createQuestionCard(spec, hooks) {
       input.className = "input question-input";
       input.placeholder = t("question.custom");
       input.addEventListener("input", function () { answers[index].text = input.value; });
+      trackComposition(input);
       input.addEventListener("keydown", function (event) {
+        // Enter during an IME composition commits the candidate, it does not submit the answer.
+        if (composingNow(input, event)) { return; }
         if (event.key === "Enter" && !event.shiftKey) {
           event.preventDefault();
           send();

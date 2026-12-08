@@ -555,6 +555,72 @@ test("usage: a duration is only shown for a positive number of seconds", () => {
   assertEqual("2m5s", messages.formatDuration(125), "a long turn reads as minutes");
 });
 
+/* ---------------- paging + tool-run folding ---------------- */
+
+test("paging: an earlier page is the turns just before the rendered window", () => {
+  assertEqual(30, messages.earlierWindow(50, 20).start, "a full page moves the base back");
+  assertEqual(20, messages.earlierWindow(50, 20).count, "the page size is the count");
+  // The base can never go negative: indexing below 0 renders an empty turn and a turn index
+  // that retry/edit would rewind the session to.
+  assertEqual(0, messages.earlierWindow(5, 20).start, "a short page stops at the start");
+  assertEqual(5, messages.earlierWindow(5, 20).count, "only the turns that exist are loaded");
+  assertEqual(0, messages.earlierWindow(0, 20).count, "nothing left to load");
+});
+
+test("paging: prepending keeps the reader where they were", () => {
+  // The inserted turns grow the content above the viewport, so the offset has to grow by the
+  // same amount. The old code skipped this at the very top, which jumped the view.
+  assertEqual(400, messages.scrollAfterPrepend(0, 100, 500), "at the top the offset still follows the insert");
+  assertEqual(1400, messages.scrollAfterPrepend(1000, 100, 500), "mid-history the reader stays put");
+  assertEqual(1000, messages.scrollAfterPrepend(1000, 500, 500), "nothing added, nothing moves");
+});
+
+test("tool runs: a short run stays open, a long one folds, a failure never hides", () => {
+  const short = messages.runCollapseDecisions([{ count: 2, failed: 0 }], false);
+  assertEqual(true, short[0], "two calls read better open");
+  const long = messages.runCollapseDecisions([{ count: 3, failed: 0 }], false);
+  assertEqual(false, long[0], "three calls fold once the turn is over");
+  const failed = messages.runCollapseDecisions([{ count: 9, failed: 1 }], false);
+  assertEqual(true, failed[0], "a failure keeps the group open so it is not missed");
+  const expanded = messages.runCollapseDecisions([{ count: 9, failed: 0 }], true);
+  assertEqual(true, expanded[0], "the expand-all preference wins");
+  // A turn with a group, a paragraph and another group: both runs are decided, not just the
+  // current one (the old code only looked at the last).
+  const many = messages.runCollapseDecisions([{ count: 5, failed: 0 }, null, { count: 1, failed: 0 }], false);
+  assertEqual(2, many.length, "null entries are skipped");
+  assertEqual(false, many[0], "the earlier group folds too");
+  assertEqual(true, many[1], "the later short run stays open");
+});
+
+/* ---------------- IME composition ---------------- */
+
+const composition = await import(pathToFileURL(path.join(webDir, "composition.js")).href);
+
+test("composition: the committed candidate is not the user pressing Enter", () => {
+  assertEqual(true, composition.isComposing({ isComposing: true }), "the standard flag");
+  assertEqual(true, composition.isComposing({ keyCode: 229 }), "the legacy report older browsers send");
+  assertEqual(false, composition.isComposing({ isComposing: false, keyCode: 13 }), "a real Enter");
+  assertEqual(false, composition.isComposing(null), "a missing event is not composing");
+});
+
+test("composition: the element remembers an open composition", () => {
+  // A minimal stand-in for the input: dataset plus the two composition listeners.
+  const listeners = {};
+  const input = {
+    dataset: {},
+    addEventListener: function (name, handler) { listeners[name] = handler; }
+  };
+  composition.trackComposition(input);
+  assert(listeners.compositionstart && listeners.compositionend, "both edges are watched");
+  assertEqual(false, composition.composingNow(input, { keyCode: 13 }), "a plain Enter is not composing");
+  listeners.compositionstart();
+  // Enter carries no isComposing flag here: the element state is what has to stop the handler,
+  // which is the case Chrome hits when the committing keydown arrives without the flag.
+  assertEqual(true, composition.composingNow(input, { keyCode: 13 }), "the open composition is what decides");
+  listeners.compositionend();
+  assertEqual(false, composition.composingNow(input, { keyCode: 13 }), "the composition closed");
+});
+
 /* ---------------- api (session version) ---------------- */
 let testAsync = async function (name, body) {
   tests++;
@@ -570,7 +636,7 @@ let testAsync = async function (name, body) {
 
 const api = await import(pathToFileURL(path.join(webDir, "api.js")).href);
 
-await testAsync("api: a session change carries the version and retries once on a conflict", async () => {
+await testAsync("api: a named target is retried once on a conflict", async () => {
   const calls = [];
   let reloads = 0;
   globalThis.fetch = async (url, init) => {
@@ -582,13 +648,34 @@ await testAsync("api: a session change carries the version and retries once on a
   };
   api.setSessionVersion(7);
   api.setStaleSessionHandler(async () => { reloads++; api.setSessionVersion(9); });
-  const result = await api.postSessionChange("/api/model", { model: "m" });
+  // /api/model is absolute: the retry cannot land on a different session.
+  const result = await api.postSessionChange("/api/model", { model: "m" }, { retryOnConflict: true });
   assertEqual(true, result.ok, "the retry succeeds");
   assertEqual(2, calls.length, "the request is retried once");
   assertEqual(7, calls[0].version, "the version the view was built from is sent");
   assertEqual(9, calls[1].version, "the retry uses the refreshed version");
   assertEqual("m", calls[1].model, "the body is kept across the retry");
   assertEqual(1, reloads, "the view is reloaded once");
+});
+
+await testAsync("api: a session-relative change is never replayed after a conflict", async () => {
+  const calls = [];
+  let reloads = 0;
+  globalThis.fetch = async (url, init) => {
+    calls.push(JSON.parse(init.body));
+    return { ok: false, status: 409, text: async () => "the session changed" };
+  };
+  api.setSessionVersion(4);
+  api.setStaleSessionHandler(async () => { reloads++; api.setSessionVersion(11); });
+  let failed = false;
+  try {
+    // The body is a turn count in the session the view was built from. Replaying it after the
+    // reload could rewind whatever session took its place, so it must reach the caller instead.
+    await api.postSessionChange("/api/session/rewind", { keepUserTurns: 0 });
+  } catch (err) { failed = err.status === 409; }
+  assert(failed, "the conflict is reported to the caller");
+  assertEqual(1, calls.length, "no retry is issued");
+  assertEqual(1, reloads, "the view is still refreshed so it is not left stale");
 });
 
 await testAsync("api: an unknown version is left out and a non-conflict is not retried", async () => {
@@ -599,10 +686,30 @@ await testAsync("api: an unknown version is left out and a non-conflict is not r
   };
   api.setSessionVersion(-1);
   let failed = false;
-  try { await api.postSessionChange("/api/agent", { agent: "build" }); } catch (err) { failed = true; }
+  try { await api.postSessionChange("/api/agent", { agent: "build" }, { retryOnConflict: true }); } catch (err) { failed = true; }
   assert(failed, "a 500 is reported to the caller");
   assertEqual(1, calls.length, "only a conflict is retried");
   assertEqual(undefined, calls[0].version, "an unknown version is not sent");
+});
+
+/* ---------------- theme contrast ---------------- */
+
+const contrast = await import(pathToFileURL(path.join(here, "contrast.js")).href);
+
+test("theme: every text token clears WCAG AA on the surface it is painted on", () => {
+  const css = fs.readFileSync(path.join(webDir, "style.css"), "utf8");
+  const result = contrast.auditContrast(css);
+  assert(result.rows.length > 60, "the audit found the tokens and the accent variants");
+  const report = result.failures.map((row) => row.label + " = " + row.ratio.toFixed(2)).join("; ");
+  assertEqual(0, result.failures.length, "below 4.5:1 -> " + report);
+});
+
+test("theme: the light primary button darkens on hover instead of eating its own contrast", () => {
+  const css = fs.readFileSync(path.join(webDir, "style.css"), "utf8");
+  assertMatch(/\[data-theme="light"\]\s*\.btn\.primary:hover\s*\{[^}]*brightness\(0\.9\d\)/, css,
+    "the light hover must darken the fill under a white label");
+  assertMatch(/\.btn\.primary:hover\s*\{[^}]*brightness\(1\.0\d\)/, css,
+    "the dark hover keeps brightening, because its label is dark");
 });
 
 console.log("");

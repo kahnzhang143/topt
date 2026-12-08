@@ -41,6 +41,34 @@ export function formatDuration(seconds) {
   return minutes + "m" + Math.round(value - minutes * 60) + "s";
 }
 
+// Whether each run of tool calls should be open once the turn is over. Three calls is where the
+// collapsed header starts taking less room than the cards it hides, so a shorter run is left
+// alone. A run that contains a failure always stays open: a failure the reader has to expand a
+// group to discover is a failure they will miss.
+export function runCollapseDecisions(runs, expandDetails) {
+  return (runs || []).filter(Boolean).map(function (run) {
+    return Boolean(expandDetails) || Number(run.failed || 0) > 0 || Number(run.count || 0) < 3;
+  });
+}
+
+// The page "show earlier turns" loads: the turns immediately before the first one rendered.
+// Pure so the window arithmetic is testable without a DOM, and so the base index can never go
+// negative (which would index undefined and render an empty turn).
+export function earlierWindow(baseIndex, pageSize) {
+  const base = Number(baseIndex) || 0;
+  const size = Number(pageSize) || 0;
+  const start = Math.max(0, base - size);
+  return { start: start, count: base - start };
+}
+
+// Where the reader has to be after `count` turns were inserted *above* them: the content moved
+// down by the height that was added, so the offset moves with it. The old code skipped this
+// whenever the reader happened to be at the very top, which left the view showing the turns it
+// had just scrolled past.
+export function scrollAfterPrepend(previousTop, previousHeight, nextHeight) {
+  return Number(previousTop) + (Number(nextHeight) - Number(previousHeight));
+}
+
 function parseArgs(raw) {
   if (raw === null || raw === undefined || raw === "") { return null; }
   if (typeof raw === "object") { return raw; }
@@ -174,6 +202,9 @@ export function createTranscript(options) {
   // Absolute index of the first rendered turn, so a turn element can still say which turn it
   // is when only a window of the history is in the DOM (retry/edit rewind by that index).
   let renderedBaseIndex = 0;
+  // Set while older turns are being prepended: the scroll position is restored by hand at the
+  // end of that, and the per-turn autoScroll would fight it (and jump to the bottom).
+  let batchRendering = false;
 
   function nearBottom() {
     if (!container) { return true; }
@@ -198,6 +229,7 @@ export function createTranscript(options) {
   }
 
   function autoScroll(force) {
+    if (batchRendering) { return; }
     if (force || nearBottom()) { scrollToBottom(); }
   }
 
@@ -260,13 +292,17 @@ export function createTranscript(options) {
     });
   }
 
-  function beginTurn(userText, imageCount) {
+  function beginTurn(userText, imageCount, absoluteIndex) {
     clearEmpty();
     const turn = document.createElement("article");
     turn.className = "turn";
     // Absolute index: retry/edit rewind by turn number, and when only a window of a long
-    // history is rendered the DOM position is not that number.
-    turn.dataset.turnIndex = String(renderedBaseIndex + container.querySelectorAll(".turn:not(.notice-turn)").length);
+    // history is rendered the DOM position is not that number. Prepending a page has to pass
+    // the index in, because at that moment the DOM already holds the turns *after* it.
+    const index = (absoluteIndex === undefined || absoluteIndex === null)
+      ? renderedBaseIndex + container.querySelectorAll(".turn:not(.notice-turn)").length
+      : absoluteIndex;
+    turn.dataset.turnIndex = String(index);
 
     const userRow = document.createElement("div");
     userRow.className = "user-row";
@@ -316,7 +352,7 @@ export function createTranscript(options) {
     container.appendChild(turn);
     autoScroll(true);
 
-    current = { el: turn, body: assistantBody, meta: meta, foot: foot, textBlock: null, reason: null, toolRun: null, lastToolCard: null, pending: [], questions: [], permissions: [], usage: null };
+    current = { el: turn, body: assistantBody, meta: meta, foot: foot, textBlock: null, reason: null, toolRun: null, allToolRuns: [], lastToolCard: null, pending: [], questions: [], permissions: [], usage: null };
     return current;
   }
 
@@ -450,10 +486,17 @@ export function createTranscript(options) {
     // The first call stays standalone; the second consecutive one starts a run and adopts the
     // first card, so a long burst of tool calls reads as one collapsible row instead of
     // burying the answer. A text or reasoning block ends the run (the callers reset it).
-    if (!turn.toolRun && turn.lastToolCard && turn.lastToolCard.parentNode === turn.body) {
+    const previous = turn.lastToolCard;
+    if (!turn.toolRun && previous && previous.el.parentNode === turn.body) {
       turn.toolRun = newToolRun(turn);
-      turn.toolRun.body.appendChild(turn.lastToolCard);
+      turn.toolRun.body.appendChild(previous.el);
       turn.toolRun.count = 1;
+      // The adopted card already belongs to the run, and it may already be finished: without
+      // this the failure it carries is invisible to the run's own counter, and the folded group
+      // hides a failed call behind a header that says nothing went wrong.
+      previous.run = turn.toolRun;
+      if (previous.ok === false) { turn.toolRun.failed += 1; }
+      updateToolRun(turn.toolRun);
     }
     if (turn.toolRun) {
       turn.toolRun.body.appendChild(card.el);
@@ -464,7 +507,7 @@ export function createTranscript(options) {
     else {
       turn.body.insertBefore(card.el, turn.meta);
     }
-    turn.lastToolCard = card.el;
+    turn.lastToolCard = card;
     turn.pending.push(card);
     ensureCardTicker();
     autoScroll();
@@ -499,6 +542,7 @@ export function createTranscript(options) {
     el.appendChild(body);
     turn.body.insertBefore(el, turn.meta);
     const run = { el: el, body: body, text: text, count: 0, failed: 0 };
+    turn.allToolRuns.push(run);
     updateToolRun(run);
     return run;
   }
@@ -614,6 +658,7 @@ export function createTranscript(options) {
     const ok = spec.ok !== false;
     const hasMs = spec.ms !== undefined && spec.ms !== null;
     const elapsed = hasMs ? Number(spec.ms) : Date.now() - card.startedAt;
+    card.ok = ok;
     card.el.classList.remove("running");
     card.el.classList.add(ok ? "done" : "failed");
     card.status.innerHTML = '<span class="dot-mini"></span>' + (hasMs ? escapeHtml(formatMs(elapsed)) : "");
@@ -783,8 +828,11 @@ export function createTranscript(options) {
         return parts.join("\n\n");
       }));
       turn.meta.appendChild(actions);
-      // A long run is folded once the turn is over; a short one stays readable as-is.
-      if (turn.toolRun && !expandDetails && turn.toolRun.count >= 3) { turn.toolRun.el.open = false; }
+      // Every run of the turn is folded at the end, not just the last one: a turn that ran a
+      // group, wrote a paragraph and then ran another left the first group open forever.
+      const runs = (turn.allToolRuns || []).filter(Boolean);
+      const decisions = runCollapseDecisions(runs, expandDetails);
+      runs.forEach(function (run, index) { run.el.open = decisions[index]; });
       turn.pending = [];
       current = null;
     }
@@ -800,6 +848,11 @@ export function createTranscript(options) {
       current = null;
       historyTurns = [];
       historyUsage = usage || null;
+      // The window state belongs to the history that was just replaced: leaving it behind made
+      // the first live turn of a new session inherit the old session's page offset and render
+      // with a turn index that did not exist.
+      renderedBaseIndex = 0;
+      pageSize = PAGE_SIZE;
       container.appendChild(emptyClone());
       lastUsage = usage || lastUsage;
       return;
@@ -811,41 +864,75 @@ export function createTranscript(options) {
     scrollToBottom();
   }
 
-  function earlierButton(count) {
+  function earlierButton() {
     const wrap = document.createElement("div");
     wrap.className = "earlier";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "btn ghost block";
-    button.textContent = t("session.earlier", count);
-    button.addEventListener("click", function () {
-      pageSize += PAGE_SIZE;
-      renderWindow(Math.max(0, historyTurns.length - pageSize));
-    });
+    button.textContent = t("session.earlier", renderedBaseIndex);
+    button.addEventListener("click", function () { prependEarlier(); });
     wrap.appendChild(button);
     return wrap;
   }
 
-  // Rebuilds the rendered window and keeps the reader where they were: prepending turns grows
-  // the content above the viewport, so the scroll position has to grow by the same amount.
+  // First paint of a freshly loaded session: the tail window of the history.
   function renderWindow(start) {
-    const previousTop = container.scrollTop;
-    const previousHeight = container.scrollHeight;
     container.innerHTML = "";
     emptyEl = null;
     current = null;
     renderedBaseIndex = start;
-    if (start > 0) { container.appendChild(earlierButton(start)); }
+    if (start > 0) { container.appendChild(earlierButton()); }
     for (let index = start; index < historyTurns.length; index++) {
-      renderHistoryTurn(historyTurns[index], index === historyTurns.length - 1);
-    }
-    if (previousTop > 0) {
-      container.scrollTop = previousTop + (container.scrollHeight - previousHeight);
+      renderHistoryTurn(historyTurns[index], index === historyTurns.length - 1, index);
     }
   }
 
-  function renderHistoryTurn(turn, isLast) {
-    beginTurn(turn.user, turn.images);
+  // "Show earlier turns" prepends the next page above what is already on screen instead of
+  // rebuilding the window. Rebuilding threw away everything that was not part of the saved
+  // history: a turn still streaming, the question or permission card the turn was blocked on,
+  // and any notice, so asking for older turns mid-turn silently dropped the live turn.
+  //
+  // The reader's place is kept by growing the scroll offset by however much was inserted above
+  // them, which is also why autoScroll is suppressed for the duration.
+  function prependEarlier() {
+    const window = earlierWindow(renderedBaseIndex, PAGE_SIZE);
+    if (!window.count) { return; }
+    const previousTop = container.scrollTop;
+    const previousHeight = container.scrollHeight;
+    const anchor = container.querySelector(".earlier");
+    // Rendering a historical turn runs beginTurn/endTurn, which would take `current` over and
+    // leave the live turn unreachable: the next streamed chunk, tool result or question answer
+    // would land in the turn the reader just scrolled to. The live turn is put back afterwards.
+    const liveTurn = current;
+    // New turns go *after* the button (so the affordance stays at the top) and before the
+    // turns that were already there.
+    let before = anchor ? anchor.nextSibling : container.firstChild;
+    batchRendering = true;
+    try {
+      for (let index = renderedBaseIndex - 1; index >= window.start; index--) {
+        const node = renderHistoryTurn(historyTurns[index], false, index);
+        container.insertBefore(node, before);
+        before = node;
+      }
+      renderedBaseIndex = window.start;
+      if (window.start === 0 && anchor && anchor.parentNode === container) {
+        container.removeChild(anchor);
+      }
+      else if (anchor) {
+        const label = anchor.querySelector("button");
+        if (label) { label.textContent = t("session.earlier", renderedBaseIndex); }
+      }
+      pageSize += PAGE_SIZE;
+      container.scrollTop = scrollAfterPrepend(previousTop, previousHeight, container.scrollHeight);
+    } finally {
+      current = liveTurn;
+      batchRendering = false;
+    }
+  }
+
+  function renderHistoryTurn(turn, isLast, absoluteIndex) {
+    beginTurn(turn.user, turn.images, absoluteIndex);
     const live = current;
     (turn.blocks || []).forEach(function (block) {
       if (block.type === "text") {
@@ -870,16 +957,17 @@ export function createTranscript(options) {
     }
     if (turn.usage) {
       endTurn(turn.usage);
-      return;
+      return live.el;
     }
     // No per-turn usage (a session written before it was recorded): only the last turn shows
     // the session totals, labelled as session totals, instead of every turn repeating them.
     if (isLast && historyUsage) {
       live.sessionTotals = true;
       endTurn(sessionUsageForFoot());
-      return;
+      return live.el;
     }
     endTurn(null);
+    return live.el;
   }
 
   // The session counters plus the model/window the server reported, so an older session can

@@ -1,6 +1,7 @@
 // Session list: search, switch, inline rename and delete.
 import { iconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
+import { trackComposition, composingNow } from "./composition.js";
 
 function relativeTime(iso) {
   if (!iso) { return ""; }
@@ -46,11 +47,16 @@ export function createSidebar(options) {
       if (save && value && value !== item.title) { options.onRename(item.id, value); }
       else { input.replaceWith(titleEl); }
     }
+    input.addEventListener("blur", function () { commit(true); });
+    // A title is exactly the kind of field that is typed with an IME: without this guard the
+    // committing Enter would save the old title, and Escape (used to cancel a candidate) would
+    // drop the rename.
+    trackComposition(input);
     input.addEventListener("keydown", function (event) {
+      if (composingNow(input, event)) { return; }
       if (event.key === "Enter") { event.preventDefault(); commit(true); }
       else if (event.key === "Escape") { event.preventDefault(); commit(false); }
     });
-    input.addEventListener("blur", function () { commit(true); });
   }
 
   function confirmDelete(item, button) {

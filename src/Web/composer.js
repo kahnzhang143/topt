@@ -3,6 +3,7 @@ import { iconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
 import { getJson } from "./api.js";
 import { matchCommands } from "./commands.js";
+import { trackComposition, composingNow } from "./composition.js";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -180,16 +181,11 @@ export function createComposer(options) {
   input.addEventListener("click", refreshPalette);
   input.addEventListener("blur", function () { setTimeout(function () { palette.close(); }, 120); });
 
-  // A Chinese (or Japanese/Korean) input method commits a candidate with Enter. That
-  // Enter must not send the message: it is part of composing, and the text is not there
-  // yet. `isComposing` is the standard flag, keyCode 229 is the legacy way browsers
-  // report it, and the composition events cover the rest.
-  let composing = false;
-  input.addEventListener("compositionstart", function () { composing = true; });
-  input.addEventListener("compositionend", function () { composing = false; });
+  // An IME commit is not the user pressing Enter (see composition.js).
+  trackComposition(input);
 
   input.addEventListener("keydown", function (event) {
-    if (composing || event.isComposing || event.keyCode === 229) { return; }
+    if (composingNow(input, event)) { return; }
     if (palette.isOpen() && event.key !== "Escape") {
       if (palette.keydown(event)) { return; }
     }

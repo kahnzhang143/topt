@@ -340,13 +340,16 @@ const sidebar = createSidebar({
   countEl: els.sessionCount,
   onOpen: function (id) { openSession(id); },
   onRename: function (id, title) {
-    postSessionChange("/api/session/rename", { id: id, title: title }).then(function () {
+    // Safe to retry after a conflict: the id names the session, so the retry cannot land on a
+    // different one.
+    postSessionChange("/api/session/rename", { id: id, title: title }, { retryOnConflict: true }).then(function () {
       toast(t("session.renamed"), "success");
       refreshState();
     }).catch(function (err) { toastError(err, t("toast.requestFailed")); });
   },
   onDelete: function (id) {
-    postSessionChange("/api/session/delete", { id: id }).then(function () {
+    // Also names its target, so a stale-view conflict is repeatable.
+    postSessionChange("/api/session/delete", { id: id }, { retryOnConflict: true }).then(function () {
       toast(t("session.deleted"), "success");
       refreshState();
       loadCurrentSession();
@@ -616,6 +619,10 @@ async function refreshState() {
     settings.refreshAbout(info);
     return info;
   } catch (err) {
+    // The session list still shows its placeholder rows, so the page reads as "loading"
+    // forever. Only replace them if nothing arrived: a failed background refresh must not wipe
+    // a list that is already on screen.
+    if (els.sessionList && els.sessionList.querySelector(".skeleton-row")) { showSessionListError(); }
     return null;
   }
 }
@@ -653,6 +660,9 @@ function currentTurnIndex(turnEl) {
 }
 
 async function rewindTo(keepTurns) {
+  // Deliberately not retried on a conflict: `keepUserTurns` is a count in *this* conversation,
+  // so replaying it after the view reloaded into another session would rewind the wrong one.
+  // A conflict is surfaced instead, and the transcript has been reloaded by then.
   await postSessionChange("/api/session/rewind", { keepUserTurns: keepTurns });
   await loadCurrentSession();
 }
@@ -834,27 +844,49 @@ connectStream({
 
 const narrowQuery = window.matchMedia("(max-width: 900px)");
 
-function openSidebar() { els.app.classList.add("sidebar-open"); }
-function closeSidebar() { els.app.classList.remove("sidebar-open"); }
+function openSidebar() { els.app.classList.add("sidebar-open"); syncSidebarInert(); }
+function closeSidebar() { els.app.classList.remove("sidebar-open"); syncSidebarInert(); }
+
+// A hidden sidebar is hidden visually, but it was still reachable by Tab: the desktop version
+// is only clipped (and the mobile one only slid off screen), so its search box, close button and
+// every session row stayed in the tab order and a keyboard user landed in a panel they cannot
+// see. `inert` removes the whole subtree from focus and from the accessibility tree; the CSS
+// also switches it to `visibility: hidden` for browsers without inert.
+function syncSidebarInert() {
+  if (!els.sidebar) { return; }
+  const hidden = narrowQuery.matches
+    ? !els.app.classList.contains("sidebar-open")
+    : els.app.classList.contains("sidebar-collapsed");
+  if (hidden) {
+    els.sidebar.setAttribute("inert", "");
+    els.sidebar.setAttribute("aria-hidden", "true");
+  }
+  else {
+    els.sidebar.removeAttribute("inert");
+    els.sidebar.removeAttribute("aria-hidden");
+  }
+}
 
 // One shortcut, two behaviours: on a narrow viewport the sidebar is an overlay that slides
 // in, on a wide one it is a column that collapses. Keeping them separate is what made the
 // old Ctrl+B look broken on desktop (it toggled a class only the overlay styles used).
 function toggleSidebar() {
-  if (narrowQuery.matches) { els.app.classList.toggle("sidebar-open"); return; }
+  if (narrowQuery.matches) { els.app.classList.toggle("sidebar-open"); syncSidebarInert(); return; }
   const collapsed = els.app.classList.toggle("sidebar-collapsed");
   els.menuBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
   try { localStorage.setItem("topt-sidebar", collapsed ? "collapsed" : "open"); } catch (err) { /* ignore */ }
+  syncSidebarInert();
 }
 
 function restoreSidebar() {
-  if (narrowQuery.matches) { return; }
+  if (narrowQuery.matches) { syncSidebarInert(); return; }
   try {
     if (localStorage.getItem("topt-sidebar") === "collapsed") {
       els.app.classList.add("sidebar-collapsed");
       els.menuBtn.setAttribute("aria-expanded", "false");
     }
   } catch (err) { /* ignore */ }
+  syncSidebarInert();
 }
 
 els.menuBtn.addEventListener("click", toggleSidebar);
@@ -864,6 +896,7 @@ narrowQuery.addEventListener("change", function () {
   // Crossing the breakpoint invalidates the collapse state of the other layout.
   if (narrowQuery.matches) { els.app.classList.remove("sidebar-collapsed"); closeSidebar(); }
   else { closeSidebar(); }
+  syncSidebarInert();
 });
 els.settingsBtn.addEventListener("click", function () { settings.open("general"); });
 els.newSession.addEventListener("click", newSession);
@@ -910,6 +943,29 @@ function showSessionSkeleton() {
     row.className = "skeleton-row";
     els.sessionList.appendChild(row);
   }
+}
+
+// ...but a placeholder that never resolves is worse than an error: it never says the request
+// failed and never offers a way out.
+function showSessionListError() {
+  if (!els.sessionList) { return; }
+  els.sessionList.innerHTML = "";
+  const box = document.createElement("div");
+  box.className = "hint list-error";
+  box.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = t("list.error");
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn ghost small";
+  retry.textContent = t("action.tryAgain");
+  retry.addEventListener("click", function () {
+    showSessionSkeleton();
+    refreshState();
+  });
+  box.appendChild(text);
+  box.appendChild(retry);
+  els.sessionList.appendChild(box);
 }
 
 restoreSidebar();

@@ -2,6 +2,7 @@
 import { iconMarkup } from "./icons.js";
 import { t, getLang, applyI18n } from "./i18n.js";
 import { getJson, postJson, postSessionChange } from "./api.js";
+import { trackComposition, composingNow } from "./composition.js";
 
 export function createSettings(options) {
   const el = options.el;
@@ -32,17 +33,70 @@ export function createSettings(options) {
   const shortcutsBtn = options.shortcutsBtn;
 
   let lastFocus = null;
+  // What the server last confirmed for the general tab. Save posts only the fields that
+  // actually changed: sending model and agent on a theme-only save made the server re-apply an
+  // unchanged model, which bumps the session version, which can then conflict with the very
+  // request that caused it.
+  const savedGeneral = { model: null, agent: null };
+  // Each panel list answers its own request, and each answers a *different* one every time the
+  // user types in a filter box; the counter is what stops a slow first answer from painting
+  // over a newer one.
+  const listTokens = { memory: 0, skills: 0, mcp: 0 };
 
   // The drawer lists come from the server, so they get placeholders while the request is in
-  // flight instead of an empty panel.
-  function skeletonList(listEl, rows) {
+  // flight instead of an empty panel. A list needs all four states, though: the skeleton used
+  // to be the *only* state on failure (the catch swallowed the error), so a server that never
+  // answered left rows animating forever and read as a hung page.
+  function renderListState(listEl, kind, spec) {
     if (!listEl) { return; }
     listEl.innerHTML = "";
-    for (let index = 0; index < (rows || 3); index++) {
-      const row = document.createElement("div");
-      row.className = "skeleton-row";
-      listEl.appendChild(row);
+    if (kind === "loading") {
+      for (let index = 0; index < ((spec && spec.rows) || 3); index++) {
+        const row = document.createElement("div");
+        row.className = "skeleton-row";
+        listEl.appendChild(row);
+      }
+      return;
     }
+    if (kind === "empty") {
+      const hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = (spec && spec.text) || t("list.empty");
+      listEl.appendChild(hint);
+      return;
+    }
+    if (kind === "error") {
+      const box = document.createElement("div");
+      box.className = "hint list-error";
+      box.setAttribute("role", "alert");
+      const text = document.createElement("span");
+      text.textContent = t("list.error");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn ghost small";
+      retry.textContent = t("action.tryAgain");
+      retry.addEventListener("click", function () { if (spec && spec.retry) { spec.retry(); } });
+      box.appendChild(text);
+      box.appendChild(retry);
+      listEl.appendChild(box);
+      return;
+    }
+    // "data": the caller fills the list itself.
+  }
+
+  // Wraps the request so the three states are applied consistently and the newest answer wins.
+  function loadInto(listEl, name, request, render, spec) {
+    const token = ++listTokens[name];
+    renderListState(listEl, "loading", spec);
+    return request().then(function (info) {
+      if (token !== listTokens[name]) { return; }
+      render(info);
+    }).catch(function () {
+      if (token !== listTokens[name]) { return; }
+      renderListState(listEl, "error", {
+        retry: function () { if (spec && spec.retry) { spec.retry(); } }
+      });
+    });
   }
 
   function activateTab(name) {
@@ -85,6 +139,8 @@ export function createSettings(options) {
       if (accentSelect) { accentSelect.value = document.documentElement.getAttribute("data-accent") || "blue"; }
       modeLabel.textContent = info.readOnly ? t("setting.readOnly") : t("setting.readWrite");
       if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
+      savedGeneral.model = info.model || null;
+      savedGeneral.agent = info.agent || null;
     }).catch(function () {});
   }
 
@@ -98,8 +154,19 @@ export function createSettings(options) {
 
   async function saveGeneral() {
     const tasks = [];
-    if (modelSelect.value) { tasks.push(postSessionChange("/api/model", { model: modelSelect.value })); }
-    if (agentSelect.value) { tasks.push(postSessionChange("/api/agent", { agent: agentSelect.value })); }
+    // Model and agent name their own value, so a stale-view conflict can be retried safely.
+    // They are also only sent when they differ from what the server last reported, so saving a
+    // theme change does not churn the session.
+    const model = modelSelect.value;
+    if (model && model !== savedGeneral.model) {
+      tasks.push(postSessionChange("/api/model", { model: model }, { retryOnConflict: true }));
+      savedGeneral.model = model;
+    }
+    const agent = agentSelect.value;
+    if (agent && agent !== savedGeneral.agent) {
+      tasks.push(postSessionChange("/api/agent", { agent: agent }, { retryOnConflict: true }));
+      savedGeneral.agent = agent;
+    }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
     if (accentSelect) { services.applyAccent(accentSelect.value); }
@@ -118,11 +185,11 @@ export function createSettings(options) {
   }
 
   function renderMemory(items) {
-    memoryList.innerHTML = "";
     if (!items || !items.length) {
-      memoryList.innerHTML = '<div class="hint">' + t("memory.empty") + "</div>";
+      renderListState(memoryList, "empty", { text: t("memory.empty") });
       return;
     }
+    memoryList.innerHTML = "";
     items.forEach(function (item) {
       const row = document.createElement("div");
       row.className = "item";
@@ -158,9 +225,10 @@ export function createSettings(options) {
   }
 
   function loadMemory(query) {
-    skeletonList(memoryList);
     const url = "/api/memory" + (query ? "?query=" + encodeURIComponent(query) : "");
-    getJson(url).then(function (info) { renderMemory(info.items || []); }).catch(function () {});
+    return loadInto(memoryList, "memory", function () { return getJson(url); }, function (info) {
+      renderMemory(info.items || []);
+    }, { retry: function () { loadMemory(query); } });
   }
 
   function addMemory() {
@@ -176,12 +244,12 @@ export function createSettings(options) {
   }
 
   function renderSkills(items) {
-    skillList.innerHTML = "";
     skillDetail.classList.add("hidden");
     if (!items || !items.length) {
-      skillList.innerHTML = '<div class="hint">' + t("skills.empty") + "</div>";
+      renderListState(skillList, "empty", { text: t("skills.empty") });
       return;
     }
+    skillList.innerHTML = "";
     items.forEach(function (item) {
       const row = document.createElement("div");
       row.className = "item";
@@ -213,16 +281,17 @@ export function createSettings(options) {
   }
 
   function loadSkills() {
-    skeletonList(skillList);
-    getJson("/api/skills").then(function (info) { renderSkills(info.items || []); }).catch(function () {});
+    return loadInto(skillList, "skills", function () { return getJson("/api/skills"); }, function (info) {
+      renderSkills(info.items || []);
+    }, { retry: loadSkills });
   }
 
   function renderMcp(items) {
-    mcpList.innerHTML = "";
     if (!items || !items.length) {
-      mcpList.innerHTML = '<div class="hint">' + t("mcp.empty") + "</div>";
+      renderListState(mcpList, "empty", { text: t("mcp.empty") });
       return;
     }
+    mcpList.innerHTML = "";
     items.forEach(function (item) {
       const row = document.createElement("div");
       row.className = "item";
@@ -260,8 +329,9 @@ export function createSettings(options) {
   }
 
   function loadMcp() {
-    skeletonList(mcpList);
-    getJson("/api/mcp").then(function (info) { renderMcp(info.items || []); }).catch(function () {});
+    return loadInto(mcpList, "mcp", function () { return getJson("/api/mcp"); }, function (info) {
+      renderMcp(info.items || []);
+    }, { retry: loadMcp });
   }
 
   const GROUP_ORDER = ["runtime", "output", "search", "interface", "memory"];
@@ -458,7 +528,9 @@ export function createSettings(options) {
   saveBtn.addEventListener("click", saveGeneral);
   advancedSave.addEventListener("click", saveAdvanced);
   memorySearchBtn.addEventListener("click", function () { loadMemory(memorySearch.value.trim()); });
+  trackComposition(memorySearch);
   memorySearch.addEventListener("keydown", function (event) {
+    if (composingNow(memorySearch, event)) { return; }
     if (event.key === "Enter") { loadMemory(memorySearch.value.trim()); }
   });
   memoryAdd.addEventListener("click", addMemory);

@@ -2,6 +2,7 @@
 import { iconMarkup } from "./icons.js";
 import { t } from "./i18n.js";
 import { getJson, postJson, postSessionChange } from "./api.js";
+import { trackComposition, composingNow } from "./composition.js";
 
 let commands = [
   { name: "/help", description: "Show commands and tips" },
@@ -157,6 +158,10 @@ export function createCommandBar(options) {
     row.className = "cmdbar-item" + (index === selected ? " selected" : "");
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", index === selected ? "true" : "false");
+    // The list is not a tab stop: the input keeps focus (it is the only focusable control in
+    // the dialog), and aria-activedescendant points at the highlighted row instead.
+    row.tabIndex = -1;
+    row.id = "cmdbar-option-" + index;
     row.innerHTML = '<span class="palette-icon">' + iconMarkup(item.icon || "chevronRight", 15) + "</span>" +
       '<span class="palette-main"><span class="palette-title"></span><span class="palette-sub"></span></span>' +
       '<span class="cmdbar-kind"></span>';
@@ -178,9 +183,22 @@ export function createCommandBar(options) {
       empty.className = "palette-empty";
       empty.textContent = t("cmd.none");
       listEl.appendChild(empty);
+      // Nothing is highlighted, so nothing should be announced as the active row.
+      input.removeAttribute("aria-activedescendant");
       return;
     }
-    visible.forEach(function (item, index) { listEl.appendChild(rowFor(item, index)); });
+    let selectedEl = null;
+    visible.forEach(function (item, index) {
+      const row = rowFor(item, index);
+      if (index === selected) { selectedEl = row; }
+      listEl.appendChild(row);
+    });
+    if (selectedEl) { input.setAttribute("aria-activedescendant", selectedEl.id); }
+    // Walking past the visible rows with the arrow keys has to bring the selection back into
+    // view: the list scrolls once it is longer than the panel.
+    if (selectedEl && selectedEl.scrollIntoView) {
+      selectedEl.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function filter(query) {
@@ -213,7 +231,10 @@ export function createCommandBar(options) {
   function isOpen() { return !el.classList.contains("hidden"); }
 
   input.addEventListener("input", function () { filter(input.value); });
+  trackComposition(input);
   input.addEventListener("keydown", function (event) {
+    // Enter during an IME composition picks a candidate; it must not run the highlighted row.
+    if (composingNow(input, event)) { return; }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (visible.length) { selected = (selected + 1) % visible.length; render(); }
@@ -225,6 +246,12 @@ export function createCommandBar(options) {
     else if (event.key === "Enter") {
       event.preventDefault();
       if (visible.length) { choose(visible[selected]); }
+    }
+    else if (event.key === "Tab") {
+      // aria-modal="true" promises the rest of the page is inert, so Tab has to stay inside:
+      // the input is the only focusable control here, hence the wrap back onto itself.
+      event.preventDefault();
+      input.focus();
     }
     else if (event.key === "Escape") {
       event.preventDefault();
@@ -287,7 +314,8 @@ export function createDispatcher(services) {
       }
       case "/model":
         if (!args) { services.openSettingsTab("general"); return true; }
-        await postSessionChange("/api/model", { model: args });
+        // Absolute change, so a stale-view conflict is repeatable.
+        await postSessionChange("/api/model", { model: args }, { retryOnConflict: true });
         services.refreshState();
         services.toast(t("meta.model") + ": " + args, "success");
         return true;
@@ -328,7 +356,7 @@ export function createDispatcher(services) {
       }
       case "/agent":
         if (!args) { services.openSettingsTab("general"); return true; }
-        await postSessionChange("/api/agent", { agent: args });
+        await postSessionChange("/api/agent", { agent: args }, { retryOnConflict: true });
         services.refreshState();
         services.toast(t("meta.agent") + ": " + args, "success");
         return true;

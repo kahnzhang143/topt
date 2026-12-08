@@ -32,13 +32,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 ## 前端测试
 
-前端模块（Markdown 渲染、i18n、图标、权限卡、turngate、API 客户端与并排 diff 配对）用零依赖的 Node 运行器测试：
+前端模块（Markdown 渲染、i18n、图标、权限卡、turngate、命令面板 / 问答卡的输入法组合守卫、消息分页与工具分组决策、API 客户端的会话变更重试策略、主题对比度）用零依赖的 Node 运行器测试：
 
 ```powershell
 node tests\js\run-js-tests.mjs
 ```
 
-只有**不依赖 DOM** 的模块在这里自动测；依赖 DOM 的部分（消息渲染、分页、命令面板、主题切换）通过启动 `topt -Web` 核对——这部分没有自动断言，改动时请手动过一遍。
+`tests/js/contrast.js` 直接从 `src/Web/style.css` 读 token，把半透明的 `--glass*` / `--accent-soft` 按真实背景展平后，逐个校验「文字 token × 它真正落在的表面」以及「按钮渐变两端 × 悬停后的亮度」，低于 WCAG AA（4.5:1）即失败。它**读的是样式表本身**而不是复制的常量，所以改 token 会让测试跟着变；把 `--dim` 或某个 accent 调暗、或把浅色主题的主按钮悬停改回「变亮」，这个测试会立刻红。
+
+需要在**真实浏览器**里驱动 DOM 的部分（分页不丢实时回合、工具分组的展开/收起、隐藏侧栏的 `inert`、命令面板的焦点陷阱与 `aria-activedescendant`、抽屉列表的四态与重试）用无头 Edge 跑：起一个只服务 `src/Web` + mock `/api/*` 的静态服务器，页面加载后执行一段脚本，把断言结果 `fetch` 回 `/__selftest`，服务器写文件、命令行读回。这部分**不在 CI 里**（CI 不装浏览器），是改动这些交互时的手工验收手段；`docs/repair-log.md` 第十九轮的「验收」一节记录了每个断言的实际取值。
+
+同时依赖 DOM 但无法用脚本稳定触发的观感问题（玻璃层次、动效、窄屏布局）仍以启动 `topt -Web` 肉眼核对为准。
 
 ---
 

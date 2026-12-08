@@ -329,7 +329,7 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 |---|---|---|
 | F14 | 旧摘要在生成新摘要**之前**就被 `systemMessages` 过滤掉，之后在过滤后的数组里找 `previous_summary` 必然找不到；fallback 分支也不带旧自由文本；`nonSystem -le 12` 的早退先于「单回合超窗」检查 | 在构造 `systemMessages` **之前**从 `$working` 捕获旧摘要；新摘要输入与 fallback 正文都继承它（fallback 去掉外层标签后拼上截断说明）；两处早退之前统一做 fit 检查，单条超大消息直接给预算错误 |
 | F11 | `forget` 仍在事务外「先读后写」，能覆盖并发新增 | `forget` 改为与 `Add-OcMemory` 用**同一把文件事务**并在**锁内重读**；`Backup-OcCorruptFile` 现在返回成功/失败，备份失败时**抛错**，而不是把不可恢复的数据静默当空 |
-| F09 | API worker 用的是自己那份 `$script:Session` 旧快照，串行 Action 仍会把旧 title/messages 写回；前端没有把 `sessionVersion` 作为变更的预条件；回合结束不递增该版本 | 新增 `Set-OcSessionModel` / `Remove-OcSessionTurns`：**锁内按 `State.SessionId` 重读**、只写自己那个字段（原子上写）；`/api/command` 的 compact 同样重读；回合结束在 `BusyLock` 内递增 `sessionVersion`；前端 `postSessionChange` 带上版本，409 时重载一次视图后重试一次 |
+| F09 | API worker 用的是自己那份 `$script:Session` 旧快照，串行 Action 仍会把旧 title/messages 写回；前端没有把 `sessionVersion` 作为变更的预条件；回合结束不递增该版本 | 新增 `Set-OcSessionModel` / `Remove-OcSessionTurns`：**锁内按 `State.SessionId` 重读**、只写自己那个字段（原子上写）；`/api/command` 的 compact 同样重读；回合结束在 `BusyLock` 内递增 `sessionVersion`；前端 `postSessionChange` 带上版本，409 时重载一次视图后重试一次（**第十九轮 UX04 复核后收窄**：只对自带目标、幂等的请求重放，`rewind` / `/api/command` 不再跨界重发，详见下一轮） |
 | F21 | 追加一次 hash 后不再复查，合法名与生成名重合时会静默覆盖（`a_b` + `a_b__5125f722` + `a-b`） | 生成候选名后**反复确认唯一**（`__<hash>`、`_1`、`_2`…），仍冲突则**拒绝注册并警告**，绝不覆盖；Stop 只注销本 server 拥有的工具 |
 | F17 | `ReadLineAsync` 先分配完整一行；SSE 行 / 事件 / 总文本没有统一上限 | `Read-OcSseStream` 改为**分块读取并自行切分 CR / LF / CRLF**，带**单行上限**（1 MB）与**整流上限**（64 MB），超限抛错而不是静默截断；仍会在看到完成标记时提前停止 |
 | F08 | 末尾「还是当前回合才解锁」与指针清空仍是未同步的 check-then-write | 指针比较 / 清空与解锁一起放进 `State.BusyLock`（与 chat start 同一把锁），回合自身的 finally 也在锁内比较后释放 |
@@ -353,3 +353,36 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 - MCP 命名在 16 个候选名内仍不唯一时选择**拒绝注册**（跳过并警告），不做无限生成
 - F08 的原子性由「与 chat start 共用同一把锁」保证；只读黑盒无法稳定构造「检查与写入之间被抢占」的微窗口，故本轮未加针对该窗口的单测（既有 F08-R 用例保持通过）
 - 文件事务的 fallback 只在**同进程**内互斥；命名 mutex 不可用的平台不提供跨进程保证
+
+## 第十九轮迭代（2026-12-08）
+
+来源：`topt_ui_and_feature_review_2a9e4e1_20261208.html`（针对 Web UI 刷新一轮后的 `2a9e4e1`）。逐条复核后**七项全部属实**（含它自己未列出的两处同源缺口），本轮全部修掉。
+
+| ID | 问题 | 本轮修复 |
+|---|---|---|
+| UX01 | 「加载更早」用 `renderWindow` 清空 `container` 后只按 `historyTurns` 重建：正在流式输出的回合、未答的提问/授权卡、`notice` 全部被删；`beginTurn` 内部强制滚到底，`previousTop=0` 时又不恢复锚点；`renderTurns([])` 不重置 `renderedBaseIndex`/`pageSize`，新会话第一个实时回合会拿到 `index=25` | 改为**前插**：新增 `prependEarlier` 把上一页插到已有节点**之前**，保留当前 `turn` 对象（含 `pending` 卡）与流式文本；`batchRendering` 期间 `autoScroll` 不生效，结束后按「插入了多高就往下挪多少」恢复锚点（包括 `scrollTop=0`）；`beginTurn` 接受显式绝对序号；空历史分支重置窗口状态。滚动/范围计算提成纯函数 `earlierWindow` / `scrollAfterPrepend` 以便单测。**复核时另发现一处更严重的同类缺陷并修掉**：前插会跑 `beginTurn`/`endTurn`，把模块级的 `current` 换成历史回合，于是下一个流式分片、工具结果、问题回答会写进「用户刚翻到的那一页」——`prependEarlier` 现在保存并还原 `current` |
+| UX02 | 第一张卡片被收进分组时没有 `card.run`，也没把它已完成的状态同步进 `run.failed`，于是「首卡失败」的分组没有红标且被折叠；`turn.lastToolCard` 存的是元素；`endTurn` 只看 `turn.toolRun`（最后一组），且最终正文 `startTextBlock` 会把 `turn.toolRun` 置空，导致三卡成功组反而**保持展开** | `lastToolCard` 改存卡片对象，收编时绑定 `card.run` 并从卡片自身状态同步 `failed`（`card.ok`）；`turn.allToolRuns` 记录整个回合的每一组，`endTurn` 对**所有**组求值；收起规则提成纯函数 `runCollapseDecisions`：`count >= 3` 且**无失败**且未开「全部展开」才收起，有失败的组强制展开 |
+| UX03 | 命令面板与问答卡自建 keydown 没有输入法组合判断：中文候选的确认 Enter 会直接执行命令 / 提交回答；侧栏改名与记忆搜索同样 | 新增 `src/Web/composition.js`（`isComposing` + `trackComposition` + `composingNow`，同时看 `isComposing`、`keyCode 229` 与元素上的组合状态），composer 迁移过来，命令面板 / 问答卡 / 侧栏改名 / 记忆搜索四处补上守卫；组合期间不接管 Enter / 方向键 / Esc |
+| UX04 | `postSessionChange` 把**所有** 409 都当可重试：先 `onStaleSession` 刷新（可能已切到另一个会话），再用同一个 body 只换 version 重发。`/api/session/rewind` 的 body 是「本会话的第 N 个回合」，于是 A 的回退会作用到 B；`/api/command` 的 compact/undo 同理 | 重试改为**显式 opt-in**（`{ retryOnConflict: true }`）：只有自带目标、幂等的请求开（rename / delete / model / agent），`rewind`、`/api/command`、`new`、`open` 一律不重放，冲突照常抛给调用方提示。冲突时仍然会刷新视图（否则版本还是旧的），只是不再重发。另外设置里保存只提交**真正改过**的 model / agent，改主题不再顺带触发一次模型变更与历史重建 |
+| UX05 | 三个抽屉列表先铺骨架屏、`catch` 为空：请求失败就永远停在 loading，既不报错也不能重试，看起来像卡死 | 新增 `renderListState`（loading / empty / error+重试）与 `loadInto`（每个列表一个递增 token，过期响应不得覆盖当前 tab），记忆 / Skill / MCP 三处接上；会话列表 `/api/state` 失败时也把骨架换成错误 + 重试，但**只在该列表还停在骨架时**替换，后台刷新失败不会抹掉已经在屏幕上的列表 |
+| UX06 | 折叠的侧栏只是被 `overflow: hidden` 裁掉、移动端只是 `translateX(-100%)`，里面的搜索框、关闭按钮和每个会话行仍在 Tab 顺序里；命令面板声明了 `aria-modal="true"` 却没有焦点陷阱，也没有 `aria-activedescendant` / `scrollIntoView` | 侧栏按当前布局判定可见性后同步 `inert` + `aria-hidden`（CSS 再加 `visibility: hidden`，移动端用延迟切换让滑出动画照常播）；命令面板选项 `tabindex="-1"`、带 id、选中项写进 `aria-activedescendant` 并 `scrollIntoView({block:"nearest"})`，Tab 收回输入框 |
+| UX07 | 注释里「全部 WCAG AA 已反解」过强：token 只对着 `--panel` 验过。`--dim` 在 `--panel-2` 上深色 4.45、浅色 4.21，浅色 `--bg` 上 3.99；浅色主按钮渐变末端白字 violet 3.83、teal 4.52、amber 4.67、rose 4.53，统一的 `brightness(1.07)` 悬停把每个色相都压到 ~4.1 | 按**文字真正落在的表面**（panel / panel-2 / bg / 展平后的 glass、glass-2 / accent-soft）重新反解：深色 `--dim` → `#828ba0`、浅色 `--dim` → `#626b7b`（浅色 `--muted` 一并压深到 `#4e596e`，否则第二、第三级文字只差 0.3:1、读起来是同一级）；浅色 accent 填充色与**新的文字色 token** `--accent-text` 分开反解（填充色要压得住白字，文字色要在白底上读得清，两者要求相反），给出每个色相的取值；浅色主按钮悬停改为**变暗** `brightness(0.94)`，深色保持变亮 |
+
+**验收（前端 30 → 43 个用例 + 无头 Edge 交互脚本）**：
+
+- 主题对比度（`tests/js/contrast.js`，**进 CI**）：深/浅 × 5 个 accent × 文字 token × 5 个表面 + 渐变两端 × 悬停，全部 ≥ 4.5:1；并断言浅色悬停是变暗、深色是变亮（避免有人把方向改回去）
+- 纯函数：`earlierWindow`（整页 / 不足一页 / 已到顶）、`scrollAfterPrepend`（顶部、中部、未插入）、`runCollapseDecisions`（2 张不收起 / 3 张收起 / 有失败强制展开 / 开「全部展开」不收起 / 多组只跳过 `null`）、`isComposing` + `composingNow`（标准标志、`keyCode 229`、元素上的组合状态）
+- API：带目标的重试一次且带上刷新后的版本；`rewind` 冲突**不重放**（`fetch` 只被调一次）但仍刷新视图；非 409 不重试；未知版本不发送
+- 无头 Edge（真实浏览器 + 真实组件）：45 回合历史下点「加载更早」→ 回合数 20→41、首三回合序号 `5,6,7`、实时回合与**3 张 pending 卡**都还在、流式分片只落进实时回合（`chunkElsewhere=1`）、乱序 `finishTool` 仍能配对、`endTurn` 后失败组 `open=1`、无失败的 3 张组 `open=0`、空历史后新回合 `index=0`
+- 无头 Edge：命令面板 → `aria-activedescendant` 跟随选中项、选项全部 `tabindex=-1`、Tab 后焦点仍在输入框、Enter 选中项执行并关闭；侧栏在「桌面折叠 / 窄屏关闭」时 `inert`+`aria-hidden`+`visibility:hidden` 且 `focus()` 进不去，在「桌面展开 / 窄屏打开」时三者都正常；抽屉列表在列表接口 500 时显示「加载失败 + 重试」、点重试立刻回到骨架屏
+- 输入法：组合期间 Enter 不提交（回合数不变），`compositionend` 后的普通 Enter 照常发送（回合数 +1）
+
+合计 **205 PowerShell**（5.1 与 7 均通过）+ **43 前端**。
+
+**本轮仍有的范围限制（如实保留）**：
+
+- UX07 是**按 token 配对的计算**，不是逐像素截图审计：它覆盖 5 个 accent × 深浅 × 正常/悬停，以及文字 token × 真实表面，但**不**覆盖半透明层叠加在图片/滚动内容上的实际像素、也不覆盖 `:disabled`（`opacity: 0.5`，WCAG 对禁用控件不做对比度要求）
+- 输入法守卫是用合成 `CompositionEvent` / `KeyboardEvent` 验的，不是真实 Windows IME 输入
+- 无头 Edge 的交互脚本是**手工验收手段，不在 CI 里**（CI 不装浏览器）；CI 保证的是上面那 43 个 Node 用例
+- 前插分页仍然要以「整回合」为粒度：单个回合极大时，一次加载更早仍会渲染整页 DOM
+
