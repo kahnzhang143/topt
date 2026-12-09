@@ -40,14 +40,34 @@ param(
 $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 'src\OpenCodePS.psm1'
 
+# The version shown to the user: a build stamp written at install/release time, else the
+# short commit of this checkout. Keeps -Version/-Help consistent with the CLI banner and
+# the web UI instead of a hardcoded number.
+$toptVersion = ''
+$stampPath = Join-Path $PSScriptRoot 'src\Core\build-version.txt'
+if (Test-Path -LiteralPath $stampPath) {
+    try { $toptVersion = [string]((Get-Content -LiteralPath $stampPath -Raw -ErrorAction Stop)).Trim() } catch { $toptVersion = '' }
+}
+if (-not $toptVersion) {
+    try {
+        $toptGit = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($toptGit) {
+            $toptOut = @(& $toptGit.Source -C $PSScriptRoot rev-parse --short HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $toptOut.Count -gt 0) { $toptVersion = ([string]$toptOut[0]).Trim() }
+        }
+    }
+    catch { $toptVersion = '' }
+}
+if (-not $toptVersion) { $toptVersion = '0.1.0' }
+
 if ($Version) {
-    Write-Output 'topt 0.1.0'
+    Write-Output ('topt ' + $toptVersion)
     exit 0
 }
 
 if ($Help) {
-    @'
-topt 0.1.0 - native PowerShell coding agent
+    @"
+topt $toptVersion - native PowerShell coding agent
 
 Usage:
   .\True_Opencode_Powershell_Terminal.ps1 [options] [task]
@@ -92,7 +112,7 @@ Config:
   %USERPROFILE%\.topt\config.json(c)
   .\opencode.json(c), .\.opencode\opencode.json(c)
   See opencode.example.json and README.md.
-'@ | Write-Output
+"@ | Write-Output
     exit 0
 }
 

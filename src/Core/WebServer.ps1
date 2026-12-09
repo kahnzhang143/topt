@@ -634,7 +634,9 @@ function Get-OcWebTurns {
 function Get-OcWebCommands {
     $items = @()
     foreach ($command in @(Get-OcSlashCommandList)) {
-        $items += @{ name = [string]$command.name; description = [string]$command.description }
+        # Localize the description for the web palette, exactly like the CLI menu does, so
+        # the list follows ui.language instead of always being English.
+        $items += @{ name = [string]$command.name; description = (Get-OcText ([string]$command.description)) }
     }
     return $items
 }

@@ -1994,6 +1994,27 @@ Run-Test 'i18n: zh dictionary and label translation' {
     Assert-Equal '  model      x' (Convert-OcUiText -Text '  model      x')
 }
 
+Run-Test 'version and web commands follow the running build and language' {
+    $project = New-OcTestProject 'version-commands'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    Reset-OcTextDictionary
+    try {
+        # A non-empty version token (a git short hash in a checkout, else the fallback).
+        Assert-True ([bool]((Get-OcVersion) -match '^[0-9A-Za-z._-]+$')) 'the version is a non-empty token'
+
+        # The web palette must localize like the CLI menu: it used to return the raw
+        # English descriptions regardless of ui.language.
+        $script:Config.ui.language = 'zh'
+        $output = @(Get-OcWebCommands | Where-Object { $_.name -eq '/output' })[0]
+        Assert-Match '[\u4e00-\u9fff]' ([string]$output.description)
+
+        $script:Config.ui.language = 'en'
+        $english = @(Get-OcWebCommands | Where-Object { $_.name -eq '/output' })[0]
+        Assert-Equal 'Show or set the tool output and read limits' ([string]$english.description)
+    }
+    finally { Remove-Item -LiteralPath $project -Recurse -Force }
+}
+
 Run-Test 'data: legacy directory migration' {
     $homeDir = Join-Path $env:OPENCODE_PS_HOME 'migration-home'
     New-Item -ItemType Directory -Force -Path $homeDir | Out-Null

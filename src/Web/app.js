@@ -625,6 +625,10 @@ async function refreshState() {
     sidebar.setData(info);
     if (info.hasLanguage) { setLang(info.language || getLang()); }
     applyI18n(document);
+    // The connection label and the session title are set dynamically above, so they carry
+    // no data-i18n attribute; re-apply the connection text here so a language switch still
+    // updates it (applyI18n only rewrites the static labels).
+    setConnected(state.connected);
     if (info.theme) { applyServerTheme(info.theme); }
     if (info.busy !== state.busy) { setBusy(Boolean(info.busy)); }
     // The server owns the identity of the running turn: a reload mid-turn, or a chat

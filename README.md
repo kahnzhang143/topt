@@ -218,11 +218,11 @@ Select provider number/id:
 - 仅实现 opencode.json 的一个实用子集，未知字段会被忽略
 
 
-## First-batch lightweight features
+## 首批轻量功能
 
-Offline `-Doctor` / `/doctor`, metadata-only `/context`, and six bundled text skills. Explicit online probes may be charged. See [first-batch details](docs/first-batch.md).
+离线 `-Doctor` / `/doctor`、仅元数据的 `/context`，以及六个内置文本技能。显式的在线探测可能产生费用。详见[首批功能说明](docs/first-batch.md)。
 
 
-## Lightweight workflows and material
+## 轻量工作流与材质
 
-Remaining MVP workflows: [proposal/validation/handoff, budget/checkpoints, presets, compatibility, local docs and releases](docs/product-workflows.md). Browser-local [balanced/lite/off glass](docs/liquid-glass.md) keeps transcript opaque and provides conservative automatic fallback. No additional agent runtime or API key is introduced.
+其余 MVP 工作流：[提案/校验/交接、预算/检查点、团队预置、兼容性检查、本地文档与发行包](docs/product-workflows.md)。浏览器本地生效的[均衡/轻量/关闭玻璃材质](docs/liquid-glass.md)保持对话区不透明，并提供保守的自动降级。不引入额外的 agent 运行时或 API key。

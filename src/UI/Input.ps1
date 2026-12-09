@@ -112,8 +112,7 @@ function Initialize-OcInput {
                     [Microsoft.PowerShell.PSConsoleReadLine]::Replace($start, $length, $prefix)
                 }
 
-                Write-OcSlashHints -Results $results
-                Invoke-OcPromptRedraw
+                Show-OcCommandMenu -Results $results
                 return
             }
 
@@ -142,8 +141,7 @@ function Initialize-OcInput {
 
             if ([string]::IsNullOrWhiteSpace($before)) {
                 try {
-                    Write-OcSlashHints
-                    Invoke-OcPromptRedraw
+                    Show-OcCommandMenu
                 }
                 catch {
                     Write-OcLog -Level 'WARN' -Message "Slash hints failed: $($_.Exception.Message)"
@@ -191,6 +189,7 @@ function Restore-OcInput {
 }
 
 function Invoke-OcPromptRedraw {
+    param([int]$Row = -1)
     $promptText = $script:ActivePrompt
     if (-not $promptText) { $promptText = '> ' }
 
@@ -207,7 +206,15 @@ function Invoke-OcPromptRedraw {
         # show the PowerShell prompt instead of the topt one.
         $replacement = [scriptblock]::Create("'" + $promptText.Replace("'", "''") + "'")
         Set-Item -Path function:global:prompt -Value $replacement -Force
-        [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt()
+        if ($Row -ge 0) {
+            # Anchor the prompt at this specific row. PSReadLine otherwise re-renders at the
+            # row its input line started on, which is wrong after a menu was printed (and
+            # scrolled) below it.
+            [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [int]$Row)
+        }
+        else {
+            [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt()
+        }
     }
     catch { }
     finally {
@@ -221,6 +228,33 @@ function Invoke-OcPromptRedraw {
         }
         catch { }
     }
+}
+
+function Show-OcCommandMenu {
+    # Print a command/completion menu in place of the input line, then move the prompt below
+    # it. PSReadLine keeps the input line anchored at a fixed row and does not know about
+    # text written by a key handler, so printing a long menu below the prompt (which also
+    # scrolls the screen) left it redrawing at a stale row: the cursor landed inside the list
+    # and typed characters were overwritten. Clearing the input line, printing there and
+    # re-anchoring the prompt with an explicit row keeps both the list and the cursor right.
+    param($Results = $null)
+    $row = -1
+    try { $row = [Console]::CursorTop } catch { $row = -1 }
+    if ($row -ge 0) {
+        try {
+            [Console]::SetCursorPosition(0, $row)
+            $width = 1
+            try { $width = [Math]::Max(1, [Console]::WindowWidth - 1) } catch { }
+            [Console]::Write(' ' * $width)
+            [Console]::SetCursorPosition(0, $row)
+        }
+        catch { }
+    }
+    if ($null -ne $Results) { Write-OcSlashHints -Results $Results }
+    else { Write-OcSlashHints }
+    $after = -1
+    try { $after = [Console]::CursorTop } catch { $after = -1 }
+    Invoke-OcPromptRedraw -Row $after
 }
 
 function Read-OcUserInput {

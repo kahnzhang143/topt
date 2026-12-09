@@ -299,7 +299,7 @@ function Write-OcBanner {
     }
     Write-OcBlankLine
     Write-OcColor -Text '  topt ' -Color 'accent' -Bold
-    Write-OcColorLine -Text $script:OcVersion -Color 'muted'
+    Write-OcColorLine -Text (Get-OcVersion) -Color 'muted'
     if ($ModelDisplay) {
         Write-OcColor -Text '  model ' -Color 'border'
         Write-OcColorLine -Text $ModelDisplay -Color 'success'

@@ -263,5 +263,6 @@
   "Check a PowerShell file for target-version risks": "检查 PowerShell 目标版本兼容风险",
   "Build an explicit local text index": "明确构建本地文本索引",
   "Find cited local text evidence": "查找附文件与行号的本地证据",
-  "Use the native-file-only knowledge agent": "切换为原生文件只读资料代理"
+  "Use the native-file-only knowledge agent": "切换为原生文件只读资料代理",
+  "Show or set the tool output and read limits": "查看或设置工具输出与读取上限"
 }

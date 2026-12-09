@@ -175,6 +175,30 @@ try {
         Copy-Item -LiteralPath $sourceItem -Destination (Join-Path $stagingDir $item) -Recurse -Force
     }
 
+    # Stamp the version the installed copy will show: the short commit of the source
+    # checkout. Read-only file access; a missing git (a release tree) keeps the stamp the
+    # package already carries.
+    $stampValue = ''
+    try {
+        $gitExe = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($gitExe) {
+            $gitOut = @(& $gitExe.Source -C $sourceRoot rev-parse --short HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $gitOut.Count -gt 0) { $stampValue = ([string]$gitOut[0]).Trim() }
+        }
+    }
+    catch { $stampValue = '' }
+    if (-not $stampValue) {
+        $sourceStamp = Join-Path $sourceRoot 'src\Core\build-version.txt'
+        if (Test-Path -LiteralPath $sourceStamp) {
+            try { $stampValue = [string]((Get-Content -LiteralPath $sourceStamp -Raw -ErrorAction Stop)).Trim() } catch { $stampValue = '' }
+        }
+    }
+    if ($stampValue) {
+        $stagedCore = Join-Path $stagingDir 'src\Core'
+        if (-not (Test-Path -LiteralPath $stagedCore)) { New-Item -ItemType Directory -Force -Path $stagedCore | Out-Null }
+        Set-Content -LiteralPath (Join-Path $stagedCore 'build-version.txt') -Value $stampValue -Encoding ASCII -Force
+    }
+
     $launcherCmd = @'
 @echo off
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0True_Opencode_Powershell_Terminal.ps1" %*

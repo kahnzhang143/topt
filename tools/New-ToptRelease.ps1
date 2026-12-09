@@ -19,6 +19,12 @@ try{
         }
     }
     Copy-Item -LiteralPath (Join-Path $root 'src') -Destination (Join-Path $stage 'src') -Recurse -ErrorAction Stop
+    # Stamp the release with the commit it was cut from, so an installed copy can show it.
+    $stampValue=''
+    try{$gitExe=Get-Command git -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1;if($gitExe){$gitOut=@(& $gitExe.Source -C $root rev-parse --short HEAD 2>$null);if($LASTEXITCODE -eq 0 -and $gitOut.Count -gt 0){$stampValue=([string]$gitOut[0]).Trim()}}}catch{$stampValue=''}
+    $stampFile=Join-Path (Join-Path $stage 'src\Core') 'build-version.txt'
+    if($stampValue){Set-Content -LiteralPath $stampFile -Value $stampValue -Encoding ASCII -Force}
+    elseif(Test-Path -LiteralPath (Join-Path $root 'src\Core\build-version.txt')){Copy-Item -LiteralPath (Join-Path $root 'src\Core\build-version.txt') -Destination $stampFile -Force}
     if($SigningThumbprint){
         $cert=Get-Item -LiteralPath ('Cert:\CurrentUser\My\'+$SigningThumbprint) -ErrorAction Stop
         foreach($file in @(Get-ChildItem -LiteralPath $stage -Recurse -File|Where-Object{$_.Extension -in @('.ps1','.psm1')})){Set-AuthenticodeSignature -FilePath $file.FullName -Certificate $cert -ErrorAction Stop|Out-Null}

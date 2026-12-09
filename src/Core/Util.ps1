@@ -1,6 +1,7 @@
 # Shared helpers: JSONC, object conversion, paths, encodings, diffs, tokens.
 
 $script:OcVersion = '0.1.0'
+$script:OcVersionCache = $null
 $script:OcDebug = $false
 $script:OcDiagnosticQuiet = $false
 $script:OcLogPath = $null
@@ -8,7 +9,30 @@ $script:OcDataDir = $null
 $script:OcLogOnceKeys = @{}
 
 function Get-OcVersion {
-    return $script:OcVersion
+    # Show the version the user actually runs, not a hardcoded number: a build stamp
+    # written next to this file at install/release time, or the short commit of this
+    # checkout when running from a git clone. Resolved once and cached.
+    if ($null -eq $script:OcVersionCache) {
+        $value = ''
+        $stamp = Join-Path $PSScriptRoot 'build-version.txt'
+        if (Test-Path -LiteralPath $stamp) {
+            try { $value = [string]((Get-Content -LiteralPath $stamp -Raw -ErrorAction Stop)).Trim() } catch { $value = '' }
+        }
+        if (-not $value) {
+            $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+            try {
+                $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($git) {
+                    $out = @(& $git.Source -C $repoRoot rev-parse --short HEAD 2>$null)
+                    if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) { $value = ([string]$out[0]).Trim() }
+                }
+            }
+            catch { $value = '' }
+        }
+        if (-not $value) { $value = $script:OcVersion }
+        $script:OcVersionCache = $value
+    }
+    return $script:OcVersionCache
 }
 
 function Get-OcNowIso {
