@@ -9,7 +9,7 @@
 | `/proposals`, `/apply p-id` | local review; apply is operator-only, current policy/ReadOnly and baseHash checks, atomic per-file writes with guarded rollback |
 | `/verify [path]` | native PS/JSON/XML checks, 200 files and bounded directory walk; no DTD/network; skipped != pass |
 | `/verify recipe:name --run` | explicit trusted-project commands, max 10, 30s per configured command; existing bash permission/limitations, no auto install |
-| `/deliver` | recorded files (session scope) + checks + MD/JSON downloads; re-hashes verified files and flags stale checks; no extra model request |
+| `/deliver` | recorded files (session scope) + checks + MD/JSON downloads; separates freshness (unchanged/stale/unknown) from coverage (verifiedFiles, uncovered changes); no extra model request |
 | `/checkpoint [name]`, `/checkpoint restore c-id` | latest tagged completed user turn, copied snapshots; later edits are conflicts; no shell/DB rollback |
 | `/budget [requests tools reportedTokens]`, `/budget reset` | disabled by default, shared logical chat/tool counts; attach to child runspaces; no precise billing/native/provider-internal retry promise |
 | `/preset export company.json` | no secret/executable fields, keeps the wire modelID; rejects credential/query URLs; workspace write policy |
@@ -38,7 +38,7 @@ Project recipes are removed from untrusted project configuration. A user must tr
 
 ## Release tools
 `tools/New-ToptRelease.ps1 -Output release.zip -Version version` creates a versioned runtime zip, per-file manifest and SHA256 sidecar; optional CurrentUser certificate signing.
-`tools/Install-ToptPackage.ps1 -Package <local-or-HTTPS> -Sha256 <trusted-hash> [-Preset file]` validates paths, size, manifest and optional signer, bounds the download (timeout plus compressed, entry-count and expanded-size limits), validates an optional preset before publishing, calls the original installer with KeepBackup, and returns a receipt (installPath/backupPath/runtimeInstalled/presetApplied) so a post-publish failure is reported as a partial success rather than as "nothing was installed". Hash must come from a trusted channel; same-channel hash alone does not authenticate publisher. No TLS/policy bypass or silent update.
+`tools/Install-ToptPackage.ps1 -Package <local-or-HTTPS> -Sha256 <trusted-hash> [-Preset file]` validates paths, size, manifest and optional signer, bounds the download (an HTTPS transfer is streamed through a fixed buffer and aborted the moment it exceeds the compressed limit, with timeouts and entry-count/expanded-size/manifest caps; the caps are tunable via -MaxDownloadSeconds/-MaxCompressedMiB/-MaxExpandedMiB/-MaxEntries/-MaxManifestMiB), validates an optional preset before publishing, calls the original installer with KeepBackup, and returns a receipt (installPath/backupPath/runtimeInstalled/presetApplied) so a post-publish failure is reported as a partial success rather than as "nothing was installed". Hash must come from a trusted channel; same-channel hash alone does not authenticate publisher. No TLS/policy bypass or silent update.
 `tools/Restore-ToptPackage.ps1 -InstallDir path` switches to a marked sibling previous release and preserves the current copy. Stop CLI/Web before upgrade/restore. User config/session/memory remain outside the install folder.
 
 ## Regression

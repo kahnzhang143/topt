@@ -331,28 +331,54 @@ function New-OcDeliveryReport {
     $user = @($session.messages | Where-Object { $_.role -eq 'user' } | Select-Object -Last 1)
     $files = @($session.snapshots | ForEach-Object { Format-OcPath -Path $_.path -Root (Get-OcProjectRoot) } | Sort-Object -Unique)
     $calls = @($session.messages | Where-Object { $_.role -eq 'tool' } | ForEach-Object { @{ name = $_.name; ok = $_.ok; errorCode = $_.errorCode } })
-    # A verification only describes the files it hashed. Deliver re-reads those hashes so a
-    # check that ran before the latest edit is reported as stale, never as a fresh "Passed".
+    # A verification only describes the files it hashed. Deliver separates *freshness* (are
+    # those files still identical?) from *coverage* (what changed that was never checked?),
+    # so "unchanged" cannot be read as "everything is verified".
     $verification = $null
     if ($session.productVerification) {
         $v = $session.productVerification
-        $changed = @(); $stale = $false
-        foreach ($input in @($v.inputs)) {
+        $inputs = @($v.inputs)
+        $changed = @()
+        $freshness = 'unchanged'
+        if ($inputs.Count -eq 0) { $freshness = 'unknown' }
+        foreach ($input in $inputs) {
             try {
                 $now = Get-OcProductFileState -Path ([string]$input.path)
-                if ($now.hash -ne [string]$input.hash) { $stale = $true; $changed += [string]$input.path }
+                if ($now.hash -ne [string]$input.hash) { $changed += [string]$input.path }
             }
-            catch { $stale = $true; $changed += [string]$input.path }
+            catch { $changed += [string]$input.path }
         }
-        $verification = @{ at = $v.at; turn = $v.turn; scope = $v.scope; passed = $v.passed; failed = $v.failed; skipped = $v.skipped; stale = $stale; changedFiles = @($changed | Sort-Object -Unique); note = $(if ($stale) { 'Files changed after this check; the result is historical. Re-run /verify.' } else { 'Syntax/test only; not proof of business correctness.' }) }
+        if ($changed.Count) { $freshness = 'stale' }
+        $changed = @($changed | Sort-Object -Unique)
+        $verifiedFiles = @($inputs | ForEach-Object { [string]$_.path } | Sort-Object -Unique)
+        # Coverage gap: a file written through a tool after the check that the check never
+        # hashed. It is not "stale" (nothing the check looked at changed) but it is also not
+        # verified. External edits made outside topt cannot be seen here; the note says so.
+        $uncovered = @()
+        foreach ($snap in @($session.snapshots)) {
+            if ([int]$snap.turn -le [int]$v.turn) { continue }
+            $relative = Format-OcPath -Path $snap.path -Root (Get-OcProjectRoot)
+            if ($verifiedFiles -notcontains $relative) { $uncovered += $relative }
+        }
+        $uncovered = @($uncovered | Sort-Object -Unique)
+        $note = switch ($freshness) {
+            'stale' { 'Files changed after this check; the result is historical. Re-run /verify.' }
+            'unknown' { 'This check recorded no file hashes (a recipe or a legacy run); freshness is unknown so the counts are not current. Re-run /verify.' }
+            default { 'Only the listed files were verified and they are unchanged; changes outside that set are reported separately.' }
+        }
+        if ($uncovered.Count) { $note += ' Not verified since the check: ' + ($uncovered -join ', ') + '.' }
+        $verification = @{ at = $v.at; turn = $v.turn; scope = $v.scope; passed = $v.passed; failed = $v.failed; skipped = $v.skipped; freshness = $freshness; stale = ($freshness -eq 'stale'); verifiedFiles = $verifiedFiles; changedFiles = $changed; uncoveredChanges = $uncovered; coverageComplete = ($freshness -ne 'unknown' -and $uncovered.Count -eq 0); note = $note }
     }
     $obj = @{ version = 1; kind = 'delivery'; id = 'd-' + (Get-OcStringHash -Text ([guid]::NewGuid().ToString()) -Length 16); projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); sessionId = $session.id; createdAt = Get-OcNowIso; goal = $(if ($user.Count) { Protect-OcDiagnosticText -Text ([string]$user[0].display) -Secrets $secrets -Limit 300 } else { '' }); goalTurn = $turn; scope = 'session'; recordedFiles = $files; calls = $calls; verification = $verification; note = 'Goal is the latest user message; recorded files and calls cover the whole session and may predate it. Shell/DB/network side effects are not fully tracked. Local handoff, not a tamper-proof compliance audit.' }
     $path = Save-OcProductObject -Kind 'deliveries' -Object $obj
     $md = "# Work handoff`n`nGoal (latest turn): " + $obj.goal + "`n`n## Recorded files (session scope)`n" + (@($files | ForEach-Object { '- `' + (Protect-OcDiagnosticText -Text $_) + '`' }) -join "`n")
     $md += "`n`n## Verification`n"
     if ($verification) {
-        $md += 'Passed: ' + $verification.passed + '; failed: ' + $verification.failed + '; skipped: ' + $verification.skipped + ' (checked at ' + $verification.at + ', turn ' + $verification.turn + ', scope ' + $verification.scope + ').'
+        $md += 'Freshness: ' + $verification.freshness + '; passed: ' + $verification.passed + '; failed: ' + $verification.failed + '; skipped: ' + $verification.skipped + ' (checked at ' + $verification.at + ', turn ' + $verification.turn + ', scope ' + $verification.scope + ').'
+        $md += "`nVerified files: " + $(if ($verification.verifiedFiles.Count) { ((@($verification.verifiedFiles | ForEach-Object { '`' + (Protect-OcDiagnosticText -Text $_) + '`' })) -join ', ') } else { '(none recorded)' })
         if ($verification.stale) { $md += "`n`nStale: these files changed after the check: " + ((@($verification.changedFiles | ForEach-Object { '`' + (Protect-OcDiagnosticText -Text $_) + '`' })) -join ', ') + '. Re-run /verify before trusting it.' }
+        if ($verification.uncoveredChanges.Count) { $md += "`n`nNot verified since the check: " + ((@($verification.uncoveredChanges | ForEach-Object { '`' + (Protect-OcDiagnosticText -Text $_) + '`' })) -join ', ') + '.' }
+        if ($verification.freshness -eq 'unknown') { $md += "`n`nFreshness unknown: this check recorded no file hashes." }
     }
     else { $md += 'Not run.' }
     $md += "`n`n" + $obj.note

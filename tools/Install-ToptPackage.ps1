@@ -1,24 +1,58 @@
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess=$true)]
-param([Parameter(Mandatory=$true)][string]$Package,[Parameter(Mandatory=$true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$Sha256,[string]$InstallDir=(Join-Path $env:LOCALAPPDATA 'topt'),[string]$Preset='', [string]$RequiredSigner='',[switch]$AddToPath)
+param([Parameter(Mandatory=$true)][string]$Package,[Parameter(Mandatory=$true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$Sha256,[string]$InstallDir=(Join-Path $env:LOCALAPPDATA 'topt'),[string]$Preset='', [string]$RequiredSigner='',[switch]$AddToPath,
+    # Resource bounds, overridable for controlled tests. The compressed cap is enforced
+    # *during* an HTTPS transfer (see Receive-OcPackageDownload), not only afterwards.
+    [int]$MaxDownloadSeconds=120,[int]$MaxCompressedMiB=250,[int]$MaxExpandedMiB=100,[int]$MaxEntries=5000,[int]$MaxManifestMiB=8)
 $ErrorActionPreference='Stop'
 if(-not $PSCmdlet.ShouldProcess($InstallDir,'Download/verify and install the explicit package, preserving the previous release')){return}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 # Bounded inputs: a stalled transfer, an oversized archive or a flood of tiny entries has
-# to fail before anything is unpacked or installed. The limits are checked against real
-# bytes and entry counts, not a Content-Length header the server controls.
-$maxDownloadSeconds=120
-$maxCompressedBytes=250MB
-$maxEntries=5000
-$maxExpandedBytes=100MB
-$maxManifestBytes=8MB
+# to fail before anything is unpacked or installed. The byte and entry counts are checked
+# against the real stream, not a Content-Length header the server controls.
+$maxDownloadSeconds=$MaxDownloadSeconds
+$maxCompressedBytes=[long]$MaxCompressedMiB*1MB
+$maxEntries=$MaxEntries
+$maxExpandedBytes=[long]$MaxExpandedMiB*1MB
+$maxManifestBytes=[long]$MaxManifestMiB*1MB
+
+# Streams the response through a fixed buffer and stops the moment more than $MaxBytes has
+# arrived, so an oversized or endless source cannot first fill the disk and only then be
+# rejected. TLS validation is left to the .NET default; only the protocol floor is raised.
+function Receive-OcPackageDownload {
+    param([string]$Url,[string]$Destination,[int]$TimeoutSec,[long]$MaxBytes)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $request=[Net.HttpWebRequest]::Create($Url)
+    $request.Method='GET';$request.AllowAutoRedirect=$true
+    $request.Timeout=$TimeoutSec*1000;$request.ReadWriteTimeout=$TimeoutSec*1000
+    $response=$request.GetResponse()
+    try{
+        if($response.ContentLength -gt 0 -and $response.ContentLength -gt $MaxBytes){throw ('Package declares '+[int]($response.ContentLength/1MB)+' MiB, above the '+$MaxBytes/1MB+' MiB compressed limit.')}
+        $stream=$response.GetResponseStream()
+        try{
+            $file=[IO.File]::Create($Destination)
+            try{
+                $buffer=New-Object byte[] 81920;$total=0L
+                while($true){
+                    $read=$stream.Read($buffer,0,$buffer.Length)
+                    if($read -le 0){break}
+                    $total+=$read
+                    if($total -gt $MaxBytes){throw ('Package exceeded the '+($MaxBytes/1MB)+' MiB compressed limit while downloading; the transfer was stopped.')}
+                    $file.Write($buffer,0,$read)
+                }
+                return $total
+            }finally{$file.Dispose()}
+        }finally{$stream.Dispose()}
+    }finally{$response.Close()}
+}
+
 $temp=Join-Path ([IO.Path]::GetTempPath()) ('topt-package-'+[guid]::NewGuid().ToString('N'));[void](New-Item -ItemType Directory -Path $temp)
 try{
     $zipPath=Join-Path $temp 'package.zip'
-    if($Package -match '^https://'){Invoke-WebRequest -Uri $Package -UseBasicParsing -OutFile $zipPath -TimeoutSec $maxDownloadSeconds -ErrorAction Stop}
+    if($Package -match '^https://'){Receive-OcPackageDownload -Url $Package -Destination $zipPath -TimeoutSec $maxDownloadSeconds -MaxBytes $maxCompressedBytes | Out-Null}
     elseif($Package -match '^\w+://'){throw 'Remote install requires HTTPS; TLS validation is never disabled.'}
     else{Copy-Item -LiteralPath $Package -Destination $zipPath -ErrorAction Stop}
-    if((Get-Item -LiteralPath $zipPath).Length -gt $maxCompressedBytes){throw ('Package exceeds the '+(($maxCompressedBytes/1MB))+' MiB compressed limit.')}
+    if((Get-Item -LiteralPath $zipPath).Length -gt $maxCompressedBytes){throw ('Package exceeds the '+($maxCompressedBytes/1MB)+' MiB compressed limit.')}
     if((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $Sha256){throw 'Package hash mismatch.'}
     $extract=Join-Path $temp 'unpacked';[void](New-Item -ItemType Directory -Path $extract)
     $zip=[IO.Compression.ZipFile]::OpenRead($zipPath);$names=@{};$bytes=0L;$count=0

@@ -69,6 +69,35 @@ Run-Test 'knowledge agent cannot expose write bash or MCP tools' {
     finally{$script:CurrentAgent='build';Remove-Item -LiteralPath $root -Recurse -Force}
 }
 
+Run-Test 'a delivery separates verification freshness from coverage' {
+    $root=New-OcTestProject 'delivery-coverage';Write-OcTextFile -Path (Join-Path $root 'ok.json') -Text '{"ok":true}'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:Session=New-OcSession -ProjectRoot $root -Model 'mock/sample';$script:Session.messages=@(@{role='user';content='task'})
+        $script:PermissionOptions=@{ReadOnly=$true;Yes=$true}
+        Invoke-OcProjectVerification -Path 'ok.json'|Out-Null
+        $d=(New-OcDeliveryReport).report.verification
+        Assert-Equal 'unchanged' $d.freshness;Assert-Equal $false $d.stale;Assert-Equal $true $d.coverageComplete
+        Assert-True (@($d.verifiedFiles) -contains 'ok.json')
+        # A file written in a later turn was never verified: coverage, not staleness.
+        $script:Session.messages += @{role='user';content='next'}
+        [void](Add-OcSnapshot -Path (Join-Path $root 'new.json') -Tool 'write');Write-OcTextFile -Path (Join-Path $root 'new.json') -Text '{}'
+        $d2=(New-OcDeliveryReport).report.verification
+        Assert-Equal $false $d2.coverageComplete;Assert-True (@($d2.uncoveredChanges) -contains 'new.json')
+        # A recipe check hashes nothing, so freshness is unknown, not a false pass.
+        $script:Session.productVerification=@{kind='verification';at=Get-OcNowIso;turn=9;scope='recipe';passed=1;failed=0;skipped=0;results=@();inputs=@()}
+        $d3=(New-OcDeliveryReport).report.verification
+        Assert-Equal 'unknown' $d3.freshness;Assert-Equal $false $d3.coverageComplete
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
+Run-Test 'the package installer rejects a package over its compressed cap' {
+    $root=New-OcTestProject 'release-cap';$zip=Join-Path $root 'runtime.zip';$repo=Split-Path -Parent $PSScriptRoot
+    try{
+        $receipt=& (Join-Path $repo 'tools\New-ToptRelease.ps1') -Source $repo -Output $zip -Version 'cap'
+        $target=Join-Path $root 'capped-target'
+        Assert-Throws { & (Join-Path $repo 'tools\Install-ToptPackage.ps1') -Package $zip -Sha256 $receipt.sha256 -InstallDir $target -MaxCompressedMiB 0 } 'compressed limit'
+        Assert-False (Test-Path -LiteralPath $target)
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
 Run-Test 'release package hash manifest and installer WhatIf are deterministic' {
     $root=New-OcTestProject 'release-mvp';$zip=Join-Path $root 'runtime.zip';$repo=Split-Path -Parent $PSScriptRoot
     try{
