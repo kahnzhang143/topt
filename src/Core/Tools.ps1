@@ -779,7 +779,7 @@ function Register-OcBuiltinTools {
         required = @('action')
     } -Resource { param($a) [string]$a.action } -Handler { param($a) Invoke-OcMemoryTool -Arguments $a }
 
-    Register-OcTool -Name 'question' -Description 'Ask the user one or more questions and wait for the answer. Use this instead of asking in plain text whenever the user should pick between options: plain text gives them nothing to click, while this tool renders selectable choices in both the CLI and the web UI. Options are selectable, and the user can always reply with their own text instead.' -Permission 'question' -Parameters @{
+    Register-OcTool -Name 'question' -Description 'Ask the user one or more questions and wait for the answer. Use this instead of asking in plain text whenever the user should pick between options: plain text gives them nothing to click, while this tool renders selectable choices in both the CLI and the web UI. Options are selectable, and the user can always reply with their own text instead. Write the header, the question and every option label in the user''s language (Chinese when the user writes Chinese), never in a different language than the one the user used.' -Permission 'question' -Parameters @{
         type = 'object'
         properties = @{
             questions = @{

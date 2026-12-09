@@ -1738,6 +1738,34 @@ Run-Test 'prompt: tells the model to ask with the question tool' {
     Assert-Match 'nothing to click' ([string]$tool.description)
 }
 
+Run-Test 'prompt: replies and questions follow the user language' {
+    $project = New-OcTestProject 'prompt-language'
+    [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+    $script:CurrentAgent = 'build'
+    $oldSession = $script:Session
+    # Built from code points so this file stays ASCII-only like every other .ps1 here
+    # (Windows PowerShell 5.1 mis-reads non-ASCII without a BOM).
+    $cn = ([char]0x8BF7).ToString() + ([char]0x6539).ToString()
+    try {
+        # ui.language is unset, so only the user's own words can tell us the language.
+        $script:Session = $null
+        Assert-Equal 'zh' (Get-OcUserLanguage -Text $cn)
+        Assert-Equal 'en' (Get-OcUserLanguage -Text 'please change this file')
+        $zh = Build-OcSystemPrompt -AgentName 'build' -UserQuery $cn
+        Assert-True ($zh.Contains('# Language')) 'the prompt names a Language section'
+        Assert-Match 'Chinese' $zh
+        $en = Build-OcSystemPrompt -AgentName 'build' -UserQuery 'please change this file'
+        Assert-Match 'English' $en
+        # A subagent prompt the model wrote in English must still follow the human's Chinese.
+        $script:Session = New-OcSession -ProjectRoot $project -Model 'mock/mock-text'
+        $script:Session.messages = @(@{ role = 'user'; content = $cn })
+        $sub = Build-OcSystemPrompt -AgentName 'explore' -UserQuery 'inspect the repository layout'
+        Assert-Match 'Chinese' $sub
+        Assert-Match 'language' ([string](Get-OcTool -Name 'question').description)
+    }
+    finally { $script:Session = $oldSession }
+}
+
 Run-Test 'spinner: stays silent outside an interactive output mode' {
     Set-OcOutputMode -Mode 'run'
     Assert-True ($null -eq (Start-OcSpinner -Label 'probe')) 'run mode must not draw a spinner'

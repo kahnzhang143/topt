@@ -191,6 +191,25 @@ function Get-OcEnvironmentContext {
     return ($lines -join "`n")
 }
 
+function Get-OcUserLanguage {
+    # The language for anything the *user* reads (the reply and the question tool text)
+    # follows the human's own words, not the UI chrome language (ui.language defaults to
+    # 'en' and is often unset). A subagent's prompt is written by the model and is usually
+    # English, so the session's latest real user message is checked as well: if either the
+    # current turn or the last user turn is Chinese, the whole turn - main agent and
+    # subagents alike - speaks Chinese to the user.
+    param([string]$Text = '')
+    $cjk = '[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]'
+    $candidates = @()
+    if ($Text) { $candidates += [string]$Text }
+    if ($script:Session) {
+        $lastUser = @($script:Session.messages | Where-Object { $_.role -eq 'user' } | Select-Object -Last 1)
+        if ($lastUser.Count -gt 0 -and $null -ne $lastUser[0].content) { $candidates += [string]$lastUser[0].content }
+    }
+    foreach ($candidate in $candidates) { if ($candidate -match $cjk) { return 'zh' } }
+    return 'en'
+}
+
 function Build-OcSystemPrompt {
     param(
         [string]$AgentName = 'build',
@@ -245,8 +264,32 @@ Cite file paths and line numbers. Do not edit files. Prioritize findings by seve
 '@
     }
 
+    # The reply/question language is stated explicitly and near the top: a bare "reply in
+    # the user's language" was too weak, so the model mirrored the English prompt and the
+    # English tool descriptions instead of the Chinese message it was answering.
+    if ((Get-OcUserLanguage -Text $UserQuery) -eq 'zh') {
+        $languageRule = @'
+The user writes in Chinese (Simplified). Write every reply the user reads, and every question
+you ask, in Chinese - including the question tool's header, question and each option label.
+You may reason internally in whichever language is easiest, but never show English prose to a
+user who writes Chinese. Keep code, file paths, identifiers, commands and raw tool output
+exactly as they are.
+'@
+    }
+    else {
+        $languageRule = @'
+The user writes in English. Write every reply and every question you ask - including the
+question tool's header, question and each option label - in English. You may reason internally
+in whichever language is easiest. Keep code, file paths, identifiers, commands and raw tool
+output exactly as they are.
+'@
+    }
+
     $prompt = @"
 You are topt, a coding agent implemented entirely in Windows PowerShell.
+
+# Language
+$languageRule
 
 # Environment
 $environment
@@ -267,8 +310,10 @@ $mode
 - When a decision is genuinely the user's to make, ask with the question tool and
   offer 2-4 concrete options. A question in plain text gives the user nothing to
   click or pick, so use the tool whenever the answer should be one of several
-  choices. Pick a reasonable default and continue when the choice is trivial.
-- Reply in the user's language. Use Markdown. Reference files as path:line.
+  choices. Write the header, the question and every option label in the language
+  set under # Language. Pick a reasonable default and continue when the choice is
+  trivial.
+- Reply in the language set under # Language. Use Markdown. Reference files as path:line.
 
 # Instructions
 $instructions
