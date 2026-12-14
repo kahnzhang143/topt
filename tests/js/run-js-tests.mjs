@@ -764,5 +764,19 @@ test('glass preferences normalize and never require network or animation', () =>
   assertEqual('off', productGlass.resolveGlass('off', {backdrop: true}));
 });
 
+const filesModule = await import(pathToFileURL(path.join(webDir, 'files.js')));
+test('files: sizes and dates format for the file panel', () => {
+  assertEqual('0 B', filesModule.formatBytes(0));
+  assertEqual('512 B', filesModule.formatBytes(512));
+  assertEqual('1.0 KB', filesModule.formatBytes(1024));
+  assertEqual('1.5 KB', filesModule.formatBytes(1536));
+  assertEqual('10 KB', filesModule.formatBytes(10240));
+  assertEqual('1.0 MB', filesModule.formatBytes(1048576));
+  assertEqual('', filesModule.formatDate(''));
+  assertEqual('', filesModule.formatDate('not-a-date'));
+  assertMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, filesModule.formatDate('2026-12-14T05:03:00Z'));
+  assertEqual('function', typeof filesModule.createFilesPanel);
+});
+
 console.log('Final JS tests: '+tests+' Failed: '+failures);
 process.exit(failures === 0 ? 0 : 1);

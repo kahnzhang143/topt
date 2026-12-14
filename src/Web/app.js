@@ -5,6 +5,7 @@ import { gateEvent, beginRequest, endRequest, adoptTurn, adoptCancelAnswer } fro
 import { getJson, postJson, connectStream, postSessionChange, setSessionVersion, setStaleSessionHandler } from "./api.js";
 import { createTranscript, cacheHitPercent, formatDuration } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
+import { createFilesPanel } from "./files.js";
 import { createComposer } from "./composer.js";
 import { createSettings } from "./settings.js";
 import { createPalette, createDispatcher, loadCommands, getCommands, createCommandBar } from "./commands.js";
@@ -78,7 +79,14 @@ const els = {
   aboutTools: $("about-tools"),
   aboutSession: $("about-session"),
   exportBtn: $("export-btn"),
-  shortcutsBtn: $("shortcuts-btn")
+  shortcutsBtn: $("shortcuts-btn"),
+  filesPanel: $("files-panel"),
+  filesList: $("files-list"),
+  filesCrumbs: $("files-crumbs"),
+  filesBtn: $("files-btn"),
+  filesRefresh: $("files-refresh"),
+  filesClose: $("files-close"),
+  filesScrim: $("files-scrim")
 };
 
 const state = {
@@ -310,6 +318,13 @@ const settings = createSettings({
 });
 
 const dispatch = createDispatcher(services);
+
+// Workspace file panel (right). Created here so refreshState can reload it on a switch.
+const filesPanel = createFilesPanel({
+  listEl: els.filesList,
+  crumbsEl: els.filesCrumbs,
+  toast: toast
+});
 
 /* ---------------- command bar (Ctrl+K) ---------------- */
 
@@ -606,7 +621,11 @@ async function refreshState() {
     // of the conversation on screen; the transcript has to follow, or the new project
     // name is shown next to the old project's turns.
     const identity = String(info.project || "") + "|" + (info.session ? String(info.session.id) : "");
-    if (state.sessionIdentity && identity !== state.sessionIdentity) { loadCurrentSession(); }
+    if (state.sessionIdentity && identity !== state.sessionIdentity) {
+      loadCurrentSession();
+      // The file panel shows workspace files, so a switch has to return it to the new root.
+      if (!filesHidden()) { filesPanel.load(""); }
+    }
     state.sessionIdentity = identity;
     els.modelName.textContent = info.model || t("meta.none");
     els.modelName.title = info.model || "";
@@ -930,11 +949,68 @@ narrowQuery.addEventListener("change", function () {
   // Crossing the breakpoint invalidates the collapse state of the other layout.
   if (narrowQuery.matches) { els.app.classList.remove("sidebar-collapsed"); closeSidebar(); }
   else { closeSidebar(); }
+  els.app.classList.remove("files-open");
   syncSidebarInert();
+  syncFilesInert();
 });
 els.settingsBtn.addEventListener("click", function () { settings.open("general"); });
 els.newSession.addEventListener("click", newSession);
 els.sessionSearch.addEventListener("input", function () { sidebar.setQuery(els.sessionSearch.value); });
+
+/* ---------------- files panel (desktop collapse + mobile drawer) ---------------- */
+
+function filesHidden() {
+  return narrowQuery.matches
+    ? !els.app.classList.contains("files-open")
+    : els.app.classList.contains("files-collapsed");
+}
+
+// Same reasoning as the sidebar: a clipped or slid-away panel must not keep its rows in the
+// tab order, so the panel is marked inert (and aria-hidden) while it is hidden.
+function syncFilesInert() {
+  if (!els.filesPanel) { return; }
+  if (filesHidden()) {
+    els.filesPanel.setAttribute("inert", "");
+    els.filesPanel.setAttribute("aria-hidden", "true");
+  }
+  else {
+    els.filesPanel.removeAttribute("inert");
+    els.filesPanel.removeAttribute("aria-hidden");
+  }
+}
+
+function toggleFiles() {
+  if (narrowQuery.matches) {
+    const open = els.app.classList.toggle("files-open");
+    if (open) { filesPanel.load(filesPanel.getDir()); }
+    syncFilesInert();
+    return;
+  }
+  const collapsed = els.app.classList.toggle("files-collapsed");
+  els.filesBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  try { localStorage.setItem("topt-files", collapsed ? "collapsed" : "open"); } catch (err) { /* ignore */ }
+  if (!collapsed) { filesPanel.load(filesPanel.getDir()); }
+  syncFilesInert();
+}
+
+function restoreFiles() {
+  if (narrowQuery.matches) { syncFilesInert(); return; }
+  let collapsed = false;
+  try {
+    const saved = localStorage.getItem("topt-files");
+    if (saved === "collapsed") { collapsed = true; }
+    else if (saved !== "open" && window.innerWidth < 1100) { collapsed = true; }
+  } catch (err) { /* ignore */ }
+  els.app.classList.toggle("files-collapsed", collapsed);
+  els.filesBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  syncFilesInert();
+  if (!collapsed) { filesPanel.load(""); }
+}
+
+els.filesBtn.addEventListener("click", toggleFiles);
+els.filesRefresh.addEventListener("click", function () { filesPanel.reload(); });
+els.filesClose.addEventListener("click", function () { els.app.classList.remove("files-open"); syncFilesInert(); });
+els.filesScrim.addEventListener("click", function () { els.app.classList.remove("files-open"); syncFilesInert(); });
 
 els.scrollBottom.addEventListener("click", function () { transcript.scrollToBottom(true); });
 els.messages.addEventListener("scroll", function () {
@@ -1003,6 +1079,7 @@ function showSessionListError() {
 }
 
 restoreSidebar();
+restoreFiles();
 showSessionSkeleton();
 applyI18n(document);
 loadCommands().then(function () { /* palette reads the refreshed list */ });

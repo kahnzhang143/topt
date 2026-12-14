@@ -248,7 +248,18 @@ const STRINGS = {
     "shortcut.stop": "停止生成",
     "shortcut.palette": "命令面板",
     "shortcut.sidebar": "切换侧边栏",
-    "shortcut.settings": "打开设置"
+    "shortcut.settings": "打开设置",
+    "files.title": "文件",
+    "files.toggle": "显示或隐藏文件栏",
+    "files.refresh": "刷新",
+    "files.root": "工作区",
+    "files.empty": "这个文件夹是空的",
+    "files.folder": "文件夹",
+    "files.file": "文件",
+    "files.openHint": "双击用系统默认程序打开",
+    "files.opened": "已用默认程序打开 {0}",
+    "files.truncated": "内容较多，仅显示前 2000 项",
+    "files.error": "无法读取这个文件夹"
   },
   en: {
     "conn.connecting": "Connecting…",
@@ -498,7 +509,18 @@ const STRINGS = {
     "shortcut.stop": "Stop generating",
     "shortcut.palette": "Command palette",
     "shortcut.sidebar": "Toggle sidebar",
-    "shortcut.settings": "Open settings"
+    "shortcut.settings": "Open settings",
+    "files.title": "Files",
+    "files.toggle": "Show or hide the file panel",
+    "files.refresh": "Refresh",
+    "files.root": "Workspace",
+    "files.empty": "This folder is empty",
+    "files.folder": "Folder",
+    "files.file": "File",
+    "files.openHint": "Double-click to open with the system default program",
+    "files.opened": "Opened {0} with the default program",
+    "files.truncated": "Showing the first 2000 entries",
+    "files.error": "Could not read this folder"
   }
 };
 

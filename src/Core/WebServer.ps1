@@ -641,6 +641,62 @@ function Get-OcWebCommands {
     return $items
 }
 
+function Get-OcWebFileListing {
+    # One folder of the workspace, for the file panel: name, type, size and modified time.
+    # Read-only; the path is confined to the workspace before anything is listed.
+    param([string]$Dir)
+
+    $root = Get-OcProjectRoot
+    $target = $root
+    if ($Dir) {
+        $target = Resolve-OcPath -Path $Dir -Base $root
+    }
+    if (-not (Test-OcPathWithin -Path $target -Root $root)) { throw 'That path is outside the workspace.' }
+    if (-not (Test-Path -LiteralPath $target)) { throw 'Folder not found.' }
+    if (-not (Test-Path -LiteralPath $target -PathType Container)) { throw 'That is not a folder.' }
+
+    $relative = (Get-OcRelativePath -BasePath $root -TargetPath $target) -replace '\\', '/'
+    if ($relative -eq '.') { $relative = '' }
+
+    $parent = $null
+    if ($relative) {
+        $parentRelative = (Get-OcRelativePath -BasePath $root -TargetPath (Split-Path -Parent $target)) -replace '\\', '/'
+        if ($parentRelative -eq '.') { $parentRelative = '' }
+        $parent = $parentRelative
+    }
+
+    $items = @()
+    $total = 0
+    $truncated = $false
+    foreach ($entry in @(Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
+        $total++
+        if ($total -gt 2000) { $truncated = $true; break }
+        $childRelative = (Get-OcRelativePath -BasePath $root -TargetPath $entry.FullName) -replace '\\', '/'
+        $isDir = [bool]$entry.PSIsContainer
+        $ext = ''
+        if (-not $isDir) { $ext = ([IO.Path]::GetExtension($entry.Name)).TrimStart('.').ToLowerInvariant() }
+        $items += @{
+            name  = [string]$entry.Name
+            path  = $childRelative
+            dir   = $isDir
+            ext   = $ext
+            size  = $(if ($isDir) { [long]0 } else { [long]$entry.Length })
+            mtime = $entry.LastWriteTimeUtc.ToString('o')
+        }
+    }
+    # Folders first, then by name. Measured with a property expression: a bare -Property name
+    # does not read hashtable keys on Windows PowerShell 5.1.
+    $sorted = @($items | Sort-Object -Property @{ Expression = { -not $_.dir } }, @{ Expression = { ([string]$_.name).ToLowerInvariant() } })
+
+    return @{
+        path      = $relative
+        parent    = $parent
+        name      = $(if ($relative) { Split-Path -Leaf $target } else { Split-Path -Leaf $root })
+        items     = $sorted
+        truncated = $truncated
+    }
+}
+
 function Get-OcWebStatus {
     param($State)
 
@@ -1573,6 +1629,34 @@ function Invoke-OcWebRequest {
         }
         catch { }
         Send-OcWebJson -Context $Context -Object @{ items = $items }
+        return
+    }
+
+    if ($method -eq 'GET' -and $path -eq '/api/files/list') {
+        $dir = [string]$Context.Request.QueryString['dir']
+        try { Send-OcWebJson -Context $Context -Object (Get-OcWebFileListing -Dir $dir) }
+        catch { Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400 }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/files/open') {
+        $body = Read-OcWebJsonBody -Context $Context
+        $rel = [string]$body.path
+        try {
+            $root = Get-OcProjectRoot
+            $full = Resolve-OcPath -Path $rel -Base $root
+            if (-not (Test-OcPathWithin -Path $full -Root $root)) { throw 'That path is outside the workspace.' }
+            if (-not (Test-Path -LiteralPath $full)) { throw 'File not found.' }
+            if (Test-Path -LiteralPath $full -PathType Container) { throw 'That is a folder, not a file.' }
+            if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+                throw 'Opening files with the desktop default is supported on Windows only.'
+            }
+            # The shell's default action for the file - the same as a double-click in
+            # Explorer, so an associated viewer/editor opens. Confined to the workspace above.
+            Start-Process -FilePath $full -ErrorAction Stop
+            Send-OcWebJson -Context $Context -Object @{ ok = $true; path = $rel }
+        }
+        catch { Send-OcWebJson -Context $Context -Object @{ error = [string]$_.Exception.Message } -StatusCode 400 }
         return
     }
 

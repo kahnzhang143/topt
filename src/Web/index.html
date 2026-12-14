@@ -59,6 +59,7 @@
             <span class="spinner"></span>
             <span id="activity-text"></span>
           </div>
+          <button id="files-btn" class="icon-btn" type="button" data-i18n-title="files.toggle" aria-label="文件" data-icon="folder"></button>
           <div class="popover-wrap">
             <button id="usage-chip" class="chip-btn hidden" type="button" aria-haspopup="true" aria-expanded="false" title=""></button>
             <div class="popover hidden" id="usage-popover" role="dialog" aria-label="用量"></div>
@@ -98,6 +99,17 @@
         <div class="composer-hint" id="composer-hint"></div>
       </footer>
     </main>
+
+    <aside class="files-panel" id="files-panel" aria-label="文件">
+      <div class="files-head">
+        <span class="files-title" data-i18n="files.title">文件</span>
+        <button class="icon-btn" id="files-refresh" type="button" data-i18n-title="files.refresh" aria-label="刷新" data-icon="refresh"></button>
+        <button class="icon-btn files-close" id="files-close" type="button" data-i18n-title="action.close" aria-label="关闭" data-icon="close"></button>
+      </div>
+      <div class="files-crumbs" id="files-crumbs"></div>
+      <div class="files-list" id="files-list" role="list"></div>
+    </aside>
+    <div class="files-scrim" id="files-scrim"></div>
   </div>
 
   <div class="palette hidden" id="palette" role="listbox"></div>

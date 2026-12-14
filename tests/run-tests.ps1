@@ -3179,6 +3179,40 @@ Run-Test 'web: the allowed host list accepts what a user would type' {
     (Get-OcConfig).ui.webAllowedHosts = ''
 }
 
+Run-Test 'web: the file listing returns name, type, size and time' {
+    $project = New-OcTestProject 'web-files-project'
+    try {
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Write-OcTextFile -Path (Join-Path $project 'readme.md') -Text 'hello'
+        New-Item -ItemType Directory -Force -Path (Join-Path $project 'sub') | Out-Null
+        Write-OcTextFile -Path (Join-Path $project 'sub\note.txt') -Text 'nested'
+
+        $listing = Get-OcWebFileListing
+        Assert-Equal '' $listing.path
+        $names = @($listing.items | ForEach-Object { [string]$_.name })
+        Assert-True ($names -contains 'readme.md')
+        Assert-True ($names -contains 'sub')
+        # Folders sort ahead of files.
+        Assert-True ([bool]$listing.items[0].dir)
+        $file = @($listing.items | Where-Object { $_.name -eq 'readme.md' })[0]
+        Assert-Equal $false $file.dir
+        Assert-Equal 'md' $file.ext
+        Assert-Equal 5 $file.size
+        Assert-True ([long]([datetime]$file.mtime).Ticks -gt 0) 'mtime is a real timestamp'
+
+        $sub = Get-OcWebFileListing -Dir 'sub'
+        Assert-Equal 'sub' $sub.path
+        Assert-Equal '' $sub.parent
+        Assert-Equal 1 @($sub.items).Count
+        Assert-Equal 'note.txt' ([string]$sub.items[0].name)
+
+        # A path outside the workspace, and a file where a folder is expected, are both refused.
+        Assert-Throws { Get-OcWebFileListing -Dir '..' } 'workspace'
+        Assert-Throws { Get-OcWebFileListing -Dir 'readme.md' } 'folder'
+    }
+    finally { Remove-Item -LiteralPath $project -Recurse -Force }
+}
+
 function Clear-OcTestPlugins {
     # The plugin test leaves a plugin registered, and a single plugin disables the parallel
     # tool path (plugin hooks are script blocks that cannot cross runspaces), so a test
