@@ -11,7 +11,7 @@
 | 能力 | 说明 |
 |---|---|
 | 直接运行 | `powershell -File .\True_Opencode_Powershell_Terminal.ps1`，无需安装、无需包装 exe |
-| 一键安装 | `.\install.ps1 -AddToPath` 装到 `%LOCALAPPDATA%\topt` 并生成 `topt` 启动器 |
+| 一键安装 | `irm https://raw.githubusercontent.com/kahnzhang143/topt/main/install-online.ps1 \| iex` 一条命令装到 `%LOCALAPPDATA%\topt`，生成 `topt` 启动器并加入 PATH |
 | Web 界面 | `topt -Web` 启动本地网页端：流式输出、Markdown、工具卡片（含 diff）、斜杠命令、@文件、图片粘贴、会话管理、工作区与 MCP 重启、中英切换 |
 | 零运行时依赖 | 只用 PowerShell 5.1 自带能力（HttpClient、PSReadLine、正则、JSON） |
 | 多 Provider | OpenAI-compatible、Anthropic Messages、Databricks |
@@ -42,6 +42,9 @@
 ## 快速开始
 
 ```powershell
+# 方式零：一条命令安装（不用先下载仓库）
+irm https://raw.githubusercontent.com/kahnzhang143/topt/main/install-online.ps1 | iex
+
 cd C:\path\to\True_Opencode_Powershell_Terminal
 
 # 方式一：直接运行
@@ -50,8 +53,8 @@ cd C:\path\to\True_Opencode_Powershell_Terminal
 # 方式二：执行策略受限时
 powershell -NoProfile -ExecutionPolicy Bypass -File .\True_Opencode_Powershell_Terminal.ps1
 
-# 方式三：安装到 %LOCALAPPDATA%\topt，生成 topt 启动器并（可选）加入 PATH
-.\install.ps1 -AddToPath
+# 方式三：装到 %LOCALAPPDATA%\topt，生成 topt 启动器并加入 PATH（-NoAddToPath 可跳过 PATH）
+.\install.ps1
 topt
 
 # 方式四：网页端（同样复用 CLI 的内核）
@@ -59,7 +62,9 @@ topt -Web                 # http://127.0.0.1:7788/
 topt -Web -WebPort 8080   # 换端口
 ```
 
-`install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.topt`，卸载用 `.\install.ps1 -Uninstall`。
+`install.ps1` 只复制运行文件；配置、会话、记忆仍在 `%USERPROFILE%\.topt`，卸载用 `.\install.ps1 -Uninstall`。装完**新开一个终端**，`topt` 就能直接用。
+
+「方式零」是从 GitHub 取 `main` 分支的当前代码，解压后在本机跑 `install.ps1` —— 想先审代码就先自己下载压缩包、解开、看过 `install.ps1` 再运行（`install.ps1` 没法直接 `irm | iex`，它要复制自己旁边的项目文件）。
 
 ## 文档
 
