@@ -153,6 +153,20 @@ Run-Test 'encoding: UTF8 BOM round trip' {
     $read = Read-OcTextFile -Path $path
     Assert-True $read.HasBom 'BOM should be preserved'
     Assert-Equal 'hello world' $read.Text
+
+    # With no explicit encoding, -HasBom is what decides. UTF8Encoding($false) has no preamble,
+    # so the flag used to be a silent no-op.
+    $default = Join-Path $env:OPENCODE_PS_HOME 'bom-default.txt'
+    Write-OcTextFile -Path $default -Text 'default bom' -HasBom $true
+    $bytes = [System.IO.File]::ReadAllBytes($default)
+    Assert-Equal 0xEF ([int]$bytes[0]) 'a requested BOM must be written with the default encoding'
+    Assert-Equal 0xBB ([int]$bytes[1])
+    Assert-Equal 0xBF ([int]$bytes[2])
+    Assert-True (Read-OcTextFile -Path $default).HasBom
+
+    # An explicit encoding without a preamble plus -HasBom $true is a contradiction, not a
+    # silently unprefixed file.
+    Assert-Throws { Write-OcTextFile -Path (Join-Path $env:OPENCODE_PS_HOME 'bom-conflict.txt') -Text 'x' -Encoding ([System.Text.UTF8Encoding]::new($false)) -HasBom $true } 'no byte-order mark'
 }
 
 Run-Test 'encoding: GBK fallback' {
@@ -816,7 +830,9 @@ Run-Test 'security: a sensitive file is recognized through a link' {
         }
     }
     finally {
-        $script:Config.security.sensitivePatterns = @('**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/id_rsa', '**/id_rsa.*', '**/.git-credentials', '**/*.pfx', '**/*.p12', '**/secrets.*')
+        # Restore the built-in defaults instead of mirroring them here: a copy drifts the
+        # moment the defaults change.
+        $script:Config.security.sensitivePatterns = @((Get-OcDefaultConfig).security.sensitivePatterns)
         Remove-Item -LiteralPath $junction -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

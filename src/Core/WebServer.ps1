@@ -2466,7 +2466,32 @@ function Start-OcWebServer {
             $path = $context.Request.Url.AbsolutePath
             # Anything that is not an API call is a static asset from the Web root.
             if ($context.Request.HttpMethod -eq 'GET' -and $path -notlike '/api/*') {
-                try { Send-OcWebStatic -Context $context -RelativePath $path } catch { }
+                # A failing asset has to answer and close: an exception here used to be swallowed
+                # with no response at all, leaving the request hanging.
+                try { Send-OcWebStatic -Context $context -RelativePath $path }
+                catch { try { $context.Response.StatusCode = 500 } catch { } }
+                finally { try { $context.Response.Close() } catch { } }
+                continue
+            }
+
+            # Admission control: every API request forks a PowerShell runspace, and the SSE stream
+            # holds one for the whole life of a page, so a burst of slow requests - or simply many
+            # open tabs - would exhaust threads, memory and handles. Past the ceiling the request is
+            # refused instead of queued, which keeps the requests already running responsive.
+            $maxWorkers = 32
+            $inFlight = 0
+            [System.Threading.Monitor]::Enter($state.PendingLock)
+            try { $inFlight = $state.Pending.Count } finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
+            if ($inFlight -ge $maxWorkers) {
+                try {
+                    $busy = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many concurrent requests"}')
+                    $context.Response.StatusCode = 503
+                    $context.Response.ContentType = 'application/json'
+                    $context.Response.ContentLength64 = $busy.Length
+                    $context.Response.OutputStream.Write($busy, 0, $busy.Length)
+                }
+                catch { }
+                finally { try { $context.Response.Close() } catch { } }
                 continue
             }
 

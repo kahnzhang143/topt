@@ -405,11 +405,13 @@ function Connect-OcExistingProvider {
         if ($newProvider.requiresKey -eq $false) { $patch.requiresKey = $false }
         if ($keyProvided) {
             if ($store -eq 'encrypted') {
-                $storedKey = Protect-OcSecret -PlainText $key
-                $patch.apiKey = $storedKey
-                if (-not $storedKey.StartsWith('dpapi:')) {
-                    Write-OcWarning 'DPAPI is unavailable; the key was saved in plain text.'
+                try { $storedKey = Protect-OcSecret -PlainText $key }
+                catch {
+                    Write-OcError $_.Exception.Message
+                    Write-OcInfo 'Nothing was saved. Pick plain-text storage for this provider if you accept an unencrypted key, or set the key through an environment variable.'
+                    return
                 }
+                $patch.apiKey = $storedKey
             }
             elseif ($store -eq 'plain') {
                 $patch.apiKey = $key
@@ -561,11 +563,13 @@ function Connect-OcCustomProvider {
     }
     if ($keyProvided) {
         if ($store -eq 'encrypted') {
-            $storedKey = Protect-OcSecret -PlainText $key
-            $patch.apiKey = $storedKey
-            if (-not $storedKey.StartsWith('dpapi:')) {
-                Write-OcWarning 'DPAPI is unavailable; the key was saved in plain text.'
+            try { $storedKey = Protect-OcSecret -PlainText $key }
+            catch {
+                Write-OcError $_.Exception.Message
+                Write-OcInfo 'Nothing was saved. Pick plain-text storage for this provider if you accept an unencrypted key, or set the key through an environment variable.'
+                return
             }
+            $patch.apiKey = $storedKey
         }
         elseif ($store -eq 'plain') {
             $patch.apiKey = $key

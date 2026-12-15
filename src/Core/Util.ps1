@@ -786,18 +786,23 @@ function Write-OcTextFile {
     }
 
     if ($null -eq $Encoding) {
-        $Encoding = [System.Text.UTF8Encoding]::new($false)
+        # No explicit encoding, so -HasBom decides. A plain UTF8Encoding($false) has no
+        # preamble and silently ignored -HasBom $true, which the parameter promises to honour.
+        $Encoding = [System.Text.UTF8Encoding]::new([bool]$HasBom)
     }
 
     $bytes = $Encoding.GetBytes($Text)
     if ($HasBom) {
         $preamble = $Encoding.GetPreamble()
-        if ($preamble.Length -gt 0) {
-            $combined = New-Object byte[] ($preamble.Length + $bytes.Length)
-            [Array]::Copy($preamble, 0, $combined, 0, $preamble.Length)
-            [Array]::Copy($bytes, 0, $combined, $preamble.Length, $bytes.Length)
-            $bytes = $combined
+        if ($preamble.Length -eq 0) {
+            # An explicit encoding without a preamble was combined with -HasBom $true: say so
+            # instead of writing a file that is not the BOM-prefixed one the caller asked for.
+            throw 'HasBom was requested but the supplied encoding has no byte-order mark.'
         }
+        $combined = New-Object byte[] ($preamble.Length + $bytes.Length)
+        [Array]::Copy($preamble, 0, $combined, 0, $preamble.Length)
+        [Array]::Copy($bytes, 0, $combined, $preamble.Length, $bytes.Length)
+        $bytes = $combined
     }
     [System.IO.File]::WriteAllBytes($Path, $bytes)
 }
@@ -814,7 +819,7 @@ function Write-OcTextFileAtomic {
         [bool]$HasBom = $false
     )
 
-    if ($null -eq $Encoding) { $Encoding = [System.Text.UTF8Encoding]::new($false) }
+    if ($null -eq $Encoding) { $Encoding = [System.Text.UTF8Encoding]::new([bool]$HasBom) }
 
     $directory = [System.IO.Path]::GetDirectoryName($Path)
     if (-not $directory) { $directory = '.' }
@@ -1243,7 +1248,7 @@ function Get-OcFileLineCount {
 }
 
 function Protect-OcSecret {
-    param([string]$PlainText)
+    param([string]$PlainText, [switch]$AllowPlainText)
 
     if ([string]::IsNullOrEmpty($PlainText)) { return $PlainText }
     try {
@@ -1256,6 +1261,13 @@ function Protect-OcSecret {
         return 'dpapi:' + [Convert]::ToBase64String($protected)
     }
     catch {
+        # Failing open wrote the secret to disk in clear text while the caller had asked for
+        # encryption, and a warning is not consent. The caller has to say it accepts an
+        # unencrypted secret (-AllowPlainText) - which is also what the provider wizard's
+        # "plain" choice does, by bypassing this function altogether.
+        if (-not $AllowPlainText) {
+            throw ('SECRET_PROTECTION_FAILED: DPAPI encryption is unavailable, so the value was not stored. ' + $_.Exception.Message)
+        }
         Write-OcWarning ('DPAPI is unavailable; the value will be stored in plain text. ' + $_.Exception.Message)
         return $PlainText
     }

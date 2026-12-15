@@ -426,7 +426,16 @@ function Invoke-OcToolCore {
             return "Permission denied by user for tool '$Name'."
         }
         if ($permission.EditedCommand) {
-            $argsHash.command = $permission.EditedCommand
+            # The user rewrote the command. Approving the original is not approving the edit, so
+            # the final command is evaluated again: an explicit deny covering it must still win,
+            # exactly as if it had been requested directly. The user's confirmation is only
+            # allowed to make a command runnable, never to override a deny.
+            $argsHash.command = [string]$permission.EditedCommand
+            $editedDecision = Get-OcPermissionDecision -Action $action -Resource ([string]$permission.EditedCommand)
+            if ($editedDecision -eq 'deny') {
+                [void](Set-OcLastToolStatus -ErrorCode 'PERMISSION_DENIED' -Ok $false)
+                return "Permission denied for tool '$Name': a deny rule covers the edited command."
+            }
         }
     }
 

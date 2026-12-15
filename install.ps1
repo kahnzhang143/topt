@@ -90,6 +90,14 @@ function Get-UserPathEntries {
 function Add-UserPath {
     param([string]$Directory)
 
+    # PATH is a ';'-separated value, so a directory containing one would be split into two
+    # entries: the launcher would not be found, and a directory the user never chose would end
+    # up on the search path. Quotes cannot represent it either, so this is refused outright.
+    if ($Directory -match '[;"\r\n]') {
+        Write-InstallNote ('Not adding "' + $Directory + '" to the user PATH: the path contains a character (; " or a newline) that PATH cannot represent. The launcher still works through its full path.')
+        return
+    }
+
     $entries = @(Get-UserPathEntries)
     if ($entries -contains $Directory) {
         Write-InstallOk ('PATH already contains ' + $Directory)

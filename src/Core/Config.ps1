@@ -93,6 +93,26 @@ function Get-OcDefaultConfig {
                 '**/*.key',
                 '**/id_rsa',
                 '**/id_rsa.*',
+                # Common key types and package-manager credential files. These were missing, so
+                # reading one of them did not raise the extra confirmation a secret should.
+                '**/id_ed25519',
+                '**/id_ed25519.*',
+                '**/id_ecdsa',
+                '**/id_ecdsa.*',
+                '**/id_dsa',
+                '**/id_dsa.*',
+                '**/*.ppk',
+                '**/*.jks',
+                '**/*.keystore',
+                '**/.netrc',
+                '**/_netrc',
+                '**/.npmrc',
+                '**/.pypirc',
+                '**/.htpasswd',
+                '**/.pgpass',
+                '**/.dockercfg',
+                '**/.docker/config.json',
+                '**/.aws/credentials',
                 '**/.git-credentials',
                 '**/*.pfx',
                 '**/*.p12',
@@ -1348,7 +1368,13 @@ function Set-OcTunableOption {
         $text = ([string]$Value).Trim()
         if (-not $text) { $coerced = $null }
         elseif ($text.StartsWith('{env:')) { $coerced = $text }
-        else { $coerced = Protect-OcSecret -PlainText $text }
+        else {
+            # Fail closed: reporting the failure is better than writing the secret in clear
+            # text when the user asked for it to be protected. A {env:VAR} template above is
+            # the escape hatch for a machine without DPAPI.
+            try { $coerced = Protect-OcSecret -PlainText $text }
+            catch { return @{ ok = $false; error = $_.Exception.Message } }
+        }
     }
     elseif ($entry.type -eq 'int') {
         $number = 0

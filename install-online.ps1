@@ -26,8 +26,42 @@ catch { }
 $zip = Join-Path $env:TEMP ('topt-online-' + [guid]::NewGuid().ToString('N') + '.zip')
 $dir = Join-Path $env:TEMP ('topt-online-' + [guid]::NewGuid().ToString('N'))
 try {
-    Write-Host ('== Downloading ' + $repo + ' (' + $ref + ')') -ForegroundColor Cyan
-    Invoke-WebRequest -Uri ('https://codeload.github.com/' + $repo + '/zip/refs/heads/' + $ref) -OutFile $zip -UseBasicParsing
+    # Resolve the exact commit before downloading anything, then download that commit: asking
+    # for the branch archive and the branch head separately can straddle a push, which would
+    # stamp the archive with a commit it does not contain.
+    # git first (no rate limit), the API second (no git needed; anonymous callers are limited).
+    $sha = ''
+    try {
+        $gitExe = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($gitExe) {
+            # lowSpeedLimit/Time bound a transfer that stalls, so a hung remote cannot hang setup.
+            $ls = @(& $gitExe.Source -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 ls-remote ('https://github.com/' + $repo) ('refs/heads/' + $ref) 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $ls.Count -gt 0) { $sha = ([string]$ls[0]).Split([char]9)[0].Trim() }
+        }
+    }
+    catch { }
+    if (-not $sha) {
+        try {
+            $json = Invoke-WebRequest -Uri ('https://api.github.com/repos/' + $repo + '/commits/' + $ref) -UseBasicParsing -Headers @{ 'User-Agent' = 'topt-install-online' } -TimeoutSec 30
+            $sha = [string](($json.Content | ConvertFrom-Json).sha)
+        }
+        catch { }
+    }
+
+    if ($sha.Length -ge 7) {
+        Write-Host ('== Downloading ' + $repo + ' at ' + $sha.Substring(0, 7)) -ForegroundColor Cyan
+        $url = 'https://codeload.github.com/' + $repo + '/zip/' + $sha
+    }
+    else {
+        Write-Host ('== Downloading ' + $repo + ' (' + $ref + ')') -ForegroundColor DarkYellow
+        Write-Host '   (the commit could not be resolved, so the installed copy will show no version)' -ForegroundColor DarkYellow
+        $url = 'https://codeload.github.com/' + $repo + '/zip/refs/heads/' + $ref
+    }
+    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
+
+    # Bound what is about to be unpacked: an unexpected size is a failure, not something to expand.
+    $archive = Get-Item -LiteralPath $zip
+    if ($archive.Length -le 0 -or $archive.Length -gt 67108864) { throw ('The archive is ' + $archive.Length + ' bytes, which is outside the expected range.') }
     Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
 
     $roots = @(Get-ChildItem -LiteralPath $dir -Directory)
@@ -35,33 +69,15 @@ try {
     $root = $roots[0].FullName
     $installer = Join-Path $root 'install.ps1'
     if (-not (Test-Path -LiteralPath $installer)) { throw 'install.ps1 is missing from the archive.' }
+    $unpacked = @(Get-ChildItem -LiteralPath $dir -Recurse -File)
+    if ($unpacked.Count -gt 5000) { throw 'The archive contained more files than an install should.' }
 
-    # The archive carries no .git, so install.ps1 cannot derive a build stamp the way it does in
-    # a checkout: it falls back to src\Core\build-version.txt. Ask which commit this ref is at
-    # and leave the answer where the installer looks, or an installed copy shows no version.
-    # git first (no rate limit), the API second (no git needed; anonymous callers are limited).
-    $sha = ''
-    try {
-        $gitExe = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($gitExe) {
-            $ls = @(& $gitExe.Source ls-remote ('https://github.com/' + $repo) ('refs/heads/' + $ref) 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $ls.Count -gt 0) { $sha = ([string]$ls[0]).Split([char]9)[0].Trim() }
-        }
-    }
-    catch { }
-    if (-not $sha) {
-        try {
-            $json = Invoke-WebRequest -Uri ('https://api.github.com/repos/' + $repo + '/commits/' + $ref) -UseBasicParsing -Headers @{ 'User-Agent' = 'topt-install-online' }
-            $sha = [string](($json.Content | ConvertFrom-Json).sha)
-        }
-        catch { }
-    }
     if ($sha.Length -ge 7) {
+        # The archive carries no .git, so install.ps1 cannot derive a build stamp the way it does
+        # in a checkout: it falls back to src\Core\build-version.txt. Leave the commit we actually
+        # downloaded where the installer looks.
         Set-Content -LiteralPath (Join-Path $root 'src\Core\build-version.txt') -Value $sha.Substring(0, 7) -Encoding ASCII -Force
         Write-Host ('   build stamp ' + $sha.Substring(0, 7)) -ForegroundColor DarkGray
-    }
-    else {
-        Write-Host '   (could not read the commit id; the installed copy will show no version)' -ForegroundColor DarkYellow
     }
 
     # A child PowerShell, and not '& $installer': install.ps1 defines helper functions at its

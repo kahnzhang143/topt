@@ -380,14 +380,25 @@ function Request-OcToolPermission {
             return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null }
         }
         if ($answer.always) {
-            $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
-            # The batch's deciding file (or the sensitive rule) needs its own grant, or the
-            # same file asks again on the next call.
-            $grantKey = "$($displayAction.ToLowerInvariant())|$displayResource"
-            if ($grantKey -ne "$($Action.ToLowerInvariant())|$Resource") { $script:PermissionAlways[$grantKey] = $true }
-            # The sensitive rule is a separate action: remember it too, or the same
-            # sensitive file asks again on the next call.
-            foreach ($sensitive in $sensitiveList) { $script:PermissionAlways["sensitive|$sensitive"] = $true }
+            if ($answer.editedCommand) {
+                # The user rewrote the command, so the operation they approved is the edited one.
+                # Remembering the original would auto-approve it next time it is asked for, which
+                # is exactly what editing it was meant to avoid. Grants describing the original
+                # command's files are deliberately not carried over either.
+                $editedPlan = Get-OcToolPermissionPlan -ToolName $ToolName -Arguments @{ command = [string]$answer.editedCommand }
+                $editedKey = "$(([string]$editedPlan.action).ToLowerInvariant())|$([string]$editedPlan.resource)"
+                $script:PermissionAlways[$editedKey] = $true
+            }
+            else {
+                $script:PermissionAlways["$($Action.ToLowerInvariant())|$Resource"] = $true
+                # The batch's deciding file (or the sensitive rule) needs its own grant, or the
+                # same file asks again on the next call.
+                $grantKey = "$($displayAction.ToLowerInvariant())|$displayResource"
+                if ($grantKey -ne "$($Action.ToLowerInvariant())|$Resource") { $script:PermissionAlways[$grantKey] = $true }
+                # The sensitive rule is a separate action: remember it too, or the same
+                # sensitive file asks again on the next call.
+                foreach ($sensitive in $sensitiveList) { $script:PermissionAlways["sensitive|$sensitive"] = $true }
+            }
             if ($script:Session) {
                 $script:Session.permissionAlways = $script:PermissionAlways
                 Save-OcSession

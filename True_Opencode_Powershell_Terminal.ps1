@@ -118,10 +118,6 @@ Config:
 
 if (-not (Test-Path -LiteralPath $modulePath)) {
     if (($Doctor -or $DoctorOnline) -and $Json) {
-        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; checks = @(@{ id = 'module'; status = 'error'; message = 'Module file is missing. Reinstall from a trusted release.' }) } | ConvertTo-Json -Depth 10
-        exit 1
-    }
-    if (($Doctor -or $DoctorOnline) -and $Json) {
         @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; readyForChat = $false; checks = @(@{ id = 'module'; status = 'error'; message = 'The topt module is missing. Verify the distribution.' }) } | ConvertTo-Json -Depth 10
         exit 1
     }
@@ -133,10 +129,6 @@ try {
     Import-Module $modulePath -Force -ErrorAction Stop -WarningAction SilentlyContinue
 }
 catch {
-    if (($Doctor -or $DoctorOnline) -and $Json) {
-        @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; checks = @(@{ id = 'module'; status = 'error'; message = 'Module load failed. Check release integrity and PowerShell compatibility.' }) } | ConvertTo-Json -Depth 10
-        exit 1
-    }
     if (($Doctor -or $DoctorOnline) -and $Json) {
         @{ version = 1; kind = 'doctor'; ok = $false; errors = 1; readyForChat = $false; checks = @(@{ id = 'module'; status = 'error'; message = 'The topt module could not load. Verify its integrity and PowerShell compatibility.' }) } | ConvertTo-Json -Depth 10
         exit 1
