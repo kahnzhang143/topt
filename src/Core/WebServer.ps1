@@ -326,6 +326,30 @@ function Add-OcWebRunspace {
     }
 }
 
+function Publish-OcWebFallbackSession {
+    # Remembers the session a fallback created, but only while the state still holds the id that
+    # worker started from. Creating the fallback happens outside the lock (a session file is
+    # disk IO and the lock is shared with every other worker), so another tab can switch
+    # sessions in between: writing the fallback over the newer id would drag the user back to a
+    # session they have already left, and make the tab they switched to show the wrong one.
+    param($State, [string]$ExpectedId, [string]$ActualId)
+
+    if ([string]::IsNullOrEmpty($ActualId)) { return $false }
+    if ([string]$ActualId -eq [string]$ExpectedId) { return $false }
+
+    [System.Threading.Monitor]::Enter($State.SessionLock)
+    try {
+        if ([string]$State.SessionId -eq [string]$ExpectedId) {
+            $State.SessionId = [string]$ActualId
+            return $true
+        }
+        return $false
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($State.SessionLock)
+    }
+}
+
 function Get-OcWebWorkspaceItems {
     param($State)
 
@@ -668,21 +692,33 @@ function Get-OcWebFileListing {
     $items = @()
     $total = 0
     $truncated = $false
-    foreach ($entry in @(Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
-        $total++
-        if ($total -gt 2000) { $truncated = $true; break }
-        $childRelative = (Get-OcRelativePath -BasePath $root -TargetPath $entry.FullName) -replace '\\', '/'
-        $isDir = [bool]$entry.PSIsContainer
-        $ext = ''
-        if (-not $isDir) { $ext = ([IO.Path]::GetExtension($entry.Name)).TrimStart('.').ToLowerInvariant() }
-        $items += @{
-            name  = [string]$entry.Name
-            path  = $childRelative
-            dir   = $isDir
-            ext   = $ext
-            size  = $(if ($isDir) { [long]0 } else { [long]$entry.Length })
-            mtime = $entry.LastWriteTimeUtc.ToString('o')
+    # Enumerated lazily and stopped at the cap. @(Get-ChildItem ...) materialised the whole
+    # directory before the 2000-item limit could apply, so a folder with many entries allocated
+    # everything it contained and made the listing slow; the cap is what bounds the work here.
+    # EnumerateFileSystemInfos returns both files and folders, hidden and system entries
+    # included, which is what -Force listed.
+    try {
+        $directory = New-Object System.IO.DirectoryInfo($target)
+        foreach ($entry in $directory.EnumerateFileSystemInfos()) {
+            $total++
+            if ($total -gt 2000) { $truncated = $true; break }
+            $childRelative = (Get-OcRelativePath -BasePath $root -TargetPath $entry.FullName) -replace '\\', '/'
+            $isDir = $entry -is [System.IO.DirectoryInfo]
+            $ext = ''
+            if (-not $isDir) { $ext = ([IO.Path]::GetExtension($entry.Name)).TrimStart('.').ToLowerInvariant() }
+            $items += @{
+                name  = [string]$entry.Name
+                path  = $childRelative
+                dir   = $isDir
+                ext   = $ext
+                size  = $(if ($isDir) { [long]0 } else { [long]$entry.Length })
+                mtime = $entry.LastWriteTimeUtc.ToString('o')
+            }
         }
+    }
+    catch {
+        # A folder that cannot be read lists as empty, which is what -ErrorAction
+        # SilentlyContinue produced before.
     }
     # Folders first, then by name. Measured with a property expression: a bare -Property name
     # does not read hashtable keys on Windows PowerShell 5.1.
@@ -1071,13 +1107,23 @@ function Invoke-OcWebServerCommandSync {
     param($State, $Command, [int]$TimeoutMs = 60000)
 
     $signal = New-Object System.Threading.ManualResetEventSlim($false)
-    $slot = @{ ok = $false; error = ''; markdown = ''; Wait = $signal }
+    $slot = @{ ok = $false; error = ''; markdown = ''; Wait = $signal; expired = $false }
     $Command.Result = $slot
     $State.ServerCommands.Enqueue($Command)
     $completed = $signal.Wait($TimeoutMs)
+    if (-not $completed) {
+        # The caller is told the action failed, so mark it expired before releasing the signal:
+        # the listener loop checks that flag before running one, or the workspace switch or MCP
+        # restart would still be applied behind the user's back and a retry would apply it a
+        # second time.
+        $slot.expired = $true
+    }
     try { $signal.Dispose() } catch { }
     if (-not $completed) {
-        return @{ ok = $false; error = ("Timed out after " + [int]($TimeoutMs / 1000) + "s waiting for the server to run the command.") }
+        return @{
+            ok    = $false
+            error = ("Timed out after " + [int]($TimeoutMs / 1000) + "s waiting for the server to run the command. The action was cancelled, so it will not run unless it had already started; reload to see the current state.")
+        }
     }
     return @{ ok = [bool]$slot.ok; error = [string]$slot.error; markdown = [string]$slot.markdown }
 }
@@ -2425,6 +2471,14 @@ function Start-OcWebServer {
             # Run queued server-side actions (they need this runspace's MCP/root state).
             $serverCommand = $null
             while ($state.ServerCommands.TryDequeue([ref]$serverCommand)) {
+                # A worker whose HTTP request already timed out marks its command expired. The
+                # caller was told the action failed, so running it now would apply the side
+                # effect - a workspace switch, an MCP restart - after the response was sent, and
+                # a retry would then apply it a second time.
+                if ($serverCommand.Result -and [bool]$serverCommand.Result.expired) {
+                    try { Write-OcLog -Level 'WARN' -Message 'web: dropping a server command whose request already timed out' } catch { }
+                    continue
+                }
                 $result = Invoke-OcWebServerCommand -State $state -Command $serverCommand
                 # An API worker can attach a slot and wait on it, so the HTTP response
                 # carries the real outcome instead of a queued acknowledgement.
@@ -2496,8 +2550,10 @@ function Start-OcWebServer {
             }
 
             $powerShell = [powershell]::Create()
-            [void]$powerShell.AddScript({
-                param($Context, $State, $ModuleRoot, $ConfigPath)
+            $registered = $false
+            try {
+                [void]$powerShell.AddScript({
+                    param($Context, $State, $ModuleRoot, $ConfigPath)
 
                     try {
                         Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
@@ -2507,16 +2563,14 @@ function Start-OcWebServer {
                         Set-OcPermissionOptions -Options @{ Yes = [bool]$State.Yes; ReadOnly = [bool]$State.ReadOnly; NonInteractive = $true }
                         # A recorded session can be gone (deleted by another tab): fall back
                         # to a new one here, and remember it so every request does not create
-                        # another blank session file.
-                        $session = Initialize-OcSession -Options @{ Project = $State.Project; Session = $State.SessionId; FallbackToNew = $true }
-                        if ($session -and [string]$session.id -ne [string]$State.SessionId) {
-                            [System.Threading.Monitor]::Enter($State.SessionLock)
-                            try {
-                                if ([string]$session.id -ne [string]$State.SessionId) { $State.SessionId = [string]$session.id }
-                            }
-                            finally {
-                                [System.Threading.Monitor]::Exit($State.SessionLock)
-                            }
+                        # another blank session file. The fallback is created outside the lock
+                        # (it touches disk) and published with a compare-and-set on the id this
+                        # worker started from, so a session another tab switched to meanwhile
+                        # is not overwritten.
+                        $expectedSessionId = [string]$State.SessionId
+                        $session = Initialize-OcSession -Options @{ Project = $State.Project; Session = $expectedSessionId; FallbackToNew = $true }
+                        if ($session) {
+                            [void](Publish-OcWebFallbackSession -State $State -ExpectedId $expectedSessionId -ActualId ([string]$session.id))
                         }
                         Invoke-OcWebRequest -Context $Context -State $State
                     }
@@ -2533,8 +2587,27 @@ function Start-OcWebServer {
                         }
                     }
                 }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot).AddArgument([string]$state.ConfigPath)
-            $handle = $powerShell.BeginInvoke()
-            Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle
+                $handle = $powerShell.BeginInvoke()
+                Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle
+                $registered = $true
+            }
+            catch {
+                # The failure is in this loop's own plumbing - create, attach, start or register -
+                # so nothing inside the worker script can have cleaned it up: Clear-OcWebRunspaces
+                # only reclaims entries it knows about, and an exception escaping here would end
+                # the accept loop and take the whole server down with it. Dispose the runspace,
+                # answer the request, and keep serving.
+                if (-not $registered) {
+                    # Stop before Dispose: Dispose waits for a running pipeline to finish, and
+                    # the worker is executing a request.
+                    try { $powerShell.Stop() } catch { }
+                    try { $powerShell.Dispose() } catch { }
+                }
+                try { Write-OcLog -Level 'ERROR' -Message ("web: could not start a request worker: " + $_.Exception.Message) } catch { }
+                try { $context.Response.StatusCode = 500 } catch { }
+                finally { try { $context.Response.Close() } catch { } }
+                continue
+            }
         }
     }
     finally {

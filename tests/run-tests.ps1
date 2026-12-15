@@ -3285,6 +3285,64 @@ Run-Test 'web: the file listing returns name, type, size and time' {
     finally { Remove-Item -LiteralPath $project -Recurse -Force }
 }
 
+Run-Test 'web: a session fallback never overwrites a newer session' {
+    # B05: the fallback used to be published by comparing against the *current* id inside the
+    # lock rather than the id the worker started from, so a tab that switched sessions while a
+    # fallback was still being created had its session replaced by that fallback.
+    $state = @{ SessionId = 'session-new'; SessionLock = New-Object object }
+
+    # The worker started from 'session-old'; another tab switched to 'session-new' meanwhile.
+    $published = Publish-OcWebFallbackSession -State $state -ExpectedId 'session-old' -ActualId 'session-fallback'
+    Assert-False ([bool]$published) 'a stale fallback must not be published'
+    Assert-Equal 'session-new' ([string]$state.SessionId) 'the newer session has to survive'
+
+    # While the state still holds the id the worker started from, the fallback is remembered.
+    $state.SessionId = 'session-old'
+    $published = Publish-OcWebFallbackSession -State $state -ExpectedId 'session-old' -ActualId 'session-fallback'
+    Assert-True ([bool]$published) 'the fallback has to be remembered'
+    Assert-Equal 'session-fallback' ([string]$state.SessionId)
+
+    # Nothing to publish when the recorded session was found after all, or when there is no id.
+    Assert-False ([bool](Publish-OcWebFallbackSession -State $state -ExpectedId 'session-fallback' -ActualId 'session-fallback'))
+    Assert-Equal 'session-fallback' ([string]$state.SessionId)
+    Assert-False ([bool](Publish-OcWebFallbackSession -State $state -ExpectedId 'session-fallback' -ActualId ''))
+    Assert-Equal 'session-fallback' ([string]$state.SessionId)
+}
+
+Run-Test 'web: a timed out server command is not run afterwards' {
+    # B06: the worker answered "timed out" but left the command queued, so the listener loop ran
+    # the workspace switch or MCP restart anyway - after the response - and a retry ran it twice.
+    $state = @{
+        Project        = $env:OPENCODE_PS_HOME
+        ServerCommands = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    }
+    $command = @{ kind = 'workspace-switch'; path = $env:OPENCODE_PS_HOME }
+
+    # Nothing services the queue, so the wait has to expire.
+    $result = Invoke-OcWebServerCommandSync -State $state -Command $command -TimeoutMs 400
+    Assert-False ([bool]$result.ok) 'a timed out action must not report success'
+    Assert-Match 'cancelled' ([string]$result.error)
+    Assert-True ([bool]$command.Result.expired) 'the command has to be marked expired'
+
+    # The loop skips an expired command instead of applying its side effect.
+    $dequeued = $null
+    $ran = 0
+    while ($state.ServerCommands.TryDequeue([ref]$dequeued)) {
+        if ($dequeued.Result -and [bool]$dequeued.Result.expired) { continue }
+        $ran++
+    }
+    Assert-Equal 0 $ran 'an expired command must not be executed'
+
+    # The real listener loop has to carry that check, not just this test's copy of it.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw
+    Assert-Match 'Result\.expired' $source 'the listener loop has to check the expired flag'
+
+    # The loop also has to survive a worker whose creation failed (B04), instead of letting the
+    # exception end the accept loop.
+    Assert-Match '\$registered' $source 'the accept loop has to clean up an unregistered worker'
+    Assert-Match 'could not start a request worker' $source
+}
+
 function Clear-OcTestPlugins {
     # The plugin test leaves a plugin registered, and a single plugin disables the parallel
     # tool path (plugin hooks are script blocks that cannot cross runspaces), so a test
