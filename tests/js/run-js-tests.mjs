@@ -299,6 +299,30 @@ test("composer: slash, bare @ and no-token boundaries", () => {
   assertEqual(null, composer.parseComposerToken("@folder ", 8));
 });
 
+test("composer: the image budget is derived from the server's body limit", () => {
+  const budget = composer.imageBudget();
+  // The server reads the body with this many characters (Read-OcWebJsonBody's MaxChars default).
+  assertEqual(4 * 1024 * 1024, budget.maxBodyChars);
+
+  // B22: the old per-image constant was 5 MiB, which base64 turns into more than the whole body
+  // budget, so such an image could be attached here and never sent.
+  assert(composer.imageRequestChars(5 * 1024 * 1024) > budget.maxBodyChars,
+    "a 5 MiB image cannot fit the body budget");
+  assert(composer.imageRequestChars(budget.maxImageBytes) <= budget.maxBodyChars - budget.reserveChars,
+    "the per-image limit has to fit the budget once base64 is counted");
+  // The budget is shared: two images that each fit can still exceed it together.
+  assert(composer.imageRequestChars(budget.maxImageBytes) * 2 > budget.maxBodyChars,
+    "the total matters, not only the per-image size");
+});
+
+test("composer: base64 inflation is what the budget counts", () => {
+  assertEqual(68, composer.imageRequestChars(3));
+  assertEqual(72, composer.imageRequestChars(6));
+  // About 4 characters per 3 bytes, which is why a 5 MiB file is far past a 4 MiB body budget.
+  const ratio = composer.imageRequestChars(3 * 1024 * 1024) / (3 * 1024 * 1024);
+  assert(ratio > 1.3 && ratio < 1.4, "base64 adds about a third");
+});
+
 /* ---------------- i18n ---------------- */
 
 test("i18n: zh and en expose the same keys", () => {

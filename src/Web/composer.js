@@ -5,7 +5,24 @@ import { getJson } from "./api.js";
 import { matchCommands } from "./commands.js";
 import { trackComposition, composingNow } from "./composition.js";
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+// The server reads the JSON body with a 4 MiB character budget (Read-OcWebJsonBody's MaxChars
+// default in src/Core/WebServer.ps1). A data URL carries the file as base64 - about 4 characters per
+// 3 bytes - plus a JSON envelope, so a 5 MiB image was accepted here and could never be sent: the
+// composer showed a successful attachment and the request came back 413 (B22). The per-image limit
+// and the running total are both derived from that same budget.
+const MAX_BODY_CHARS = 4 * 1024 * 1024;
+const BODY_RESERVE_CHARS = 128 * 1024;
+const MAX_IMAGE_BYTES = Math.floor(((MAX_BODY_CHARS - BODY_RESERVE_CHARS - 64) / 4) * 3);
+
+// Exported so the budget arithmetic is testable without a DOM.
+export function imageRequestChars(bytes) {
+  return Math.ceil(bytes / 3) * 4 + 64;
+}
+
+export function imageBudget() {
+  return { maxBodyChars: MAX_BODY_CHARS, reserveChars: BODY_RESERVE_CHARS, maxImageBytes: MAX_IMAGE_BYTES };
+}
+
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 function readAsDataUrl(file) {
@@ -55,6 +72,24 @@ export function createComposer(options) {
     input.style.height = Math.min(input.scrollHeight, 220) + "px";
   }
 
+  function attachedChars() {
+    let total = 0;
+    for (let i = 0; i < images.length; i++) { total += imageRequestChars(images[i].size); }
+    return total;
+  }
+
+  function restoreInput(text, payload) {
+    // B23: a send that was not accepted puts the text and attachments back so a retry does not
+    // mean attaching the images again. Only an empty composer is refilled, so this can never
+    // overwrite what the user typed after the failure.
+    if (input.value) { return; }
+    input.value = text;
+    images = payload.slice();
+    renderAttachments();
+    autoResize();
+    input.focus();
+  }
+
   function renderAttachments() {
     attachmentsEl.innerHTML = "";
     attachmentsEl.classList.toggle("hidden", images.length === 0);
@@ -87,7 +122,13 @@ export function createComposer(options) {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (IMAGE_TYPES.indexOf(file.type) < 0) { toast(t("toast.imageType"), "error"); continue; }
-      if (file.size > MAX_IMAGE_BYTES) { toast(t("toast.imageTooLarge"), "error"); continue; }
+      if (file.size > MAX_IMAGE_BYTES) { toast(t("toast.imageTooLarge", (MAX_IMAGE_BYTES / (1024 * 1024)).toFixed(1)), "error"); continue; }
+      // The budget is shared across the whole message, so a set of images that only fits one at a
+      // time is refused here rather than at the server (B22).
+      if (attachedChars() + imageRequestChars(file.size) > MAX_BODY_CHARS - BODY_RESERVE_CHARS) {
+        toast(t("toast.imageBudget"), "error");
+        continue;
+      }
       try {
         const data = await readAsDataUrl(file);
         images.push({ name: file.name, mediaType: file.type, data: data, size: file.size });
@@ -188,7 +229,11 @@ export function createComposer(options) {
     input.value = "";
     autoResize();
     palette.close();
-    onSend(text, payload);
+    // The composer is emptied optimistically; an answer that says the turn was not accepted puts
+    // the text and attachments back (B23). A sender that returns nothing reports its own failure.
+    Promise.resolve(onSend(text, payload)).then(function (accepted) {
+      if (accepted === false) { restoreInput(text, payload); }
+    }).catch(function () { restoreInput(text, payload); });
     return true;
   }
 

@@ -155,23 +155,65 @@ function Switch-OcWorkspace {
 
     $previous = Get-OcProjectRoot
     if ($previous -and $previous -ne $target) {
+        # The old session is persisted while its state is still intact; the rest of the release
+        # happens only after the new workspace has been built (below).
         try { Save-OcSession } catch { }
-        try { Invoke-OcPluginHook -Name 'OnShutdown' -Arguments @($script:Session) | Out-Null } catch { }
-        try { Stop-OcMcpServers } catch { }
     }
 
     # Everything below depends on the project root, so rebuild it from scratch.
     $configOptions = @{ Project = $target; Config = $null; Model = $null; Agent = $null }
     $sourcePath = Get-OcConfigSourcePath
     if ($sourcePath) { $configOptions.Config = $sourcePath }
-    # Initialize records the (absolute) source again; -Keep preserves it when there is
-    # nothing to pass, so a workspace without a source does not inherit a stale one.
-    [void](Initialize-OcConfig -Options $configOptions)
-    [void](Set-OcConfigSource -Path $sourcePath)
-
     $sessionOptions = @{ Project = $target; Config = $null; Model = $null; Agent = $null; Continue = $true }
     if ($SessionId) { $sessionOptions.Session = $SessionId }
-    [void](Initialize-OcSession -Options $sessionOptions)
+
+    # Build the new configuration and session *before* releasing anything from the old workspace,
+    # and roll every mutable piece back if that fails. The old MCP servers and plugins used to be
+    # shut down first, so a corrupt project config or a session that could not start left the user
+    # with a half-switched workspace: the old connections were gone and there was no way back (B14).
+    $before = @{
+        ProjectRoot      = $script:ProjectRoot
+        Config           = $script:Config
+        Session          = $script:Session
+        Agent            = $script:CurrentAgent
+        ConfigPath       = $sourcePath
+        PermissionAlways = $script:PermissionAlways
+        MemoryCache      = $script:MemoryCache
+    }
+    try {
+        # Initialize records the (absolute) source again; -Keep preserves it when there is
+        # nothing to pass, so a workspace without a source does not inherit a stale one.
+        [void](Initialize-OcConfig -Options $configOptions)
+        [void](Set-OcConfigSource -Path $sourcePath)
+        [void](Initialize-OcSession -Options $sessionOptions)
+    }
+    catch {
+        $failure = $_.Exception.Message
+        try {
+            $script:ProjectRoot = $before.ProjectRoot
+            $script:Config = $before.Config
+            $script:Session = $before.Session
+            $script:CurrentAgent = $before.Agent
+            $script:PermissionAlways = $before.PermissionAlways
+            $script:MemoryCache = $before.MemoryCache
+            [void](Set-OcConfigSource -Path $before.ConfigPath)
+            # Rebuild the old workspace's own registrations, which the failed attempt may have
+            # already replaced.
+            Initialize-OcTools
+            Reset-OcSkills
+            Reset-OcCustomCommands
+            Initialize-OcPlugins
+            if ($script:Config -and $script:Config.mcp -and $script:Config.mcp.Count -gt 0) { Initialize-OcMcpServers }
+        }
+        catch { }
+        throw ("Could not switch to '$target': $failure The previous workspace is still active.")
+    }
+
+    # The new workspace is in place, so the old one's resources can be released now.
+    if ($previous -and $previous -ne $target) {
+        try { Invoke-OcPluginHook -Name 'OnShutdown' -Arguments @($before.Session) | Out-Null } catch { }
+        try { Stop-OcMcpServers } catch { }
+    }
 
     $script:CurrentAgent = $script:Session.agent
     if (-not $script:CurrentAgent) { $script:CurrentAgent = 'build' }

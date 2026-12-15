@@ -351,6 +351,30 @@ Run-Test 'databricks: a capped discovery is reported as partial' {
     $script:DatabricksModelCache.Remove($cacheKey)
 }
 
+Run-Test 'workspace: a failed switch leaves the previous workspace active' {
+    # B14: the old session and connections were released before the new configuration was validated,
+    # so a corrupt target config left the user half-switched with no way back.
+    $root = Join-Path $env:OPENCODE_PS_HOME 'switch-rollback-source'
+    $target = Join-Path $env:OPENCODE_PS_HOME 'switch-rollback-target'
+    New-Item -ItemType Directory -Force -Path $root, $target | Out-Null
+    [void](Initialize-OcConfig -Options @{ Project = $root; Config = $null; Model = $null; Agent = $null })
+    [void](Add-OcTrustedProject -ProjectRoot $target)
+    [IO.File]::WriteAllText((Join-Path $target 'opencode.json'), '{ this is not json at all')
+
+    $beforeProject = [string](Get-OcProjectRoot)
+    $beforeHash = Get-OcProjectHash -Path $beforeProject
+
+    $threw = $false
+    $message = ''
+    try { Switch-OcWorkspace -Path $target }
+    catch { $threw = $true; $message = $_.Exception.Message }
+
+    Assert-True $threw 'a corrupt target config has to fail the switch'
+    Assert-Match 'previous workspace is still active' $message
+    Assert-Equal $beforeProject ([string](Get-OcProjectRoot)) 'the previous workspace has to stay active'
+    Assert-Equal $beforeHash (Get-OcProjectHash -Path (Get-OcProjectRoot)) 'the previous project has to stay active'
+}
+
 Run-Test 'search: only the vendor being called contributes its key' {
     # B20: the fallback walked BRAVE_API_KEY and then BING_API_KEY whatever the backend, so a Brave
     # key was sent to Bing (and the Bing call failed) when both were set.

@@ -16,16 +16,81 @@ $maxEntries=$MaxEntries
 $maxExpandedBytes=[long]$MaxExpandedMiB*1MB
 $maxManifestBytes=[long]$MaxManifestMiB*1MB
 
+function Get-OcPackageReadBudgetMs {
+    # What a single read may wait for: never more than what is left of the whole-download budget.
+    # Timeout and ReadWriteTimeout each limit one IO only, so without this a server that dribbles
+    # bytes could keep the transfer alive far past MaxDownloadSeconds (B11). 0 means the budget is
+    # spent and the transfer has to stop.
+    param([int]$TimeoutSec, [double]$ElapsedSeconds)
+
+    $remaining = [int](($TimeoutSec - $ElapsedSeconds) * 1000)
+    if ($remaining -le 0) { return 0 }
+    return $remaining
+}
+
 # Streams the response through a fixed buffer and stops the moment more than $MaxBytes has
 # arrived, so an oversized or endless source cannot first fill the disk and only then be
 # rejected. TLS validation is left to the .NET default; only the protocol floor is raised.
 function Receive-OcPackageDownload {
     param([string]$Url,[string]$Destination,[int]$TimeoutSec,[long]$MaxBytes)
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
-    $request=[Net.HttpWebRequest]::Create($Url)
-    $request.Method='GET';$request.AllowAutoRedirect=$true
-    $request.Timeout=$TimeoutSec*1000;$request.ReadWriteTimeout=$TimeoutSec*1000
-    $response=$request.GetResponse()
+
+    # Redirects are followed by hand. AllowAutoRedirect would take the request wherever a 302
+    # pointed - including down to plain HTTP - which is exactly the transport guarantee the
+    # remote-install path promises, so every hop is required to stay on https and the count is
+    # bounded (S08).
+    #
+    # A stopwatch bounds the whole transfer, not just each read: Timeout and ReadWriteTimeout
+    # only limit one IO, so a server that dribbles bytes could keep the download alive far past
+    # MaxDownloadSeconds (B11).
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $target = $Url
+    $response = $null
+    $location = $null
+    $hops = 0
+    $maxHops = 5
+    while ($null -eq $response) {
+        if ($target -notmatch '^https://') {
+            throw ('The package URL resolved to a non-HTTPS address (' + $target + '); refusing the downgrade.')
+        }
+        $request = [Net.HttpWebRequest]::Create($target)
+        $request.Method = 'GET'
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = [Math]::Max(1000, $TimeoutSec * 1000)
+        $request.ReadWriteTimeout = [Math]::Max(1000, $TimeoutSec * 1000)
+        $location = $null
+        $answer = $null
+        try {
+            $answer = $request.GetResponse()
+        }
+        catch [Net.WebException] {
+            # A redirect can also surface as an error; take the Location when it is one, and
+            # rethrow anything else (a 4xx/5xx has no Location to follow).
+            if ($_.Exception.Response) {
+                try { $location = [string]$_.Exception.Response.Headers['Location'] } catch { $location = $null }
+                try { $_.Exception.Response.Close() } catch { }
+            }
+            if (-not $location) { throw }
+        }
+        if ($null -ne $answer) {
+            $status = 0
+            try { $status = [int]$answer.StatusCode } catch { $status = 0 }
+            if ($status -ge 300 -and $status -lt 400) {
+                try { $location = [string]$answer.Headers['Location'] } catch { $location = $null }
+                try { $answer.Close() } catch { }
+            }
+            else {
+                $response = $answer
+            }
+        }
+        if ($null -eq $response) {
+            if (-not $location) { throw 'The package URL answered with a redirect that carried no Location.' }
+            $hops++
+            if ($hops -gt $maxHops) { throw ('The package URL redirected more than ' + $maxHops + ' times.') }
+            $target = (New-Object System.Uri([System.Uri]$target, $location)).AbsoluteUri
+        }
+    }
+
     try{
         if($response.ContentLength -gt 0 -and $response.ContentLength -gt $MaxBytes){throw ('Package declares '+[int]($response.ContentLength/1MB)+' MiB, above the '+$MaxBytes/1MB+' MiB compressed limit.')}
         $stream=$response.GetResponseStream()
@@ -33,7 +98,14 @@ function Receive-OcPackageDownload {
             $file=[IO.File]::Create($Destination)
             try{
                 $buffer=New-Object byte[] 81920;$total=0L
+                $readTimeoutMs=[Math]::Max(1,$TimeoutSec*1000)
                 while($true){
+                    # Each read may only wait for what is left of the whole-download budget, so a
+                    # source that keeps answering slowly cannot extend the transfer (B11).
+                    $remainingMs = Get-OcPackageReadBudgetMs -TimeoutSec $TimeoutSec -ElapsedSeconds $watch.Elapsed.TotalSeconds
+                    if ($remainingMs -le 0) { throw ('Package download exceeded the '+$TimeoutSec+' second limit; the transfer was stopped.') }
+                    if ($remainingMs -lt $readTimeoutMs) { $readTimeoutMs = $remainingMs }
+                    try { $stream.ReadTimeout = $readTimeoutMs } catch { }
                     $read=$stream.Read($buffer,0,$buffer.Length)
                     if($read -le 0){break}
                     $total+=$read

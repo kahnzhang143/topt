@@ -419,7 +419,7 @@ const composer = createComposer({
   palette: palette,
   dropOverlay: els.dropOverlay,
   toast: toast,
-  onSend: function (text, images) { sendMessage(text, images); },
+  onSend: function (text, images) { return sendMessage(text, images); },
   onLine: function (line) {
     dispatch(line).catch(function (err) { toastError(err, t("toast.requestFailed")); });
   },
@@ -743,7 +743,9 @@ function editTurn(turnEl, text) {
 }
 
 function sendMessage(text, images) {
-  if (state.busy) { return; }
+  // Resolves with whether the turn was accepted, so the composer can put the text and attachments
+  // back when it was not (B23).
+  if (state.busy) { return Promise.resolve(false); }
   transcript.beginTurn(text, images ? images.length : 0);
   setBusy(true);
   setActivity(t("activity.waiting"));
@@ -761,16 +763,18 @@ function sendMessage(text, images) {
       transcript.showError(result.error);
       endRequest(state);
       setBusy(false);
-      return;
+      return false;
     }
     // The server hands the id of the accepted turn back with the response, so a Stop
     // clicked during setup pins *this* turn instead of the previous one. Adopting it also
     // releases the events that arrived before this answer; they are replayed in order.
     replayEvents(adoptTurn(state, result && result.turnId));
+    return true;
   }).catch(function (err) {
     transcript.showError(err.message || t("toast.requestFailed"));
     endRequest(state);
     setBusy(false);
+    return false;
   });
 }
 

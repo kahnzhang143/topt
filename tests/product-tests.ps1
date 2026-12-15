@@ -108,6 +108,39 @@ Run-Test 'release package hash manifest and installer WhatIf are deterministic' 
         Assert-False (Test-Path -LiteralPath $target)
     }finally{Remove-Item -LiteralPath $root -Recurse -Force}
 }
+Run-Test 'the package download refuses a non-HTTPS hop and bounds each read' {
+    # S08/B11: the remote path followed redirects automatically (so a 302 could drop the transfer to
+    # plain HTTP) and bounded each IO instead of the whole download. Both live in the download helper
+    # inside the installer script, which is driven here in a child shell - dot-sourcing it would leak
+    # the script's own variables into the test scope - and the remote path itself cannot be exercised
+    # in-suite because it requires a real TLS endpoint.
+    $repo = Split-Path -Parent $PSScriptRoot
+    $work = Join-Path $env:OPENCODE_PS_HOME ('pkg-probe-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $probe = Join-Path $work 'probe.ps1'
+    try {
+        $template = @'
+$repo = '__REPO__'
+$work = '__WORK__'
+try { . (Join-Path $repo 'tools\Install-ToptPackage.ps1') -Package 'C:\nope\nope.zip' -Sha256 ('0'*64) -InstallDir (Join-Path $work 'out') } catch { }
+'budget-full=' + (Get-OcPackageReadBudgetMs -TimeoutSec 120 -ElapsedSeconds 0.5)
+'budget-tail=' + (Get-OcPackageReadBudgetMs -TimeoutSec 120 -ElapsedSeconds 119.5)
+'budget-spent=' + (Get-OcPackageReadBudgetMs -TimeoutSec 120 -ElapsedSeconds 130)
+try { Receive-OcPackageDownload -Url 'http://127.0.0.1:9/x' -Destination (Join-Path $work 'x.bin') -TimeoutSec 5 -MaxBytes 1000; 'hop=ALLOWED' } catch { 'hop=REFUSED ' + $_.Exception.Message }
+'@
+        $body = $template.Replace('__REPO__', $repo.Replace("'", "''")).Replace('__WORK__', $work.Replace("'", "''"))
+        [IO.File]::WriteAllText($probe, $body)
+        $engine = (Get-Process -Id $PID).Path
+        $out = (& $engine -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1 | Out-String)
+        Assert-Match 'budget-full=119500' $out
+        Assert-Match 'budget-tail=500' $out
+        Assert-Match 'budget-spent=0' $out
+        Assert-Match 'hop=REFUSED' $out
+        Assert-Match 'non-HTTPS' $out
+    }
+    finally { Remove-Item -LiteralPath $work -Recurse -Force -EA SilentlyContinue }
+}
+
 Run-Test 'why decisions explain without executing or reading a file' {
     $root=New-OcTestProject 'product-why'
     try{Initialize-OcConfig -Options @{Project=$root}|Out-Null;Initialize-OcTools;$r=Get-OcWhyReport -ToolName read -Resource 'absent.txt';Assert-Equal 'why' $r.kind;Assert-True (@($r.checks).Count -gt 0);Assert-False (Test-Path -LiteralPath (Join-Path $root 'absent.txt'))}
