@@ -3608,6 +3608,32 @@ Run-Test 'config: numeric options parse with the invariant culture' {
     }
 }
 
+Run-Test 'config: reasoning effort is an opt-in enum with a safe default' {
+    $schema = @(Get-OcTunableOptionSchema)
+    $entry = @($schema | Where-Object { $_.key -eq 'reasoningEffort' })
+    Assert-Equal 1 $entry.Count 'the option must exist exactly once'
+    Assert-Equal 'enum' ([string]$entry[0].type)
+    Assert-Equal 'default' ([string]$entry[0].default) 'the default must be the level that sends nothing'
+    Assert-True ([bool]$entry[0].hidden) 'the general tab owns the control, so the advanced form must skip it'
+    foreach ($level in @('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')) {
+        Assert-True (@($entry[0].options) -contains $level) "level '$level' must be selectable"
+    }
+
+    $previous = [string](Get-OcConfig).options.reasoningEffort
+    try {
+        Assert-True (Set-OcTunableOption -Key 'reasoningEffort' -Value 'High').ok 'a level is case-insensitive'
+        Assert-Equal 'high' ([string](Get-OcConfig).options.reasoningEffort)
+        Assert-Equal 'high' ([string]((Get-OcTunableOptionValues)['reasoningEffort']))
+        $bad = Set-OcTunableOption -Key 'reasoningEffort' -Value 'turbo'
+        Assert-False $bad.ok 'an unknown level must be refused, not stored'
+        Assert-Match 'must be one of' ([string]$bad.error)
+        Assert-Equal 'high' ([string](Get-OcConfig).options.reasoningEffort)
+    }
+    finally {
+        [void](Set-OcTunableOption -Key 'reasoningEffort' -Value $previous)
+    }
+}
+
 Run-Test 'memory: a query with no match does not return a recent memory' {
     $project = New-OcTestProject 'memory-query-project'
     [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
@@ -4345,6 +4371,33 @@ try {
         Assert-Equal 'Hello from mock.' $result.text
     }
 
+    Run-Test 'http: reasoning effort reaches the wire only when selected' {
+        $provider = Normalize-OcProvider -Id 'mock' -Raw @{
+            type = 'openai'
+            baseURL = "http://127.0.0.1:$($mockServer.Port)/v1"
+            apiKey = 'test-key'
+            models = @{ 'mock-text' = @{ name = 'Mock Text'; context = 32000; output = 4096; tools = $true } }
+        } -Builtin $null
+        $model = New-OcModelObject -Provider $provider -Key 'mock-text' -Definition $provider.models['mock-text']
+
+        function Get-OcMockRequestedBody {
+            $line = @(Get-Content -LiteralPath $mockServer.Log | Where-Object { $_ -like 'OPENAI *' })[-1]
+            return ConvertFrom-Json -InputObject ([string]$line).Substring(7)
+        }
+
+        [void](Invoke-OcChat -Provider $provider -Model $model -Messages @(@{ role = 'user'; content = 'hi' }) `
+            -Tools @() -Options @{ RequestTimeout = 30; ChunkTimeout = 30; ReasoningEffort = 'high' })
+        Assert-Equal 'high' ([string](Get-OcMockRequestedBody).reasoning_effort) 'a selected level must be sent'
+
+        [void](Invoke-OcChat -Provider $provider -Model $model -Messages @(@{ role = 'user'; content = 'hi' }) `
+            -Tools @() -Options @{ RequestTimeout = 30; ChunkTimeout = 30; ReasoningEffort = 'default' })
+        Assert-False ((Get-OcMockRequestedBody).PSObject.Properties.Name -contains 'reasoning_effort') 'the sentinel must send nothing'
+
+        [void](Invoke-OcChat -Provider $provider -Model $model -Messages @(@{ role = 'user'; content = 'hi' }) `
+            -Tools @() -Options @{ RequestTimeout = 30; ChunkTimeout = 30 })
+        Assert-False ((Get-OcMockRequestedBody).PSObject.Properties.Name -contains 'reasoning_effort') 'an unset option must send nothing'
+    }
+
     Run-Test 'http: anthropic streaming text' {
         $provider = Normalize-OcProvider -Id 'mock-anthropic' -Raw @{
             type = 'anthropic'
@@ -4514,6 +4567,22 @@ try {
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
         $script:CurrentAgent = 'build'
         return $project
+    }
+
+    Run-Test 'models: refresh discovers an OpenAI-compatible gateway' {
+        $project = New-OcMockProject 'models-refresh-project'
+        $script:Session = $null
+        $config = Get-OcConfig
+        # This provider is neither on the old hardcoded allow-list nor flagged discover: it
+        # stands in for a self-hosted aggregator, which is exactly what /models refresh skipped.
+        Assert-False ([bool]$config.providers['mock'].discover) 'the fixture must not be special-cased'
+        $config.providers['mock'].models = @{}
+
+        [void](Invoke-OcSlashCommand -Line '/models refresh')
+
+        $config = Get-OcConfig
+        Assert-True ($config.providers['mock'].models.ContainsKey('mock-text')) 'discovery must add the gateway models'
+        Assert-True ($config.providers['mock'].models.ContainsKey('mock-tools'))
     }
 
     Run-Test 'wizard: configure existing provider and choose model' {

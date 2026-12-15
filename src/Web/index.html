@@ -134,10 +134,19 @@
 
       <div class="drawer-body">
         <div class="panel" data-panel="general">
-          <label class="field">
+          <div class="field">
             <span class="field-label" data-i18n="meta.model">模型</span>
-            <select id="setting-model" class="select"></select>
-          </label>
+            <div class="inline-form">
+              <select id="setting-model" class="select"></select>
+              <button id="setting-model-refresh" class="btn ghost small" type="button" data-i18n="setting.modelRefresh">刷新</button>
+            </div>
+            <small id="setting-model-hint" class="field-hint"></small>
+          </div>
+          <div class="field">
+            <span class="field-label" data-i18n="setting.reasoning">思考强度</span>
+            <select id="setting-reasoning" class="select"></select>
+            <small class="field-hint" data-i18n="setting.reasoningHint">发送给模型的推理强度；默认不发送该参数</small>
+          </div>
           <label class="field">
             <span class="field-label" data-i18n="meta.agent">Agent</span>
             <select id="setting-agent" class="select"></select>

@@ -143,6 +143,7 @@ function Get-OcDefaultConfig {
             maxSubagentSteps    = 15
             compactionThreshold = 0.85
             autoLint            = $true
+            reasoningEffort     = 'default'
         }
         search       = @{
             provider   = 'duckduckgo'
@@ -1252,6 +1253,10 @@ function Get-OcTunableOptionSchema {
         @{ key = 'chunkTimeout'; path = @('options', 'chunkTimeout'); group = 'runtime'; type = 'int'; min = 1; max = 3600; step = 10; default = 180 },
         @{ key = 'questionTimeout'; path = @('options', 'questionTimeout'); group = 'runtime'; type = 'int'; min = 0; max = 3600; step = 30; default = 600 },
         @{ key = 'compactionThreshold'; path = @('options', 'compactionThreshold'); group = 'runtime'; type = 'float'; min = 0.1; max = 0.99; step = 0.05; default = 0.85 },
+        # 'default' is the unset sentinel: it is stored and shown, but never sent to a provider.
+        # The list is what the jiyuan/OpenAI-compatible gateways accept; hidden keeps it out of
+        # the advanced form, which would otherwise show a second control for the general tab's.
+        @{ key = 'reasoningEffort'; path = @('options', 'reasoningEffort'); group = 'runtime'; type = 'enum'; options = @('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'); default = 'default'; hidden = $true },
 
         @{ key = 'maxToolOutput'; path = @('options', 'maxToolOutput'); group = 'output'; type = 'int'; min = 0; max = 100000000; step = 1000; default = 50000 },
         @{ key = 'maxToolOutputLines'; path = @('options', 'maxToolOutputLines'); group = 'output'; type = 'int'; min = 0; max = 1000000; step = 100; default = 2000 },

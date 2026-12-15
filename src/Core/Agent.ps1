@@ -577,8 +577,9 @@ function Invoke-OcAgentTurn {
                     $response = Invoke-OcChat -Provider $model.providerConfig -Model $model -Messages $messages -Tools $tools `
                         -OnDelta $onDelta -OnReasoning $onReasoning `
                         -Options @{
-                            RequestTimeout = [int]$config.options.requestTimeout
-                            ChunkTimeout   = [int]$config.options.chunkTimeout
+                            RequestTimeout  = [int]$config.options.requestTimeout
+                            ChunkTimeout    = [int]$config.options.chunkTimeout
+                            ReasoningEffort = [string]$config.options.reasoningEffort
                         } -CancellationToken $cancelSource.Token
                 }
                 catch {

@@ -166,6 +166,13 @@ function Invoke-OcOpenAiChat {
         $body.max_tokens = [int]$Options.MaxTokens
     }
 
+    # Reasoning effort is opt-in. 'default' (the sentinel the settings UI stores) sends
+    # nothing, so a provider that rejects the parameter is never affected by the setting.
+    # A model definition can still pin its own value through models.<id>.body, merged below.
+    $effort = ''
+    if ($Options.ContainsKey('ReasoningEffort')) { $effort = [string]$Options.ReasoningEffort }
+    if ($effort -and $effort -ne 'default') { $body.reasoning_effort = $effort }
+
     # Request usage in the final stream chunk when the provider supports it.
     if ($Provider.id -in @('openai', 'deepseek', 'openrouter')) {
         $body.stream_options = @{ include_usage = $true }

@@ -2002,21 +2002,61 @@ function Invoke-OcWebRequest {
         $currentModel = $null
         try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
 
+        # The reasoning-effort choices come from the tunable schema so the general tab, the
+        # advanced form and the CLI can never drift apart.
+        $reasoningEffort = 'default'
+        if ($config.options.reasoningEffort) { $reasoningEffort = [string]$config.options.reasoningEffort }
+        $reasoningOptions = @()
+        foreach ($entry in @(Get-OcTunableOptionSchema)) {
+            if ($entry.key -eq 'reasoningEffort') { $reasoningOptions = @($entry.options) }
+        }
+
         Send-OcWebJson -Context $Context -Object @{
-            model       = $currentModel
-            language    = (Get-OcLanguage)
-            hasLanguage = (Get-OcWebLanguageExplicit)
-            theme       = $config.ui.theme
-            version     = (Get-OcVersion)
-            agent       = $State.AgentName
-            agents      = $agents
-            models      = $models
-            readOnly    = [bool]$State.ReadOnly
-            output      = @{
+            model            = $currentModel
+            reasoningEffort  = $reasoningEffort
+            reasoningOptions = $reasoningOptions
+            language         = (Get-OcLanguage)
+            hasLanguage      = (Get-OcWebLanguageExplicit)
+            theme            = $config.ui.theme
+            version          = (Get-OcVersion)
+            agent            = $State.AgentName
+            agents           = $agents
+            models           = $models
+            readOnly         = [bool]$State.ReadOnly
+            output           = @{
                 chars = [int]$config.options.maxToolOutput
                 lines = [int]$config.options.maxToolOutputLines
             }
         }
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/models/refresh') {
+        # Discovery costs one network round-trip per provider, so it is its own endpoint: the
+        # settings panel paints the configured list first and then calls this to widen it.
+        # A provider that cannot be reached is logged and skipped; the others still answer.
+        $config = Get-OcConfig
+        foreach ($id in @($config.providers.Keys)) {
+            $provider = $config.providers[$id]
+            if (-not (Test-OcProviderAvailable -Provider $provider)) { continue }
+            try { [void](Update-OcProviderModels -ProviderId $id) }
+            catch { Write-OcLogOnce -Key "web-models-refresh:$id" -Message "web models: '$id' refresh failed: $($_.Exception.Message)" }
+        }
+
+        $models = @()
+        try {
+            foreach ($item in @(Get-OcAvailableModels)) {
+                $models += @{ display = $item.display; name = $item.name; context = $item.context }
+            }
+        }
+        catch {
+            Write-OcLogOnce -Key 'web-models-refresh-list' -Message "web models: listing failed: $($_.Exception.Message)"
+        }
+
+        $currentModel = $null
+        try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
+
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; model = $currentModel; models = $models }
         return
     }
 

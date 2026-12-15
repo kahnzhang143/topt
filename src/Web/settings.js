@@ -8,6 +8,9 @@ export function createSettings(options) {
   const el = options.el;
   const services = options.services;
   const modelSelect = options.modelSelect;
+  const modelRefresh = options.modelRefresh;
+  const modelHint = options.modelHint;
+  const reasoningSelect = options.reasoningSelect;
   const agentSelect = options.agentSelect;
   const languageSelect = options.languageSelect;
   const themeSelect = options.themeSelect;
@@ -38,7 +41,7 @@ export function createSettings(options) {
   // actually changed: sending model and agent on a theme-only save made the server re-apply an
   // unchanged model, which bumps the session version, which can then conflict with the very
   // request that caused it.
-  const savedGeneral = { model: null, agent: null };
+  const savedGeneral = { model: null, agent: null, reasoningEffort: null };
   // Each panel list answers its own request, and each answers a *different* one every time the
   // user types in a filter box; the counter is what stops a slow first answer from painting
   // over a newer one.
@@ -109,24 +112,59 @@ export function createSettings(options) {
     });
   }
 
+  // Fills the model select. The current model is pinned even when it is not in the list, so a
+  // failed or partial discovery can never quietly drop the model a session is already using.
+  function renderModelOptions(list, current) {
+    const keep = modelSelect.value || current;
+    modelSelect.innerHTML = "";
+    let hasCurrent = false;
+    (list || []).forEach(function (item) {
+      const optionEl = document.createElement("option");
+      optionEl.value = item.display;
+      optionEl.textContent = item.display + (item.context ? "  ctx=" + item.context : "");
+      if (item.display === keep) { optionEl.selected = true; hasCurrent = true; }
+      modelSelect.appendChild(optionEl);
+    });
+    if (!hasCurrent && keep) {
+      const extra = document.createElement("option");
+      extra.value = keep;
+      extra.textContent = keep;
+      extra.selected = true;
+      modelSelect.insertBefore(extra, modelSelect.firstChild);
+    }
+  }
+
+  // Discovery is one network round-trip per provider, so the panel opens on the configured
+  // models and this widens the list afterwards. Each answer overwrites the last, but only the
+  // newest one may paint: a slow first reply must not replace a newer list.
+  let modelRefreshToken = 0;
+  function refreshModels() {
+    const token = ++modelRefreshToken;
+    if (modelHint) { modelHint.textContent = t("setting.modelRefreshing"); }
+    return postJson("/api/models/refresh", {}).then(function (info) {
+      if (token !== modelRefreshToken) { return; }
+      renderModelOptions(info.models, info.model);
+      if (modelHint) { modelHint.textContent = t("setting.modelCount", (info.models || []).length); }
+    }).catch(function () {
+      if (token !== modelRefreshToken) { return; }
+      if (modelHint) { modelHint.textContent = t("setting.modelRefreshFailed"); }
+    });
+  }
+
   function loadGeneral() {
     getJson("/api/settings").then(function (info) {
-      modelSelect.innerHTML = "";
-      let hasCurrent = false;
-      (info.models || []).forEach(function (item) {
-        const optionEl = document.createElement("option");
-        optionEl.value = item.display;
-        optionEl.textContent = item.display + (item.context ? "  ctx=" + item.context : "");
-        if (item.display === info.model) { optionEl.selected = true; hasCurrent = true; }
-        modelSelect.appendChild(optionEl);
-      });
-      if (!hasCurrent && info.model) {
-        const extra = document.createElement("option");
-        extra.value = info.model;
-        extra.textContent = info.model;
-        extra.selected = true;
-        modelSelect.insertBefore(extra, modelSelect.firstChild);
+      renderModelOptions(info.models, info.model);
+      if (reasoningSelect) {
+        reasoningSelect.innerHTML = "";
+        (info.reasoningOptions || []).forEach(function (value) {
+          const optionEl = document.createElement("option");
+          optionEl.value = value;
+          optionEl.textContent = t("setting.reasoning." + value);
+          if (value === (info.reasoningEffort || "default")) { optionEl.selected = true; }
+          reasoningSelect.appendChild(optionEl);
+        });
       }
+      savedGeneral.reasoningEffort = info.reasoningEffort || "default";
       agentSelect.innerHTML = "";
       (info.agents || []).forEach(function (agent) {
         const optionEl = document.createElement("option");
@@ -142,6 +180,7 @@ export function createSettings(options) {
       if (aboutVersion) { aboutVersion.textContent = info.version || "—"; }
       savedGeneral.model = info.model || null;
       savedGeneral.agent = info.agent || null;
+      refreshModels();
     }).catch(function () {});
   }
 
@@ -160,10 +199,15 @@ export function createSettings(options) {
     // theme change does not churn the session.
     const model = modelSelect.value;
     const agent = agentSelect.value;
+    const reasoning = reasoningSelect ? reasoningSelect.value : "";
     const changedModel = Boolean(model) && model !== savedGeneral.model;
     const changedAgent = Boolean(agent) && agent !== savedGeneral.agent;
+    const changedReasoning = Boolean(reasoning) && reasoning !== savedGeneral.reasoningEffort;
     if (changedModel) { tasks.push(postSessionChange("/api/model", { model: model }, { retryOnConflict: true })); }
     if (changedAgent) { tasks.push(postSessionChange("/api/agent", { agent: agent }, { retryOnConflict: true })); }
+    // Reasoning effort is a config option, so it goes through the tunable endpoint, which
+    // already validates the value against the schema and persists it atomically.
+    if (changedReasoning) { tasks.push(postJson("/api/options", { values: { reasoningEffort: reasoning } })); }
     if (languageSelect.value) { tasks.push(postJson("/api/language", { language: languageSelect.value })); }
     services.applyTheme(themeSelect.value);
     if (accentSelect) { services.applyAccent(accentSelect.value); }
@@ -178,6 +222,7 @@ export function createSettings(options) {
       // apply would silently skip it on the next save.
       if (changedModel) { savedGeneral.model = model; }
       if (changedAgent) { savedGeneral.agent = agent; }
+      if (changedReasoning) { savedGeneral.reasoningEffort = reasoning; }
       services.setLanguage(languageSelect.value);
       services.refreshState();
       services.toast(t("setting.saved"), "success");
@@ -428,6 +473,9 @@ export function createSettings(options) {
 
     const groups = {};
     advancedSchema.forEach(function (item) {
+      // A hidden entry (anything promoted to the general tab) still validates and persists
+      // through this endpoint; it just does not get a second control here.
+      if (item.hidden) { return; }
       const group = item.group || "runtime";
       if (!groups[group]) { groups[group] = []; }
       groups[group].push(item);
@@ -528,6 +576,7 @@ export function createSettings(options) {
     tab.addEventListener("click", function () { activateTab(tab.getAttribute("data-tab")); });
   });
   saveBtn.addEventListener("click", saveGeneral);
+  if (modelRefresh) { modelRefresh.addEventListener("click", refreshModels); }
   advancedSave.addEventListener("click", saveAdvanced);
   memorySearchBtn.addEventListener("click", function () { loadMemory(memorySearch.value.trim()); });
   trackComposition(memorySearch);

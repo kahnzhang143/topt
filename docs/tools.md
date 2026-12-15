@@ -75,6 +75,7 @@ Web 端「设置 → 高级」按分组列出所有可调项，改完写入 `%US
 | 运行 | `options.chunkTimeout` | 180 | 流式分片超时（秒） |
 | 运行 | `options.questionTimeout` | 600 | 等待用户作答的超时（秒），0 = 不超时 |
 | 运行 | `options.compactionThreshold` | 0.85 | 上下文占用超过该比例触发压缩 |
+| 运行 | `options.reasoningEffort` | default | 发给模型的 `reasoning_effort`：`default`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`；`default` 表示**不发送该参数**。入口在**设置 → 常规**的「思考强度」，因此不出现在高级列表 |
 | 运行 | `options.bashTimeout` | 120000 | bash 默认超时（毫秒），也用于 `!command` |
 | 输出 | `options.maxToolOutput` | 50000 | 工具输出字符上限，0 = 不限（仍受硬上限约束） |
 | 输出 | `options.maxToolOutputLines` | 2000 | 工具输出行数上限，0 = 不限 |

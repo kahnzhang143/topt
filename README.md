@@ -103,6 +103,7 @@ topt -Web -WebPort 8080   # 换端口
 | 消息操作 | 复制、编辑并重发、重新生成（基于服务端 rewind，不重复上下文） |
 | 界面 | 深色 / 浅色 / **跟随系统**主题，5 种强调色（强调色分**填充色**与**文字色**两个 token，两者对 WCAG AA 的要求相反：填充色要压得住白字，文字色要在白底上读得清；对比度按**文字真正落在的那个表面**逐个校验，见 [测试](docs/testing.md)）；中英文切换（与 CLI 设置同步）；设置面板为**居中的模态弹窗**；侧栏可折叠（`Ctrl+B`）；玻璃拟态面板 + 统一动效；响应式；无障碍（隐藏侧栏 `inert`、命令面板焦点陷阱、逐回合播报而非逐 token、`prefers-reduced-motion` / `prefers-contrast` / `forced-colors` 兜底） |
 | 状态 | 模型、工作区、工具数、权限模式、连接状态 |
+| 模型与思考 | 设置 → 常规里选模型（自动发现该服务商的**全部**模型，含「刷新」按钮）与「思考强度」（`reasoning_effort`，默认不发送），无需在对话框里切换 |
 
 本地接口（只在本机监听，无鉴权，请勿暴露到公网）：
 
@@ -129,6 +130,7 @@ POST /api/mcp/restart        重启 MCP 服务 {"name": "..."}（未知名字返
 GET  /api/workspace          工作区列表与当前项
 POST /api/workspace/switch   切换工作区 {"path", "create"}
 GET  /api/options|/settings  可调项 / 设置面板数据（密钥只回 secretSet，不回显）
+POST /api/models/refresh     重新发现所有可达服务商的模型并返回完整列表（会发起网络请求）
 GET  /api/files/list         列出一个工作区目录（name/dir/ext/size/mtime，文件夹优先，限 2000 项）
 POST /api/files/open         用系统默认程序打开一个工作区文件 {"path"}（路径限制在工作区内）
 ```

@@ -416,14 +416,15 @@ function Invoke-OcSlashCommand {
                 foreach ($id in @($config.providers.Keys)) {
                     $provider = $config.providers[$id]
                     if (-not (Test-OcProviderAvailable -Provider $provider)) { continue }
-                    if ($id -in @('ollama', 'lmstudio', 'vllm', 'openrouter', 'databricks') -or $provider.discover) {
-                        try {
-                            $found = @(Update-OcProviderModels -ProviderId $id)
-                            Write-OcSuccess (Get-OcText '{0} refreshed: {1} model(s)' @($id, $found.Count))
-                        }
-                        catch {
-                            Write-OcWarning (Get-OcText '{0} refresh failed: {1}' @($id, $_.Exception.Message))
-                        }
+                    # Every reachable provider is queried. The old allow-list silently skipped
+                    # OpenAI-compatible gateways (a self-hosted aggregator, for instance), so
+                    # /models refresh reported nothing for them and their models never showed up.
+                    try {
+                        $found = @(Update-OcProviderModels -ProviderId $id)
+                        Write-OcSuccess (Get-OcText '{0} refreshed: {1} model(s)' @($id, $found.Count))
+                    }
+                    catch {
+                        Write-OcWarning (Get-OcText '{0} refresh failed: {1}' @($id, $_.Exception.Message))
                     }
                 }
             }
