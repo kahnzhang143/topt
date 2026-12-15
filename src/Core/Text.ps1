@@ -59,11 +59,17 @@ function Get-OcText {
     }
 
     if ($null -ne $Arguments) {
-        $index = 0
-        foreach ($argument in @($Arguments)) {
-            $text = $text.Replace('{' + $index + '}', [string]$argument)
-            $index++
-        }
+        # One pass over the template. Replacing {0} and then {1} in sequence rescanned the text that
+        # had already been inserted, so an argument that itself contained a later placeholder was
+        # substituted again - a filename or a message could be silently rewritten (B26). Arguments
+        # are values, never templates, so nothing inserted here is scanned for placeholders.
+        $values = @($Arguments)
+        $text = [regex]::Replace($text, '\{(\d+)\}', {
+                param($match)
+                $index = [int]$match.Groups[1].Value
+                if ($index -ge 0 -and $index -lt $values.Count) { return [string]$values[$index] }
+                return $match.Value
+            })
     }
     return $text
 }

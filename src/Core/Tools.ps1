@@ -314,6 +314,25 @@ function Test-OcToolArgumentsInProject {
     return $true
 }
 
+function Get-OcLogRedactionSecrets {
+    # The values a log line must never contain. Collected only when a line is about to be written,
+    # so unprotecting the provider key is not paid for on every tool call.
+    $list = New-Object System.Collections.Generic.List[string]
+    try {
+        $config = Get-OcConfig
+        if ($config) {
+            foreach ($id in @($config.providers.Keys)) {
+                $key = Get-OcProviderApiKey -Provider $config.providers[$id]
+                if ($key) { [void]$list.Add([string]$key) }
+            }
+            $searchKey = Get-OcSearchApiKey -Search $config.search
+            if ($searchKey) { [void]$list.Add([string]$searchKey) }
+        }
+    }
+    catch { }
+    return $list.ToArray()
+}
+
 function Invoke-OcTool {
     # The reported status slot (Get-OcLastToolStatus) is per runspace, but tool calls nest:
     # a subagent runs its own read/grep calls through this same function. A nested call is
@@ -439,7 +458,15 @@ function Invoke-OcToolCore {
         }
     }
 
-    Write-OcLog -Level 'INFO' -Message "tool $Name args=$((Format-OcToolArgs -Name $Name -Arguments $argsHash))"
+    # The debug log is a file that can leave the machine (a support bundle, sync, a shared profile),
+    # so tool arguments are redacted on the way in: the configured credential values and any
+    # credential-shaped text are masked, and the line is capped - which also means a long command is
+    # logged as a preview instead of in full (S03). Built only when a line is actually written, so
+    # the provider key is not unprotected on every tool call.
+    if ($script:OcDebug -and $script:OcLogPath) {
+        $logArgs = Protect-OcDiagnosticText -Text (Format-OcToolArgs -Name $Name -Arguments $argsHash) -Secrets (Get-OcLogRedactionSecrets) -Limit 300
+        Write-OcLog -Level 'INFO' -Message "tool $Name args=$logArgs"
+    }
 
     $spinnerState = $null
     if ($Spinner) { $spinnerState = Start-OcSpinner -Label $Name }
@@ -1505,12 +1532,22 @@ function Invoke-OcWebFetchTool {
 }
 
 function Get-OcSearchApiKey {
-    param($Search)
+    param($Search, [string]$Vendor = '')
 
     $value = $null
     if ($Search -and $Search.apiKey) { $value = Unprotect-OcSecret -Value ([string]$Search.apiKey) }
     if (-not $value) {
-        foreach ($name in @('OPENCODE_PS_SEARCH_API_KEY', 'BRAVE_API_KEY', 'BING_API_KEY')) {
+        # After the generic variable, only the variable belonging to the vendor actually being
+        # called is consulted. Falling through both sent a Brave key to Bing when both were set,
+        # which moved one vendor's credential to the other and made the call fail (B20). The vendor
+        # is passed in because the tool's backend argument can override search.provider.
+        $providerName = ''
+        if ($Vendor) { $providerName = $Vendor.ToLowerInvariant() }
+        elseif ($Search -and $Search.provider) { $providerName = ([string]$Search.provider).ToLowerInvariant() }
+        $names = @('OPENCODE_PS_SEARCH_API_KEY')
+        if ($providerName -eq 'brave') { $names += 'BRAVE_API_KEY' }
+        elseif ($providerName -eq 'bing') { $names += 'BING_API_KEY' }
+        foreach ($name in $names) {
             $envValue = [Environment]::GetEnvironmentVariable($name)
             if ($envValue) { $value = $envValue; break }
         }
@@ -1593,7 +1630,7 @@ function Invoke-OcDuckDuckGoSearch {
 function Invoke-OcBraveSearch {
     param([string]$Query, [int]$Count, $Search)
 
-    $key = Get-OcSearchApiKey -Search $Search
+    $key = Get-OcSearchApiKey -Search $Search -Vendor 'brave'
     if (-not $key) { throw 'Brave search needs an API key. Set search.apiKey or BRAVE_API_KEY.' }
     $encoded = [System.Uri]::EscapeDataString($Query)
     $headers = @{ 'Accept' = 'application/json'; 'X-Subscription-Token' = $key }
@@ -1610,7 +1647,7 @@ function Invoke-OcBraveSearch {
 function Invoke-OcBingSearch {
     param([string]$Query, [int]$Count, $Search)
 
-    $key = Get-OcSearchApiKey -Search $Search
+    $key = Get-OcSearchApiKey -Search $Search -Vendor 'bing'
     if (-not $key) { throw 'Bing search needs an API key. Set search.apiKey or BING_API_KEY.' }
     $encoded = [System.Uri]::EscapeDataString($Query)
     $headers = @{ 'Accept' = 'application/json'; 'Ocp-Apim-Subscription-Key' = $key }

@@ -17,6 +17,21 @@ function readAsDataUrl(file) {
   });
 }
 
+// The token the caret sits inside: a slash command (never quoted) or an @file reference, which may
+// be quoted so the path can contain spaces. Shared by the palette lookup and the replacement so the
+// two cannot disagree, and exported as a pure function so both cases are testable without a DOM.
+// `start` is the index of the @ that a replacement has to overwrite.
+export function parseComposerToken(value, caret) {
+  const before = value.slice(0, caret);
+  const slash = before.match(/^\s*\/([^\s]*)$/);
+  if (slash) { return { kind: "command", query: slash[1] }; }
+  const quoted = before.match(/(?:^|\s)@(")([^"]*)$/);
+  if (quoted) { return { kind: "file", query: quoted[2], start: before.length - quoted[2].length - 2, quoted: true }; }
+  const plain = before.match(/(?:^|\s)@([^\s@"]*)$/);
+  if (plain) { return { kind: "file", query: plain[1], start: before.length - plain[1].length - 1, quoted: false }; }
+  return null;
+}
+
 export function createComposer(options) {
   const input = options.input;
   const sendBtn = options.sendBtn;
@@ -84,14 +99,9 @@ export function createComposer(options) {
     if (images.length) { toast(t("toast.attached"), "success"); }
   }
 
-  function currentToken(value, caret) {
-    const before = value.slice(0, caret);
-    const slash = before.match(/^\s*\/([^\s]*)$/);
-    if (slash) { return { kind: "command", query: slash[1] }; }
-    const file = before.match(/(?:^|\s)@([^\s@]*)$/);
-    if (file) { return { kind: "file", query: file[1] }; }
-    return null;
-  }
+  // The tokenizer is the exported pure function above, so the palette lookup here and the
+  // replacement in showFilePalette cannot disagree about where a token starts.
+  const currentToken = parseComposerToken;
 
   function showCommandPalette(query) {
     const items = matchCommands("/" + query).map(function (command) {
@@ -118,13 +128,15 @@ export function createComposer(options) {
       onPick: function (item) {
         palette.close();
         const caret = input.selectionStart;
-        const before = input.value.slice(0, caret);
-        const match = before.match(/(?:^|\s)@([^\s@]*)$/);
-        if (!match) { return; }
-        const start = before.length - match[1].length - 1;
-        const token = item.value.indexOf(" ") >= 0 ? '@"' + item.value + '"' : "@" + item.value;
-        input.value = input.value.slice(0, start) + token + " " + input.value.slice(caret);
-        const next = start + token.length + 1;
+        const token = parseComposerToken(input.value, caret);
+        if (!token) { return; }
+        // A terminated quoted token leaves its closing quote behind the caret, so consume it: editing
+        // an existing @"path with space" used to leave a stray quote and stop completing (B25).
+        let end = caret;
+        if (token.quoted && input.value.charAt(caret) === '"') { end = caret + 1; }
+        const insert = item.value.indexOf(" ") >= 0 ? '@"' + item.value + '"' : "@" + item.value;
+        input.value = input.value.slice(0, token.start) + insert + " " + input.value.slice(end);
+        const next = token.start + insert.length + 1;
         input.setSelectionRange(next, next);
         input.focus();
         autoResize();
@@ -142,6 +154,9 @@ export function createComposer(options) {
       // a palette by itself.
       const token = currentToken(input.value, input.selectionStart || 0);
       if (!token || token.kind !== "file" || token.query !== query) { return; }
+      // The caret can have left while the request was in flight; showing the results would reopen a
+      // palette the user already dismissed (B24).
+      if (typeof document !== "undefined" && document.activeElement !== input) { return; }
       showFilePalette(query);
     } catch (err) { /* ignore */ }
   }
@@ -179,7 +194,12 @@ export function createComposer(options) {
 
   input.addEventListener("input", function () { autoResize(); refreshPalette(); });
   input.addEventListener("click", refreshPalette);
-  input.addEventListener("blur", function () { setTimeout(function () { palette.close(); }, 120); });
+  input.addEventListener("blur", function () {
+    // Invalidate any in-flight file request so its late answer cannot reopen the palette; the
+    // delayed close still lets a click on a palette item land first (B24).
+    fileTimer = Date.now();
+    setTimeout(function () { palette.close(); }, 120);
+  });
 
   // An IME commit is not the user pressing Enter (see composition.js).
   trackComposition(input);

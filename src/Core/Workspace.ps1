@@ -137,14 +137,11 @@ function Switch-OcWorkspace {
 
     if (-not $Path) { throw 'A workspace path is required.' }
 
-    if ([System.IO.Path]::IsPathRooted($Path)) {
-        $target = [System.IO.Path]::GetFullPath($Path)
-    }
-    else {
-        # A relative path is relative to the current workspace, not to the directory
-        # the process happens to have started in (the web server never changes it).
-        $target = [System.IO.Path]::GetFullPath((Join-Path (Get-OcProjectRoot) $Path))
-    }
+    # Resolve-OcPath handles the ~ forms (~ and ~/x) that a user can type, so a path like ~/project
+    # no longer resolves to a literal "~" directory inside the current workspace (B13). Relative
+    # paths stay relative to the current workspace, not to whatever directory the process started in
+    # (the web server never changes it).
+    $target = Resolve-OcPath -Path $Path -Base (Get-OcProjectRoot)
     if (-not (Test-Path -LiteralPath $target)) {
         if (-not $Create) {
             throw "Workspace not found: $target. Use /workspace new <path> to create it."

@@ -1286,12 +1286,25 @@ function Get-OcTempPath {
 }
 
 function Get-OcFileLineCount {
+    # Streamed rather than ReadAllLines: this exists to count the lines of a possibly large file, and
+    # materialising every line as a string[] just to count them is the cost it was meant to avoid.
+    # An unreadable file reports $null - "unknown" - instead of 0, which used to be indistinguishable
+    # from a genuinely empty file (B15).
     param([string]$Path)
+
+    $reader = $null
     try {
-        return ([System.IO.File]::ReadAllLines($Path)).Count
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $reader = New-Object System.IO.StreamReader($stream)
+        $count = 0
+        while ($null -ne $reader.ReadLine()) { $count++ }
+        return $count
     }
     catch {
-        return 0
+        return $null
+    }
+    finally {
+        if ($reader) { try { $reader.Dispose() } catch { } }
     }
 }
 

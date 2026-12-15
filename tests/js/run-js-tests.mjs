@@ -12,6 +12,7 @@ const i18n = await import(pathToFileURL(path.join(webDir, "i18n.js")).href);
 const icons = await import(pathToFileURL(path.join(webDir, "icons.js")).href);
 const permission = await import(pathToFileURL(path.join(webDir, "permission.js")).href);
 const turngate = await import(pathToFileURL(path.join(webDir, "turngate.js")).href);
+const composer = await import(pathToFileURL(path.join(webDir, "composer.js")).href);
 
 let tests = 0;
 let failures = 0;
@@ -253,6 +254,49 @@ test("markdown: one normalizer and one fence parser are shared by every entry po
   const closer = markdown.classifyFenceLine("````  ");
   assert(closer && closer.closing, "a fence followed by spaces is a closer");
   assertEqual(null, markdown.classifyFenceLine("```bad`info"), "a backtick info string is not a fence");
+});
+
+/* ---------------- composer ---------------- */
+
+test("composer: an @file token is found, quoted or not", () => {
+  const plain = composer.parseComposerToken("look @fi", 8);
+  assertEqual("file", plain.kind);
+  assertEqual("fi", plain.query);
+  // The @ index is what a replacement has to overwrite.
+  assertEqual(5, plain.start);
+  assertEqual(false, plain.quoted);
+
+  // B25: a quoted token may contain spaces, which an unquoted one cannot, so editing an existing
+  // @"folder name/... kept completing instead of losing the token.
+  const quoted = composer.parseComposerToken('look @"folder name/fi', 21);
+  assertEqual("file", quoted.kind);
+  assertEqual("folder name/fi", quoted.query);
+  assertEqual(5, quoted.start);
+  assertEqual(true, quoted.quoted);
+
+  // The caret inside a terminated quoted token: the closing quote is still behind it.
+  const inside = composer.parseComposerToken('@"a b"', 5);
+  assertEqual("a b", inside.query);
+  assertEqual(0, inside.start);
+  assertEqual(true, inside.quoted);
+
+  // A caret past the closing quote is outside the token, so there is nothing to replace.
+  assertEqual(null, composer.parseComposerToken('@"a b"', 6));
+});
+
+test("composer: slash, bare @ and no-token boundaries", () => {
+  const command = composer.parseComposerToken("/he", 3);
+  assertEqual("command", command.kind);
+  assertEqual("he", command.query);
+
+  const bare = composer.parseComposerToken("@", 1);
+  assertEqual("file", bare.kind);
+  assertEqual("", bare.query);
+  assertEqual(0, bare.start);
+
+  assertEqual(null, composer.parseComposerToken("hello", 5));
+  // A space ends an unquoted token, so the caret is no longer inside one.
+  assertEqual(null, composer.parseComposerToken("@folder ", 8));
 });
 
 /* ---------------- i18n ---------------- */

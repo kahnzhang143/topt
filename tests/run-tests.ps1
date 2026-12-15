@@ -351,6 +351,97 @@ Run-Test 'databricks: a capped discovery is reported as partial' {
     $script:DatabricksModelCache.Remove($cacheKey)
 }
 
+Run-Test 'search: only the vendor being called contributes its key' {
+    # B20: the fallback walked BRAVE_API_KEY and then BING_API_KEY whatever the backend, so a Brave
+    # key was sent to Bing (and the Bing call failed) when both were set.
+    $saved = @{
+        Brave   = [Environment]::GetEnvironmentVariable('BRAVE_API_KEY')
+        Bing    = [Environment]::GetEnvironmentVariable('BING_API_KEY')
+        Generic = [Environment]::GetEnvironmentVariable('OPENCODE_PS_SEARCH_API_KEY')
+    }
+    try {
+        [Environment]::SetEnvironmentVariable('BRAVE_API_KEY', 'brave-key-abc')
+        [Environment]::SetEnvironmentVariable('BING_API_KEY', 'bing-key-xyz')
+        [Environment]::SetEnvironmentVariable('OPENCODE_PS_SEARCH_API_KEY', $null)
+
+        Assert-Equal 'bing-key-xyz' (Get-OcSearchApiKey -Search @{} -Vendor 'bing')
+        Assert-Equal 'brave-key-abc' (Get-OcSearchApiKey -Search @{} -Vendor 'brave')
+        # Without a vendor the configured provider decides; the generic variable wins over both.
+        Assert-Equal 'brave-key-abc' (Get-OcSearchApiKey -Search @{ provider = 'brave' })
+        [Environment]::SetEnvironmentVariable('OPENCODE_PS_SEARCH_API_KEY', 'generic-key-123')
+        Assert-Equal 'generic-key-123' (Get-OcSearchApiKey -Search @{ provider = 'bing' })
+        Assert-Equal 'generic-key-123' (Get-OcSearchApiKey -Search @{ provider = 'duckduckgo' })
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('BRAVE_API_KEY', $saved.Brave)
+        [Environment]::SetEnvironmentVariable('BING_API_KEY', $saved.Bing)
+        [Environment]::SetEnvironmentVariable('OPENCODE_PS_SEARCH_API_KEY', $saved.Generic)
+    }
+}
+
+Run-Test 'text: a placeholder inside an argument is not substituted again' {
+    # B26: {0} was replaced and then {1} was searched for inside the result, so an argument that
+    # itself contained a later placeholder was rewritten.
+    Assert-Equal '{1} X' (Get-OcText '{0} {1}' @('{1}', 'X'))
+    Assert-Equal '{0} {1}' (Get-OcText '{0} {1}' @('{0}', '{1}'))
+    # A placeholder with no matching argument, and a non-numeric brace, are left alone.
+    Assert-Equal '{2} ok' (Get-OcText '{2} ok' @('a'))
+    Assert-Equal '{x} ok' (Get-OcText '{x} ok' @('a'))
+}
+
+Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
+    # B15: ReadAllLines materialised the whole file just to count it, and a read failure reported 0,
+    # which is indistinguishable from a genuinely empty file.
+    $path = Join-Path $env:OPENCODE_PS_HOME 'line-count.txt'
+    [IO.File]::WriteAllLines($path, @(1..5000 | ForEach-Object { "line $_" }))
+    try {
+        Assert-Equal 5000 ([int](Get-OcFileLineCount -Path $path))
+        Assert-True ($null -eq (Get-OcFileLineCount -Path $env:OPENCODE_PS_HOME)) 'a directory has to count as unknown'
+        Assert-True ($null -eq (Get-OcFileLineCount -Path (Join-Path $env:OPENCODE_PS_HOME 'no-such-file.txt'))) 'a missing file has to be unknown'
+    }
+    finally { Remove-Item -LiteralPath $path -Force -EA SilentlyContinue }
+}
+
+Run-Test 'workspace: a ~ path is expanded instead of taken literally' {
+    # B13: the switch joined the raw path to the project root, so ~/project addressed a literal "~"
+    # directory inside the current workspace instead of the user's home.
+    $before = Get-OcProjectRoot
+    $message = ''
+    $threw = $false
+    try { Switch-OcWorkspace -Path '~\topt-missing-workspace-probe' }
+    catch { $threw = $true; $message = $_.Exception.Message }
+    Assert-True $threw 'a missing workspace has to throw'
+    Assert-Match ([regex]::Escape((Join-Path $HOME 'topt-missing-workspace-probe'))) $message 'the reported target has to be the expanded home path'
+    Assert-Equal $before (Get-OcProjectRoot) 'a failed switch must not change the workspace'
+}
+
+Run-Test 'the tool debug log redacts credentials and caps the command' {
+    # S03: the log recorded the raw arguments, so a bash command carrying a token was written to a
+    # file that can be attached to a support bundle or synced.
+    # Self-contained: the test helpers are defined further down the file, and this runs before them.
+    $project = Join-Path $env:OPENCODE_PS_HOME 'log-redaction-project'
+    New-Item -ItemType Directory -Force -Path $project | Out-Null
+    try {
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Initialize-OcTools
+        [void](Initialize-OcLogging -Enabled $true -ProjectRoot $project)
+        $logPath = $script:OcLogPath
+        $secret = 'sk-live-0123456789abcdef'
+        [void](Invoke-OcTool -Name 'bash' -Arguments @{ command = ('echo ' + $secret + ' password=hunter2') } -SkipPermission)
+        [void](Invoke-OcTool -Name 'bash' -Arguments @{ command = ('echo ' + ('x' * 600)) } -SkipPermission)
+
+        $logged = [IO.File]::ReadAllText($logPath)
+        Assert-True $logged.Contains('tool bash args=') 'the line itself is still written'
+        Assert-False $logged.Contains($secret) 'a token-shaped value must not reach the log'
+        Assert-False $logged.Contains('hunter2') 'a password value must not reach the log'
+        Assert-False $logged.Contains(('x' * 600)) 'a long command is a preview, not the whole command'
+    }
+    finally {
+        [void](Initialize-OcLogging -Enabled $false -ProjectRoot $project)
+        Remove-Item -LiteralPath $project -Recurse -Force -EA SilentlyContinue
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
