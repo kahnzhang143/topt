@@ -178,6 +178,12 @@ function Start-OpenCode {
     $wantComputer = [bool]$Options.ComputerUse
     if (-not $wantComputer) { $wantComputer = [bool](Get-OcValue -Object $script:Config -Path 'computer.enabled' -Default $false) }
     Set-OcComputerUse -Enabled ($enableHost -and $wantComputer)
+    # Computer use was asked for but the module never loaded (an AV/AMSI policy blocking
+    # Computer.ps1 is the usual cause). Said here, once, instead of on every module import:
+    # a locked-down host is the normal case, so the import itself stays silent.
+    if ($enableHost -and $wantComputer -and -not (Test-OcComputerAvailable)) {
+        Write-OcWarning (Get-OcText 'Computer use is enabled but unavailable: {0}' (Get-OcComputerUnavailableReason))
+    }
 
     # Builtin tools then plugins, in the one place every host uses (see
     # Initialize-OcHostTools). MCP servers come later in this host, inside the try below.

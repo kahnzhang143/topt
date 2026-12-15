@@ -3,6 +3,10 @@
 # share private state without polluting the caller's session.
 
 $script:ModuleRoot = $PSScriptRoot
+# Why Computer.ps1 could not be loaded, when it could not. The loader owns it because Tools.ps1
+# loads *after* Computer (see $coreOrder), so a reset there would erase the reason just recorded.
+# Read back through Get-OcComputerUnavailableReason.
+$script:OcComputerLoadError = ''
 
 $coreOrder = @(
     'Util',
@@ -38,8 +42,14 @@ foreach ($name in $coreOrder) {
         # Optional on purpose: a host AV/AMSI policy can refuse to load screen-capture and
         # input code. topt keeps working without computer use in that case (the tool stays
         # unregistered); the alternative is the whole module failing to import.
+        # The reason is recorded, not warned: on a locked-down host this is the normal state,
+        # computer use is off by default, and a warning on every single start is pure noise.
+        # Start-OpenCode reports it once if computer use is actually asked for (see Agent.ps1).
         try { . $file }
-        catch { Write-Warning ('computer use is unavailable on this machine: ' + $_.Exception.Message) }
+        catch {
+            $script:OcComputerLoadError = [string]$_.Exception.Message
+            Write-OcLogOnce -Key 'computer-unavailable' -Message ('computer use is unavailable on this machine: ' + $_.Exception.Message)
+        }
         continue
     }
     . $file

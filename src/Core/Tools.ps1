@@ -15,6 +15,8 @@ $script:OcLastToolImages = @()
 # happens these fallbacks keep the tool simply unregistered instead of breaking the module.
 $script:ComputerUseEnabled = $false
 $script:OcComputerLoaded = $false
+# $script:OcComputerLoadError is owned by the module loader (OpenCodePS.psm1): Tools loads after
+# Computer, so assigning it here would wipe the reason the loader just recorded.
 
 function Set-OcComputerUse {
     param([bool]$Enabled)
@@ -27,6 +29,14 @@ function Test-OcComputerEnabled {
 
 function Test-OcComputerAvailable {
     return [bool]$script:OcComputerLoaded
+}
+
+function Get-OcComputerUnavailableReason {
+    # A short "why" for the one place that reports the failure to the user: the start of a
+    # session that asked for computer use. Empty means the module loaded fine.
+    if ($script:OcComputerLoaded) { return '' }
+    if ($script:OcComputerLoadError) { return [string]$script:OcComputerLoadError }
+    return (Get-OcText 'the computer use module could not be loaded')
 }
 
 function Set-OcLastToolImages {
