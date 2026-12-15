@@ -5,14 +5,19 @@
 
 .DESCRIPTION
     Copies the runtime files to InstallDir, then writes topt.cmd and
-    topt.ps1. Runtime data (config, sessions, memory) stays in
+    topt.ps1, and adds InstallDir to the user PATH so the topt command works
+    in a new terminal. Runtime data (config, sessions, memory) stays in
     %USERPROFILE%\.topt and is never touched by this script.
+
+.PARAMETER NoAddToPath
+    Do not touch the user PATH. The launcher still works through its full
+    path; this is what unattended automation should pass.
 
 .EXAMPLE
     .\install.ps1
 
 .EXAMPLE
-    .\install.ps1 -AddToPath
+    .\install.ps1 -NoAddToPath
 
 .EXAMPLE
     .\install.ps1 -Uninstall
@@ -20,7 +25,10 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'topt'),
+    # -AddToPath is kept so existing commands and docs keep working; adding to PATH is the
+    # default now, so this switch is only accepted, not required.
     [switch]$AddToPath,
+    [switch]$NoAddToPath,
     [switch]$Uninstall,
     [switch]$KeepBackup,
     [switch]$PassThru,
@@ -30,6 +38,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Adding the launcher directory to PATH is what makes the `topt` command exist in a new
+# terminal, and a right-click "Run with PowerShell" passes no arguments at all, so making it
+# opt-in left every one of those users configuring PATH by hand. It is the default now;
+# -NoAddToPath opts out (-WhatIf still changes nothing: Add-UserPath gates itself).
+$addToPath = -not $NoAddToPath
 
 # The ownership and publish rules live in install-core.ps1 so the test suite can exercise
 # them directly; it has to sit next to this script.
@@ -126,7 +140,7 @@ if ($Uninstall) {
     else {
         Write-InstallNote ('Nothing to remove at ' + $InstallDir)
     }
-    if ($AddToPath) { Remove-UserPath -Directory $InstallDir }
+    if ($addToPath) { Remove-UserPath -Directory $InstallDir }
     Write-InstallNote 'Your data in %USERPROFILE%\.topt was not touched.'
     return
 }
@@ -307,18 +321,18 @@ finally {
     }
 }
 
-if ($AddToPath) { [void](Add-UserPath -Directory $InstallDir) }
+if ($addToPath) { [void](Add-UserPath -Directory $InstallDir) }
 
 Write-Host ''
 Write-InstallOk ('topt installed at ' + $InstallDir)
 Write-Host '   Run it with:' -ForegroundColor Gray
 Write-Host ('     ' + (Join-Path $InstallDir 'topt.cmd')) -ForegroundColor Gray
-if ($AddToPath) {
+if ($addToPath) {
     Write-Host '   or after restarting the terminal:' -ForegroundColor Gray
     Write-Host '     topt' -ForegroundColor Gray
 }
 else {
-    Write-Host '   Add it to PATH with: .\install.ps1 -AddToPath' -ForegroundColor Gray
+    Write-Host '   Add it to PATH with: .\install.ps1' -ForegroundColor Gray
 }
 Write-Host ''
 Write-Host '   Uninstall with: .\install.ps1 -Uninstall' -ForegroundColor Gray

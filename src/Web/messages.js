@@ -716,28 +716,6 @@ export function createTranscript(options) {
     outSec.appendChild(pre);
     card.body.appendChild(outSec);
 
-    // A computer screenshot: show what the model actually saw.
-    if (Array.isArray(spec.images) && spec.images.length) {
-      const imgSec = document.createElement("div");
-      imgSec.className = "tool-sec";
-      const imgHead = document.createElement("div");
-      imgHead.className = "tool-sec-head";
-      const imgTitle = document.createElement("span");
-      imgTitle.textContent = t("tool.screenshot");
-      imgHead.appendChild(imgTitle);
-      imgSec.appendChild(imgHead);
-      spec.images.forEach(function (image) {
-        if (!image || !image.data) { return; }
-        const img = document.createElement("img");
-        img.className = "tool-image";
-        img.loading = "lazy";
-        img.alt = t("tool.screenshot");
-        img.src = "data:" + (image.mediaType || "image/png") + ";base64," + image.data;
-        imgSec.appendChild(img);
-      });
-      card.body.appendChild(imgSec);
-    }
-
     if (!ok) { card.el.open = true; }
     autoScroll();
   }

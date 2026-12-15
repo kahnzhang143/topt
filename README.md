@@ -25,7 +25,7 @@
 | 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/undo all`、`/compact` 结构化压缩 |
 | 工作流 | `/diff` 改动汇总、`/review` 评审子代理、`/commit` 生成 message 并提交 |
 | 扩展 | MCP stdio + Streamable HTTP、PowerShell 插件、SKILL.md、项目/全局记忆 |
-| 电脑操作 | `-ComputerUse`（默认关闭，交互式 CLI 与 Web 端）：截图给模型看，并操作鼠标键盘——移动/点击/拖拽/滚动/输入/按键/剪贴板；受权限规则与 `-ReadOnly` 约束，Web 端可用 `ui.webPermissionPrompt` 要求逐动作确认。见 [docs/computer-use.md](docs/computer-use.md)（含杀毒软件可能拦截的说明） |
+
 | 界面语言 | `/language en\|zh` 切换中英文，系统提示词保持英文 |
 | 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd`、只读工具并行 |
 

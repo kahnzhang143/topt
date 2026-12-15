@@ -72,22 +72,9 @@ function Get-OcDefaultConfig {
             todowrite  = 'allow'
             todoread   = 'allow'
             question   = 'allow'
-            computer   = 'ask'
         }
         mcp         = @{}
         plugins     = @()
-        # Computer use (screenshot + mouse/keyboard). Off by default and, even when on,
-        # only the interactive CLI registers the tool; -ReadOnly and the permission rules
-        # still apply. See docs/computer-use.md.
-        computer    = @{
-            enabled    = $false
-            maxWidth   = 1280
-            format     = 'png'
-            quality    = 80
-            showCursor = $true
-            monitor    = 0
-            allowInput = $true
-        }
         skills      = @{
             paths = @()
             builtinEnabled = $true
@@ -830,7 +817,6 @@ function Import-OcOpenCodeConfig {
     if ($Raw.memory -is [System.Collections.IDictionary]) { $mapped.memory = $Raw.memory }
     if ($Raw.security -is [System.Collections.IDictionary]) { $mapped.security = $Raw.security }
     if ($Raw.search -is [System.Collections.IDictionary]) { $mapped.search = $Raw.search }
-    if ($Raw.computer -is [System.Collections.IDictionary]) { $mapped.computer = $Raw.computer }
 
     return $mapped
 }
@@ -853,13 +839,6 @@ function Remove-OcUntrustedProjectFields {
             $Mapped.Remove($key)
             $skipped += $key
         }
-    }
-
-    # computer.enabled would let a cloned repository turn on screenshot/mouse/keyboard
-    # control of the machine the moment the session starts, so it is dropped here too.
-    if ($Mapped.Contains('computer')) {
-        $Mapped.Remove('computer')
-        $skipped += 'computer'
     }
 
     # ui.webPermissionPrompt would silently switch the web approval cards off, and

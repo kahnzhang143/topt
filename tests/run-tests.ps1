@@ -7,6 +7,9 @@ $script:ModuleRoot = Join-Path $root 'src'
 $script:Tests = 0
 $script:Failures = 0
 $script:CurrentTest = ''
+# An install test runs the real installer, which now edits the user PATH by default. Snapshot
+# it so the run can put the machine back exactly as it found it (see the summary at the end).
+$script:OcUserPathBeforeTests = [Environment]::GetEnvironmentVariable('Path', 'User')
 
 # Isolate all state written by the module.
 $env:OPENCODE_PS_HOME = Join-Path ([System.IO.Path]::GetTempPath()) ('topt-tests-' + [guid]::NewGuid().ToString('N'))
@@ -14,17 +17,11 @@ New-Item -ItemType Directory -Force -Path $env:OPENCODE_PS_HOME | Out-Null
 
 $coreOrder = @(
     'Util', 'Config', 'Text', 'Http', 'Databricks', 'Provider', 'Session', 'Permission', 'Diagnostics', 'Product',
-    'Prompt', 'Tools', 'Computer', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent', 'WebServer'
+    'Prompt', 'Tools', 'Subagent', 'Mcp', 'Plugin', 'Skill', 'CustomCommand', 'Memory', 'Workspace', 'Agent', 'WebServer'
 )
 foreach ($name in $coreOrder) {
     $file = Join-Path $root "src\Core\$name.ps1"
     if (-not (Test-Path -LiteralPath $file)) { continue }
-    if ($name -eq 'Computer') {
-        # Optional: an AV/AMSI policy can block this file; the fallbacks in Tools.ps1 keep
-        # the tool unregistered, and the computer tests skip when the helpers are absent.
-        try { . $file } catch { }
-        continue
-    }
     . $file
 }
 $uiOrder = @('Theme', 'Render', 'Input', 'Connect', 'Commands')
@@ -1278,8 +1275,10 @@ Run-Test 'install: an unmarked directory is never replaced' {
     [System.IO.File]::WriteAllText((Join-Path $plain 'documents\notes.md'), 'more')
 
     try {
-        # Refused by default, with the directory byte identical afterwards.
-        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain)
+        # Refused by default, with the directory byte identical afterwards. -NoAddToPath on
+        # every probe here: this test is about directory ownership, and adding to PATH is the
+        # install default now, which a test must never leave on the real user PATH.
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain, '-NoAddToPath')
         Assert-True ($probe.ExitCode -ne 0) 'installing into somebody else''s directory must fail'
         Assert-Match 'Refusing to install' $probe.Error
         Assert-Match 'no topt install marker' $probe.Error
@@ -1288,7 +1287,7 @@ Run-Test 'install: an unmarked directory is never replaced' {
         Assert-False (Test-Path -LiteralPath (Join-Path $plain 'topt.cmd')) 'nothing may be installed'
 
         # -Force replaces it, but the previous content is preserved in a backup.
-        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain, '-Force')
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain, '-Force', '-NoAddToPath')
         Assert-Equal 0 $probe.ExitCode ('the forced install must succeed: ' + $probe.Error)
         Assert-Match 'was kept at' $probe.Out
         Assert-True (Test-Path -LiteralPath (Join-Path $plain 'topt.cmd')) 'the install has to be there'
@@ -1299,7 +1298,7 @@ Run-Test 'install: an unmarked directory is never replaced' {
         Assert-True (Test-Path -LiteralPath (Join-Path $backups[0].FullName 'documents\notes.md'))
 
         # A marked install upgrades without leaving a new backup behind.
-        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain)
+        $probe = Invoke-InstallOwnProbe -ScriptArguments @('-InstallDir', $plain, '-NoAddToPath')
         Assert-Equal 0 $probe.ExitCode ('the upgrade must succeed: ' + $probe.Error)
         Assert-Equal 1 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-plain-backup-*' -Directory -ErrorAction SilentlyContinue).Count 'the -Force backup stays, no new one'
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-own-plain-staging-*' -Directory -ErrorAction SilentlyContinue).Count 'no staging directory may be left behind'
@@ -1343,16 +1342,20 @@ Run-Test 'install: -WhatIf and a failed publish leave nothing behind' {
 
     try {
         # A real install, then a second one while a file of the live install is locked:
-        # the previous install has to stay complete.
+        # the previous install has to stay complete. No -NoAddToPath here on purpose: adding
+        # to the user PATH is the default now (a right-click run passes no arguments at all),
+        # and this is the only place that can prove it. The finally below restores the PATH.
         $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target)
         Assert-Equal 0 $probe.ExitCode ('the install must succeed: ' + $probe.Error)
         Assert-True (Test-Path -LiteralPath (Join-Path $target '.topt-install.json')) 'the install marker must be written'
+        Assert-Match 'Added to user PATH' $probe.Out 'a plain install must add the launcher to the user PATH'
+        Assert-Match ([regex]::Escape($target)) ([string][Environment]::GetEnvironmentVariable('Path', 'User')) 'the install directory must be on the user PATH'
 
         $locked = Join-Path $target 'locked.txt'
         [System.IO.File]::WriteAllText($locked, 'x')
         $handle = Open-OcTestLockedFile -Path $locked
         try {
-            $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target)
+            $probe = Invoke-InstallSideProbe -ScriptArguments @('-InstallDir', $target, '-NoAddToPath')
             Assert-True ($probe.ExitCode -ne 0) 'a blocked publish must fail'
             Assert-Match 'in use' $probe.Error
             # Nothing was renamed away: the previous install is still exactly there.
@@ -1365,6 +1368,8 @@ Run-Test 'install: -WhatIf and a failed publish leave nothing behind' {
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-side-target-*' -Directory -ErrorAction SilentlyContinue).Count 'no staging or backup directory may be left behind'
     }
     finally {
+        # The install under test rewrote the real user PATH, so put it back exactly as it was.
+        [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')
         Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
         Get-ChildItem -LiteralPath $env:OPENCODE_PS_HOME -Filter 'install-side-target-*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     }
@@ -3218,90 +3223,6 @@ Run-Test 'web: the file listing returns name, type, size and time' {
         Assert-Throws { Get-OcWebFileListing -Dir 'readme.md' } 'folder'
     }
     finally { Remove-Item -LiteralPath $project -Recurse -Force }
-}
-
-Run-Test 'computer: off by default and registered only when enabled and available' {
-    $project = New-OcTestProject 'computer-gate'
-    try {
-        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
-        Assert-Equal $false ([bool](Get-OcConfig).computer.enabled) 'computer use is off by default'
-        Assert-Equal $false ([bool](Test-OcComputerEnabled))
-
-        Set-OcComputerUse -Enabled $false
-        Initialize-OcTools
-        Assert-False ([bool](Get-OcTool -Name 'computer')) 'not registered while it is off'
-
-        Set-OcComputerUse -Enabled $true
-        Initialize-OcTools
-        # It appears exactly when the capture/input code actually loaded (a host AV policy can
-        # block that file), and topt keeps working either way.
-        Assert-Equal (Test-OcComputerAvailable) ([bool](Get-OcTool -Name 'computer'))
-        Assert-True ([bool](Get-OcTool -Name 'read')) 'the other tools are unaffected'
-    }
-    finally {
-        Set-OcComputerUse -Enabled $false
-        Initialize-OcTools
-        Remove-Item -LiteralPath $project -Recurse -Force
-    }
-}
-
-Run-Test 'computer: screen coordinates scale from the last screenshot' {
-    if (-not (Get-Command Resolve-OcComputerPoint -ErrorAction SilentlyContinue)) {
-        Write-Host '      (Computer.ps1 did not load on this host - blocked by AV/AMSI; behavior not exercised here)' -ForegroundColor DarkGray
-        return
-    }
-    $script:OcComputerLastShot = @{ imageWidth = 640; imageHeight = 360; screenX = 0; screenY = 0; screenWidth = 1920; screenHeight = 1080 }
-    try {
-        $point = Resolve-OcComputerPoint -X 320 -Y 180
-        Assert-Equal 960 $point.X
-        Assert-Equal 540 $point.Y
-        # Without a screenshot the point is already a screen coordinate.
-        $script:OcComputerLastShot = $null
-        $raw = Resolve-OcComputerPoint -X 12 -Y 34
-        Assert-Equal 12 $raw.X
-        Assert-Equal 34 $raw.Y
-    }
-    finally { $script:OcComputerLastShot = $null }
-}
-
-Run-Test 'computer: named keys and chords parse, unknown keys are refused' {
-    if (-not (Get-Command Get-OcComputerKeyCode -ErrorAction SilentlyContinue)) {
-        Write-Host '      (Computer.ps1 did not load on this host - blocked by AV/AMSI; behavior not exercised here)' -ForegroundColor DarkGray
-        return
-    }
-    Assert-Equal 13 (Get-OcComputerKeyCode 'enter')
-    Assert-Equal 13 (Get-OcComputerKeyCode 'Return')
-    Assert-Equal 17 (Get-OcComputerKeyCode 'ctrl')
-    Assert-Equal 115 (Get-OcComputerKeyCode 'F4')
-    Assert-Equal 65 (Get-OcComputerKeyCode 'A')
-    Assert-Throws { Get-OcComputerKeyCode 'nope' } 'Unknown key'
-}
-
-Run-Test 'computer: an untrusted project config cannot enable it' {
-    $mapped = Import-OcOpenCodeConfig -Raw @{ computer = @{ enabled = $true } }
-    $skipped = @(Remove-OcUntrustedProjectFields -Mapped $mapped)
-    Assert-True ($skipped -contains 'computer') 'the computer block is dropped for an untrusted project'
-    Assert-False ([bool]$mapped.Contains('computer'))
-}
-
-Run-Test 'computer: the web turn enables it from the launch switch or the config' {
-    $project = New-OcTestProject 'computer-web'
-    $savedOptions = $script:AppOptions
-    try {
-        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
-        (Get-OcConfig).computer.enabled = $false
-        $script:AppOptions = $null
-        Assert-False ([bool](Get-OcWebComputerUse)) 'off when neither the switch nor the config is set'
-        $script:AppOptions = @{ ComputerUse = $true }
-        Assert-True ([bool](Get-OcWebComputerUse)) '-ComputerUse turns it on for the web'
-        $script:AppOptions = $null
-        (Get-OcConfig).computer.enabled = $true
-        Assert-True ([bool](Get-OcWebComputerUse)) 'computer.enabled turns it on for the web'
-    }
-    finally {
-        $script:AppOptions = $savedOptions
-        Remove-Item -LiteralPath $project -Recurse -Force
-    }
 }
 
 function Clear-OcTestPlugins {
@@ -6744,6 +6665,14 @@ finally {
 
 Write-Host ''
 Write-Host ("Tests: {0}  Failed: {1}" -f $script:Tests, $script:Failures)
+
+# Safety net for the install tests: whatever they did to the user PATH, the machine has to be
+# left exactly as it was found. Silence here means nothing was changed.
+if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $script:OcUserPathBeforeTests) {
+    [Environment]::SetEnvironmentVariable('Path', $script:OcUserPathBeforeTests, 'User')
+    Write-Host '  ! the run had edited the user PATH; it was restored' -ForegroundColor DarkYellow
+}
+
 if ($script:Failures -gt 0) {
     exit 1
 }

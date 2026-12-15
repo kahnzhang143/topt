@@ -171,20 +171,6 @@ function Start-OpenCode {
     if ($Options.Agent) { $script:CurrentAgent = [string]$Options.Agent }
     if (-not $script:CurrentAgent) { $script:CurrentAgent = 'build' }
 
-    # Computer use (screenshot + mouse/keyboard) is opt-in. The interactive CLI and the web
-    # host register it; a one-shot -Run and every subagent runspace never do. The web turn
-    # sets its own flag from the server state (see Start-OcWebServer).
-    $enableHost = (-not $Options.Run)
-    $wantComputer = [bool]$Options.ComputerUse
-    if (-not $wantComputer) { $wantComputer = [bool](Get-OcValue -Object $script:Config -Path 'computer.enabled' -Default $false) }
-    Set-OcComputerUse -Enabled ($enableHost -and $wantComputer)
-    # Computer use was asked for but the module never loaded (an AV/AMSI policy blocking
-    # Computer.ps1 is the usual cause). Said here, once, instead of on every module import:
-    # a locked-down host is the normal case, so the import itself stays silent.
-    if ($enableHost -and $wantComputer -and -not (Test-OcComputerAvailable)) {
-        Write-OcWarning (Get-OcText 'Computer use is enabled but unavailable: {0}' (Get-OcComputerUnavailableReason))
-    }
-
     # Builtin tools then plugins, in the one place every host uses (see
     # Initialize-OcHostTools). MCP servers come later in this host, inside the try below.
     Initialize-OcHostTools
@@ -711,9 +697,6 @@ function Invoke-OcAgentTurn {
             if (-not $Json -and @($response.toolCalls).Count -gt 1) {
                 $parallelResults = Get-OcParallelToolResults -Calls @($response.toolCalls) -AgentName $script:CurrentAgent
             }
-            # Images (a computer screenshot) produced during this step. They are appended once,
-            # after every tool message, so the one-tool-result-per-call ordering is preserved.
-            $stepImages = @()
 
             foreach ($call in @($response.toolCalls)) {
                 $toolName = [string]$call.function.name
@@ -770,8 +753,6 @@ function Invoke-OcAgentTurn {
                 elseif (-not $toolStatus.reported) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
                 $toolOk = [bool]$toolStatus.ok
                 $toolErrorCode = [string]$toolStatus.errorCode
-                # Read the images before the status reset clears them.
-                $callImages = @(Get-OcLastToolImages)
                 [void](Reset-OcLastToolStatus)
                 $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
 
@@ -787,11 +768,6 @@ function Invoke-OcAgentTurn {
                         ok        = $toolOk
                         errorCode = $toolErrorCode
                         ms        = $toolMs
-                    }
-                    # A computer screenshot rides along so the browser can show what the model
-                    # saw, not only the "Screenshot WxH" line.
-                    if ($callImages.Count -gt 0) {
-                        $eventData.images = @($callImages | ForEach-Object { @{ mediaType = [string]$_.mediaType; data = [string]$_.data } })
                     }
                     Write-OcJsonEvent -Type 'tool_result' -Data $eventData
                 }
@@ -814,26 +790,6 @@ function Invoke-OcAgentTurn {
                 $messages += $toolMessage
                 Add-OcSessionMessage -Message $toolMessage | Out-Null
                 Save-OcSession
-
-                if ($callImages.Count -gt 0) { $stepImages += $callImages }
-            }
-
-            if ($stepImages.Count -gt 0) {
-                # Show the screenshot to the model as an image on a user turn: the OpenAI and
-                # Anthropic converters already turn a user attachment into an image part, so
-                # this needs no provider change. It is deliberately not saved to the session
-                # (base64 screenshots would bloat it) and only the newest is kept in context, so
-                # a long loop cannot grow without bound.
-                $messages = @($messages | Where-Object { -not ($_ -is [System.Collections.IDictionary] -and $_.Contains('screenshot')) })
-                $shot = $script:OcComputerLastShot
-                $size = ''
-                if ($shot) { $size = (' {0}x{1}' -f $shot.imageWidth, $shot.imageHeight) }
-                $messages += @{
-                    role        = 'user'
-                    content     = ('[Screenshot' + $size + ' attached. Image pixel coordinates are what the computer actions expect.]')
-                    attachments = @($stepImages)
-                    screenshot  = $true
-                }
             }
         }
 

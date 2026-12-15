@@ -642,14 +642,6 @@ input, select, textarea, button { font-family: inherit; outline: none; }
   max-height: 420px;
   overflow: auto;
 }
-.tool-image {
-  display: block;
-  max-width: 100%;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-soft);
-  margin-top: 6px;
-}
-
 /* diff */
 .diff { border: 1px solid var(--border-soft); border-radius: var(--radius-xs); background: var(--bg-soft); overflow: auto; max-height: 420px; font-family: var(--mono); font-size: 12px; }
 .d-line { display: flex; gap: 8px; padding: 0 10px; white-space: pre-wrap; word-break: break-word; }
