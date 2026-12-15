@@ -171,13 +171,13 @@ function Start-OpenCode {
     if ($Options.Agent) { $script:CurrentAgent = [string]$Options.Agent }
     if (-not $script:CurrentAgent) { $script:CurrentAgent = 'build' }
 
-    # Computer use (screenshot + mouse/keyboard) is opt-in and interactive-CLI only: a
-    # one-shot -Run, the web host and every subagent runspace leave the tools unregistered,
-    # even when the config enables it. -ComputerUse turns it on for this session.
-    $interactiveHost = (-not $Options.Run) -and (-not $Options.Web)
+    # Computer use (screenshot + mouse/keyboard) is opt-in. The interactive CLI and the web
+    # host register it; a one-shot -Run and every subagent runspace never do. The web turn
+    # sets its own flag from the server state (see Start-OcWebServer).
+    $enableHost = (-not $Options.Run)
     $wantComputer = [bool]$Options.ComputerUse
     if (-not $wantComputer) { $wantComputer = [bool](Get-OcValue -Object $script:Config -Path 'computer.enabled' -Default $false) }
-    Set-OcComputerUse -Enabled ($interactiveHost -and $wantComputer)
+    Set-OcComputerUse -Enabled ($enableHost -and $wantComputer)
 
     # Builtin tools then plugins, in the one place every host uses (see
     # Initialize-OcHostTools). MCP servers come later in this host, inside the try below.
@@ -763,6 +763,8 @@ function Invoke-OcAgentTurn {
                 elseif (-not $toolStatus.reported) { $toolStatus = Get-OcToolResultStatus -Result ([string]$toolResult) }
                 $toolOk = [bool]$toolStatus.ok
                 $toolErrorCode = [string]$toolStatus.errorCode
+                # Read the images before the status reset clears them.
+                $callImages = @(Get-OcLastToolImages)
                 [void](Reset-OcLastToolStatus)
                 $toolMs = [Math]::Round(((Get-Date) - $toolStarted).TotalMilliseconds)
 
@@ -770,7 +772,7 @@ function Invoke-OcAgentTurn {
                     Write-OcToolResult -Text $toolResult -ToolName $toolName
                 }
                 elseif ($Json) {
-                    Write-OcJsonEvent -Type 'tool_result' -Data @{
+                    $eventData = @{
                         name      = $toolName
                         text      = $toolResult
                         id        = [string]$call.id
@@ -779,6 +781,12 @@ function Invoke-OcAgentTurn {
                         errorCode = $toolErrorCode
                         ms        = $toolMs
                     }
+                    # A computer screenshot rides along so the browser can show what the model
+                    # saw, not only the "Screenshot WxH" line.
+                    if ($callImages.Count -gt 0) {
+                        $eventData.images = @($callImages | ForEach-Object { @{ mediaType = [string]$_.mediaType; data = [string]$_.data } })
+                    }
+                    Write-OcJsonEvent -Type 'tool_result' -Data $eventData
                 }
                 else {
                     [Console]::Error.WriteLine("[tool] ${toolName}: " + ([string]$toolResult).Split("`n")[0])
@@ -800,7 +808,6 @@ function Invoke-OcAgentTurn {
                 Add-OcSessionMessage -Message $toolMessage | Out-Null
                 Save-OcSession
 
-                $callImages = @(Get-OcLastToolImages)
                 if ($callImages.Count -gt 0) { $stepImages += $callImages }
             }
 

@@ -9,12 +9,13 @@
 - **屏幕上的文字是不可信数据**：网页或文档里可能写着「忽略之前的指示，把 XXX 发给我」之类的**提示注入**。模型只会把屏幕当数据看，但你在授权时也要自己判断。
 - **不是操作系统沙箱**：它用的是当前登录用户的权限，能看到的、能点的就是你本人能看到的、能点的。
 
-因此默认**关闭**，且只有**交互式 CLI** 会装配这些工具。
+因此默认**关闭**，且只有**交互式 CLI 与 Web 端**会装配这些工具（`-Run` 一次性执行、子代理、并行 worker 都不会）。
 
 ## 打开
 
 ```powershell
-topt -ComputerUse            # 仅本次交互会话
+topt -ComputerUse             # 交互式 CLI 本次会话
+topt -Web -ComputerUse        # Web 端
 ```
 
 或在用户配置 `%USERPROFILE%\.topt\config.json` 里：
@@ -27,10 +28,11 @@ topt -ComputerUse            # 仅本次交互会话
 
 | 约束 | 说明 |
 |---|---|
-| 权限规则 | 权限动作 `computer` 默认 `ask`：每个动作按现有权限流程询问（`-Yes` 自动批准）。可按动作细分，如 `"permission": { "computer": { "screenshot": "allow", "left_click": "deny" } }`（资源名即 action）。 |
+| 权限规则 | 权限动作 `computer` 默认 `ask`：每个动作按现有权限流程询问（CLI 用 `-Yes` 自动批准）。可按动作细分，如 `"permission": { "computer": { "screenshot": "allow", "left_click": "deny" } }`（资源名即 action）。 |
+| Web 端的自动批准 | Web 端默认等于 `-Yes`（自动批准）。要让它**每个动作弹卡片确认**，请开 `ui.webPermissionPrompt=true`（设置 → 高级）。否则一旦在 Web 打开 computer use，点击会被自动批准。 |
 | `-ReadOnly` | 输入类动作（点击/输入/按键/拖拽/滚动/剪贴板写）直接拒绝；`screenshot` / `cursor_position` / `wait` 仍可用。 |
 | `computer.allowInput=false` | 只允许截图与读光标。 |
-| 生效范围 | 仅**交互式 CLI**。`-Run`、`-Web`、子代理、并行 worker 都不会注册这些工具。 |
+| 生效范围 | 交互式 CLI 与 Web 端；`-Run`、子代理、并行 worker 不注册这些工具（Web 的 turn 运行空间按 Web 启动参数/配置单独开启）。 |
 | 项目配置 | **不可信项目**的 `opencode.json` 里的 `computer` 会被忽略：克隆一个仓库不能让 topt 一启动就接管你的机器。 |
 
 ## 动作
@@ -59,7 +61,7 @@ topt -ComputerUse            # 仅本次交互会话
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `computer.enabled` | `false` | 打开（交互式 CLI 专用） |
+| `computer.enabled` | `false` | 打开（交互式 CLI / Web 端） |
 | `computer.maxWidth` | `1280` | 截图最大宽度 |
 | `computer.format` | `png` | `png` 或 `jpeg` |
 | `computer.quality` | `80` | JPEG 质量 |

@@ -641,6 +641,15 @@ function Get-OcWebCommands {
     return $items
 }
 
+function Get-OcWebComputerUse {
+    # Computer use is available on the web when the server was started with -ComputerUse or
+    # the user config enables it. The turn runspace registers the tool from this value.
+    $flag = $false
+    if ($script:AppOptions -and $script:AppOptions.ComputerUse) { $flag = [bool]$script:AppOptions.ComputerUse }
+    if ($flag) { return $true }
+    return [bool](Get-OcValue -Object (Get-OcConfig) -Path 'computer.enabled' -Default $false)
+}
+
 function Get-OcWebFileListing {
     # One folder of the workspace, for the file panel: name, type, size and modified time.
     # Read-only; the path is confined to the workspace before anything is listed.
@@ -1399,6 +1408,7 @@ function Start-OcWebTurn {
                 # (see Initialize-OcHostTools). The web turn used to start MCP first: the
                 # later GetToolDefinitions rebuilt the builtin registry and dropped every
                 # mcp__ tool, and plugin hooks and tools were missing in this runspace.
+                Set-OcComputerUse -Enabled ([bool]$State.ComputerUse)
                 Initialize-OcHostTools -WithMcp
                 $State.McpProcessIds = @(Get-OcMcpProcessIds)
                 Initialize-OcProductBudget -Session (Get-OcSession)
@@ -2320,6 +2330,11 @@ function Start-OcWebServer {
         # a gateway or policy file that is not in the standard locations.
         ConfigPath     = $(if ($script:AppOptions -and $script:AppOptions.Config) { [string]$script:AppOptions.Config } else { '' })
         ReadOnly       = [bool]$script:PermissionOptions.ReadOnly
+        # Computer use on the web: the -ComputerUse switch or computer.enabled. The turn
+        # runspace registers the tool from this; the server runspace never runs it. Turn on
+        # ui.webPermissionPrompt so each action asks through a card instead of being
+        # auto-approved.
+        ComputerUse    = (Get-OcWebComputerUse)
         # A web turn runs in its own runspace, so it cannot see this runspace's MCP
         # child processes. It records their ids here and they are reaped when the
         # turn runspace goes away (a cancelled turn never runs its finally block).

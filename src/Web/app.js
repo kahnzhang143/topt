@@ -839,7 +839,7 @@ function handleEvent(event) {
       setActivity(t("activity.tool", event.name || "tool"));
       break;
     case "tool_result":
-      transcript.finishTool({ id: event.id, name: event.name, text: event.text, ok: event.ok, ms: event.ms });
+      transcript.finishTool({ id: event.id, name: event.name, text: event.text, ok: event.ok, ms: event.ms, images: event.images });
       setActivity(t("activity.thinking"));
       break;
     case "question":

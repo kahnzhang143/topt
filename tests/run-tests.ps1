@@ -3284,6 +3284,26 @@ Run-Test 'computer: an untrusted project config cannot enable it' {
     Assert-False ([bool]$mapped.Contains('computer'))
 }
 
+Run-Test 'computer: the web turn enables it from the launch switch or the config' {
+    $project = New-OcTestProject 'computer-web'
+    $savedOptions = $script:AppOptions
+    try {
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        (Get-OcConfig).computer.enabled = $false
+        $script:AppOptions = $null
+        Assert-False ([bool](Get-OcWebComputerUse)) 'off when neither the switch nor the config is set'
+        $script:AppOptions = @{ ComputerUse = $true }
+        Assert-True ([bool](Get-OcWebComputerUse)) '-ComputerUse turns it on for the web'
+        $script:AppOptions = $null
+        (Get-OcConfig).computer.enabled = $true
+        Assert-True ([bool](Get-OcWebComputerUse)) 'computer.enabled turns it on for the web'
+    }
+    finally {
+        $script:AppOptions = $savedOptions
+        Remove-Item -LiteralPath $project -Recurse -Force
+    }
+}
+
 function Clear-OcTestPlugins {
     # The plugin test leaves a plugin registered, and a single plugin disables the parallel
     # tool path (plugin hooks are script blocks that cannot cross runspaces), so a test

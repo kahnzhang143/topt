@@ -96,8 +96,8 @@ Options:
                         (default 2000, or options.maxToolOutputLines in config)
   -Doctor               Offline environment check; no session or model request
   -DoctorOnline         Explicit small API probe (may incur charges)
-  -ComputerUse          Enable screenshot + mouse/keyboard tools for this session
-                        (interactive CLI only; still gated by permissions/-ReadOnly)
+  -ComputerUse          Enable screenshot + mouse/keyboard tools (interactive CLI
+                        or -Web; still gated by permissions/-ReadOnly)
   -DebugLog             Write debug logs
   -NoColor              Disable ANSI colors
 
