@@ -174,7 +174,9 @@ function Select-OcModelForProvider {
             output      = 8192
             tools       = $true
             reasoning   = $false
-            temperature = 0.2
+            # The wizard never asks for a sampling temperature, so it must not pick one: a
+            # model that rejects the parameter would fail every turn. $null means "not sent".
+            temperature = $null
             headers     = @{}
             body        = @{}
         }

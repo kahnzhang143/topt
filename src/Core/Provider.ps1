@@ -140,7 +140,10 @@ function Invoke-OcOpenAiChat {
     if ($null -eq $key) { $key = Get-OcProviderApiKey -Provider $Provider }
 
     $url = Get-OcChatCompletionsUrl -Provider $Provider
-    $wireMessages = ConvertTo-OcOpenAiMessages -Messages $Messages
+    # Wrapped in @() on purpose: PowerShell unwraps a one-element array on return, so the
+    # single-message case (the -Doctor online probe sends exactly one) used to serialise as
+    # {"messages":{...}} and a strict gateway answered HTTP 400.
+    $wireMessages = @(ConvertTo-OcOpenAiMessages -Messages $Messages)
     $wireTools = @(ConvertTo-OcOpenAiTools -Tools $Tools)
 
     $body = @{

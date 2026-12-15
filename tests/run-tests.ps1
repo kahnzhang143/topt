@@ -4398,6 +4398,24 @@ try {
         Assert-False ((Get-OcMockRequestedBody).PSObject.Properties.Name -contains 'reasoning_effort') 'an unset option must send nothing'
     }
 
+    Run-Test 'provider: one message is still a JSON array on the wire' {
+        $provider = Normalize-OcProvider -Id 'mock' -Raw @{
+            type = 'openai'
+            baseURL = "http://127.0.0.1:$($mockServer.Port)/v1"
+            apiKey = 'test-key'
+            models = @{ 'mock-text' = @{ name = 'Mock Text'; context = 32000; output = 4096; tools = $true } }
+        } -Builtin $null
+        $model = New-OcModelObject -Provider $provider -Key 'mock-text' -Definition $provider.models['mock-text']
+
+        [void](Invoke-OcChat -Provider $provider -Model $model -Messages @(@{ role = 'user'; content = 'hi' }) `
+            -Tools @() -Options @{ RequestTimeout = 30; ChunkTimeout = 30 })
+
+        # PowerShell unwraps a one-element array on return, so this arrived as {"messages":{...}}
+        # and any strict gateway answered 400 - which is exactly what -Doctor online sends.
+        $line = @(Get-Content -LiteralPath $mockServer.Log | Where-Object { $_ -like 'OPENAI *' })[-1]
+        Assert-Match '"messages":\[' ([string]$line) 'a single message must still be a JSON array'
+    }
+
     Run-Test 'http: anthropic streaming text' {
         $provider = Normalize-OcProvider -Id 'mock-anthropic' -Raw @{
             type = 'anthropic'
@@ -4583,6 +4601,29 @@ try {
         $config = Get-OcConfig
         Assert-True ($config.providers['mock'].models.ContainsKey('mock-text')) 'discovery must add the gateway models'
         Assert-True ($config.providers['mock'].models.ContainsKey('mock-tools'))
+    }
+
+    Run-Test 'models: discovery does not invent a temperature' {
+        # A Databricks serving endpoint (any model that rejects the parameter, really) failed
+        # the whole turn with HTTP 400 because discovery handed every model a temperature of
+        # 0.2. Nothing is known about a model topt found on its own, so it must send none.
+        $project = New-OcMockProject 'models-temperature-project'
+        $script:Session = $null
+        $config = Get-OcConfig
+        $config.providers['mock'].models = @{}
+        [void](Invoke-OcSlashCommand -Line '/models refresh')
+
+        $config = Get-OcConfig
+        $definition = $config.providers['mock'].models['mock-text']
+        Assert-True ($null -ne $definition) 'the fixture must discover mock-text'
+        Assert-True ($null -eq $definition.temperature) 'a discovered model must not carry an invented temperature'
+
+        $model = New-OcModelObject -Provider $config.providers['mock'] -Key 'mock-text' -Definition $definition
+        [void](Invoke-OcChat -Provider $config.providers['mock'] -Model $model -Messages @(@{ role = 'user'; content = 'hi' }) `
+            -Tools @() -Options @{ RequestTimeout = 30; ChunkTimeout = 30 })
+        $line = @(Get-Content -LiteralPath $mockServer.Log | Where-Object { $_ -like 'OPENAI *' })[-1]
+        $body = ConvertFrom-Json -InputObject ([string]$line).Substring(7)
+        Assert-False ($body.PSObject.Properties.Name -contains 'temperature') 'the wire body must not carry a temperature'
     }
 
     Run-Test 'wizard: configure existing provider and choose model' {

@@ -380,7 +380,9 @@ Alternatively set DATABRICKS_HOST and DATABRICKS_TOKEN and skip /connect.
                 output      = $item.output
                 tools       = $true
                 reasoning   = $false
-                temperature = 0.2
+                # Same rule as OpenAI-compatible discovery: an endpoint topt found on its own
+                # gets no invented temperature. Several Databricks serving endpoints reject it.
+                temperature = $null
                 headers     = @{}
                 body        = @{}
             }

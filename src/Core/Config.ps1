@@ -1214,7 +1214,11 @@ function Update-OcProviderModels {
                 output      = if ($item.output) { [int]$item.output } else { 8192 }
                 tools       = $true
                 reasoning   = $false
-                temperature = 0.2
+                # Nothing is known about a discovered model, so no sampling parameter is
+                # invented for it: temperature is per-model and $null means "do not send"
+                # (see Normalize-OcProvider). A fabricated 0.2 is what made an endpoint that
+                # rejects the parameter fail the whole turn with HTTP 400.
+                temperature = $null
                 headers     = @{}
                 body        = @{}
             }
