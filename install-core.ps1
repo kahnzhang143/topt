@@ -218,6 +218,62 @@ function Get-NormalizedDirectory {
     try { return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return '' }
 }
 
+function Get-RealDirectoryPath {
+    # Follows NTFS junctions and symbolic links along the path, so a link cannot stand in for a
+    # protected directory: the checks below compare strings, and a junction named ...\topt can point
+    # into a system or user directory while its own path looks harmless (C05). Components are walked
+    # from the root down and the resolved path is re-walked, so a link inside the target of a link is
+    # followed too. An unreadable link, or too many nests, returns '' and the caller treats that as
+    # unsafe. A path that does not exist yet resolves to itself, which is the install case.
+    param([string]$Path, [int]$MaxDepth = 8)
+
+    try { $full = [System.IO.Path]::GetFullPath($Path) } catch { return '' }
+    if (-not $full) { return '' }
+    for ($depth = 0; $depth -lt $MaxDepth; $depth++) {
+        $rootPart = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+        if ($rootPart -match '^[A-Za-z]:$') { $rootPart = $rootPart + '\' }
+        $rest = $full.Substring($rootPart.Length).TrimStart('\', '/')
+        $resolved = $rootPart
+        $followed = $null
+        foreach ($part in @($rest -split '[\\/]')) {
+            if (-not $part) { continue }
+            $candidate = $resolved.TrimEnd('\', '/') + '\' + $part
+            $linkType = ''
+            $target = ''
+            try {
+                $item = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
+                if ($item) {
+                    try { $linkType = [string]$item.LinkType } catch { $linkType = '' }
+                    $targets = @($item.Target)
+                    if ($targets.Count -gt 0) { $target = [string]$targets[0] }
+                }
+            }
+            catch { }
+            if ($linkType -eq 'Junction' -or $linkType -eq 'SymbolicLink') {
+                if (-not $target) { return '' }
+                $followed = Get-NormalizedDirectory -Path $target
+                if (-not $followed) { return '' }
+                # Restart the walk from the target, so the target's own ancestors are checked too.
+                if ($followed -match '^[A-Za-z]:$') { $followed = $followed + '\' }
+                $resolved = $followed
+            }
+            else {
+                $resolved = $candidate
+            }
+        }
+        if (-not $followed) {
+            $trimmed = $resolved.TrimEnd('\', '/')
+            # A drive root trims to "C:", which GetFullPath would read as the current directory on
+            # that drive, so the separator is kept for exactly that case.
+            if ($trimmed -match '^[A-Za-z]:$') { return $trimmed + '\' }
+            if (-not $trimmed) { return $rootPart }
+            return $trimmed
+        }
+        $full = $resolved
+    }
+    return ''
+}
+
 function Test-SafeInstallDir {
     # A recursive delete or a copy over the source is destructive, so the target has to
     # be an ordinary directory that is neither a drive root, a well known user directory
@@ -228,25 +284,40 @@ function Test-SafeInstallDir {
     $source = Get-NormalizedDirectory -Path $SourceRoot
     if (-not $dir) { return @{ Safe = $false; Reason = 'the install directory is empty' } }
 
-    $root = [System.IO.Path]::GetPathRoot($dir).TrimEnd('\', '/')
-    if ($dir -eq $root -or -not [System.IO.Path]::GetFileName($dir)) {
+    # Judge the target by what it really is, not by the name it is reached through (C05). The
+    # resolver is given the original path: "C:" alone would be read as the current directory on that
+    # drive by GetFullPath, so trimming it before resolving moved a drive root onto whatever
+    # directory the installer happened to start in.
+    $realDir = Get-RealDirectoryPath -Path $Directory
+    if (-not $realDir) { return @{ Safe = $false; Reason = 'the install directory could not be resolved through its links' } }
+    $realSource = ''
+    if ($source) {
+        $realSource = Get-RealDirectoryPath -Path $SourceRoot
+        if (-not $realSource) { $realSource = $source }
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($realDir).TrimEnd('\', '/')
+    if ($realDir.TrimEnd('\', '/') -eq $root -or -not [System.IO.Path]::GetFileName($realDir)) {
         return @{ Safe = $false; Reason = 'a drive root cannot be an install directory' }
     }
 
     $protected = @()
     foreach ($candidate in @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
         $normalized = Get-NormalizedDirectory -Path $candidate
-        if ($normalized) { $protected += $normalized }
+        if ($normalized) {
+            $realCandidate = Get-RealDirectoryPath -Path $normalized
+            if ($realCandidate) { $protected += $realCandidate } else { $protected += $normalized }
+        }
     }
-    if ($protected -contains $dir) {
+    if ($protected -contains $realDir) {
         return @{ Safe = $false; Reason = ('the install directory is a well known user or system directory: ' + $dir) }
     }
 
-    if ($source) {
-        if ($dir -eq $source) {
+    if ($realSource) {
+        if ($realDir -eq $realSource) {
             return @{ Safe = $false; Reason = 'the install directory is the repository itself; installing there would delete the sources' }
         }
-        if (($source + '\').StartsWith(($dir + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (($realSource + '\').StartsWith(($realDir + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
             return @{ Safe = $false; Reason = ('the install directory contains the repository: ' + $dir) }
         }
     }
