@@ -1129,6 +1129,37 @@ function ConvertTo-OcArgString {
     return $builder.ToString()
 }
 
+function ConvertTo-OcCmdArgument {
+    param([string]$Argument)
+
+    # ConvertTo-OcArgString produces a native argv, which is not what a .cmd or .bat needs:
+    # cmd.exe parses the /c string itself, so without quoting an argument containing & | < >
+    # is interpreted as a command separator or a redirection instead of reaching the script.
+    # Inside double quotes cmd treats those characters literally, but % is still expanded
+    # (and ! with delayed expansion) and neither ^ nor doubling makes it literal in a /c
+    # string, so a value containing it is refused rather than silently altered.
+    if ($null -eq $Argument) { return '""' }
+    if ($Argument -match '[%"]' -or $Argument -match '[\x00-\x1f]') {
+        throw ("the value '" + $Argument + "' contains a character (% or `") that cmd.exe would reinterpret; point the MCP server at its own executable instead of a .cmd or .bat wrapper")
+    }
+    if ($Argument -eq '' -or $Argument -match '[\s&|<>^()]') { return '"' + $Argument + '"' }
+    return $Argument
+}
+
+function Join-OcCmdCommandLine {
+    param([string]$Executable, [string[]]$Arguments)
+
+    # A command line for `cmd.exe /s /d /c`. /s makes cmd strip exactly the outer pair of
+    # quotes of the /c string, so the first and last quote are ours and everything between
+    # them reaches cmd unmodified (this is the form the .NET runtime uses to launch a .cmd).
+    # /d skips AutoRun, so a registry AutoRun entry cannot inject a command into the start.
+    $parts = @('"' + $Executable + '"')
+    foreach ($argument in @($Arguments)) {
+        $parts += (ConvertTo-OcCmdArgument -Argument ([string]$argument))
+    }
+    return '/s /d /c "' + ($parts -join ' ') + '"'
+}
+
 function Expand-OcEnvTemplate {
     param([string]$Value)
     if ([string]::IsNullOrEmpty($Value)) { return $Value }

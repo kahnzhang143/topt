@@ -2,6 +2,15 @@
 
 $script:McpServers = @{}
 
+# Budgets for a misbehaving or hostile MCP server. A line, one SSE event and the whole SSE
+# stream are each bounded, and the reads below split lines from fixed-size chunks instead of
+# using ReadLine, so a server that never sends a newline (or floods data lines) cannot make
+# the client allocate without limit. All limits are far above any real MCP message.
+$script:OcMcpMaxLineChars = 1048576
+$script:OcMcpMaxEventChars = 4194304
+$script:OcMcpMaxStreamChars = 16777216
+$script:OcMcpMaxEventCount = 512
+
 function Get-OcMcpTimeout {
     param($Config)
     if ($Config -and $Config.timeout) { return [int]$Config.timeout }
@@ -48,20 +57,56 @@ function Read-OcMcpLine {
         throw "MCP server '$($Server.Name)' exited with code $($Server.Process.ExitCode)."
     }
 
-    $task = $Server.Process.StandardOutput.ReadLineAsync()
-    if (-not $task.Wait([Math]::Max(1, $TimeoutMs))) {
-        # The read is still pending and cannot be cancelled safely, so this transport is
-        # unusable: tear it down (deregistering its tools) instead of leaving a pending
-        # read that the next call would reuse on the same StreamReader.
-        $diagnostics = Get-OcMcpDiagnostics -Server $Server
-        Stop-OcMcpServer -Name $Server.Name
-        throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms waiting for a response; the transport was stopped, restart it with /mcp restart. $diagnostics"
+    # Chunked rather than ReadLineAsync: ReadLine allocates a line of any length before the
+    # caller can look at it, so a server that never sends a newline could grow that string
+    # without limit inside one untimed read. A chunk can also hold more than one line, so the
+    # part after the terminator is kept on the server and consumed by the next call.
+    $maxLine = [int]$script:OcMcpMaxLineChars
+    if ($null -eq $Server.StdOutPending) { $Server.StdOutPending = New-Object System.Text.StringBuilder }
+    if ($null -eq $Server.StdOutBuffer) { $Server.StdOutBuffer = [char[]]::new(8192) }
+    $pending = $Server.StdOutPending
+    $buffer = $Server.StdOutBuffer
+    $scan = 0
+
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(1, $TimeoutMs))
+    while ($true) {
+        if ($pending.Length -gt $scan) {
+            $text = $pending.ToString()
+            $end = $text.IndexOf("`n", $scan)
+            if ($end -ge 0) {
+                $line = $text.Substring(0, $end)
+                if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+                [void]$pending.Clear()
+                if ($end + 1 -lt $text.Length) { [void]$pending.Append($text.Substring($end + 1)) }
+                return $line
+            }
+            $scan = $text.Length
+        }
+
+        if ($pending.Length -ge $maxLine) {
+            # No terminator within the budget: the transport can never make progress, so tear
+            # it down instead of letting the line keep growing.
+            $diagnostics = Get-OcMcpDiagnostics -Server $Server
+            Stop-OcMcpServer -Name $Server.Name
+            throw "MCP server '$($Server.Name)' sent a stdout line longer than $maxLine characters without a newline; the transport was stopped, restart it with /mcp restart. $diagnostics"
+        }
+
+        $remaining = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalMilliseconds)
+        $task = $Server.Process.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+        if (-not $task.Wait($remaining)) {
+            # The read is still pending and cannot be cancelled safely, so this transport is
+            # unusable: tear it down (deregistering its tools) instead of leaving a pending
+            # read that the next call would reuse on the same StreamReader.
+            $diagnostics = Get-OcMcpDiagnostics -Server $Server
+            Stop-OcMcpServer -Name $Server.Name
+            throw "MCP server '$($Server.Name)' timed out after $TimeoutMs ms waiting for a response; the transport was stopped, restart it with /mcp restart. $diagnostics"
+        }
+        $count = $task.GetAwaiter().GetResult()
+        if ($count -le 0) {
+            throw "MCP server '$($Server.Name)' closed its stdout."
+        }
+        [void]$pending.Append($buffer, 0, $count)
     }
-    $line = $task.GetAwaiter().GetResult()
-    if ($null -eq $line) {
-        throw "MCP server '$($Server.Name)' closed its stdout."
-    }
-    return $line
 }
 
 function Send-OcMcpRaw {
@@ -77,37 +122,125 @@ function Read-OcMcpSseResult {
     $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
     try {
-        $dataLines = New-Object System.Collections.Generic.List[string]
+        $maxLine = [int]$script:OcMcpMaxLineChars
+        $maxEvent = [int]$script:OcMcpMaxEventChars
+        $maxStream = [int]$script:OcMcpMaxStreamChars
+        $maxEvents = [int]$script:OcMcpMaxEventCount
+
+        # The event accumulator lives in a hashtable so the scriptblocks below can update it
+        # (assigning a plain variable from inside `& { }` would only touch their own scope).
+        $state = @{ lines = (New-Object System.Collections.Generic.List[string]); chars = 0 }
+        $eventCount = 0
+        $totalChars = [long]0
+
+        # Chunked reads with a per-line budget instead of ReadLineAsync: ReadLine allocates a
+        # line of any length before the caller can inspect it. This path used to be the one
+        # uncovered by the response reader in Http.ps1, so its budgets are enforced here.
+        $buffer = [char[]]::new(8192)
+        $line = New-Object System.Text.StringBuilder
+        $pendingCr = $false
         $deadline = (Get-Date).AddMilliseconds([Math]::Max(1000, [int]$Server.Timeout))
 
+        $addDataLine = {
+            param([string]$Value)
+            $state.chars += $Value.Length
+            if ($state.chars -gt $maxEvent) {
+                throw "MCP '$($Server.Name)' sent an SSE event larger than $maxEvent characters."
+            }
+            [void]$state.lines.Add($Value)
+        }
+
+        # An event ends at the blank line, and a stream can also end without one, so both
+        # places need the same handling. Returns $null unless the event is the awaited
+        # response, so an unrelated notification is skipped rather than treated as the reply.
+        $handleEvent = {
+            $payload = ($state.lines -join "`n")
+            $state.lines.Clear()
+            $state.chars = 0
+            $message = $null
+            try { $message = ConvertFrom-OcJsonc -Text $payload } catch { $message = $null }
+            if ($null -eq $message) { return $null }
+            if ($null -eq $message.id) { return $null }
+            if ([string]$message.id -ne [string]$RequestId) { return $null }
+            if ($message.error) {
+                $errorMessage = 'MCP error'
+                if ($message.error.message) { $errorMessage = [string]$message.error.message }
+                throw "MCP '$($Server.Name)' request failed: $errorMessage"
+            }
+            # Wrapped in a hashtable so a one-element array result is not unwrapped.
+            return @{ matched = $true; result = $message.result }
+        }
+
         while ((Get-Date) -lt $deadline) {
-            $readTask = $reader.ReadLineAsync()
-            $remaining = [int][Math]::Max(500, ($deadline - (Get-Date)).TotalMilliseconds)
+            $remaining = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalMilliseconds)
+            $readTask = $reader.ReadAsync($buffer, 0, $buffer.Length)
             if (-not $readTask.Wait($remaining)) {
                 throw "MCP '$($Server.Name)' timed out waiting for the SSE response."
             }
-            $line = $readTask.GetAwaiter().GetResult()
-            if ($null -eq $line) { break }
+            $count = $readTask.GetAwaiter().GetResult()
+            if ($count -le 0) { break }
 
-            if ($line.Length -eq 0) {
-                if ($dataLines.Count -eq 0) { continue }
-                $payload = ($dataLines -join "`n")
-                $dataLines.Clear()
-                $message = $null
-                try { $message = ConvertFrom-OcJsonc -Text $payload } catch { $message = $null }
-                if ($null -eq $message) { continue }
-                if ($null -eq $message.id) { continue }
-                if ([string]$message.id -ne [string]$RequestId) { continue }
-                if ($message.error) {
-                    $errorMessage = 'MCP error'
-                    if ($message.error.message) { $errorMessage = [string]$message.error.message }
-                    throw "MCP '$($Server.Name)' request failed: $errorMessage"
+            $totalChars += $count
+            if ($totalChars -gt $maxStream) {
+                throw "MCP '$($Server.Name)' SSE response exceeded the $maxStream character budget."
+            }
+
+            for ($index = 0; $index -lt $count; $index++) {
+                $character = $buffer[$index]
+                $complete = $false
+                $text = ''
+                if ($character -eq "`r") {
+                    # CR ends a line; a following LF belongs to the same terminator.
+                    $text = $line.ToString()
+                    [void]$line.Clear()
+                    $pendingCr = $true
+                    $complete = $true
                 }
-                return $message.result
+                elseif ($character -eq "`n") {
+                    if ($pendingCr) { $pendingCr = $false }
+                    else {
+                        $text = $line.ToString()
+                        [void]$line.Clear()
+                        $complete = $true
+                    }
+                }
+                else {
+                    $pendingCr = $false
+                    if ($line.Length -ge $maxLine) {
+                        throw "MCP '$($Server.Name)' sent an SSE line longer than $maxLine characters."
+                    }
+                    [void]$line.Append($character)
+                }
+                if (-not $complete) { continue }
+
+                if ($text.Length -eq 0) {
+                    if ($state.lines.Count -eq 0) { continue }
+                    $eventCount++
+                    if ($eventCount -gt $maxEvents) {
+                        throw "MCP '$($Server.Name)' SSE response exceeded the $maxEvents event budget."
+                    }
+                    $outcome = & $handleEvent
+                    if ($null -ne $outcome) { return $outcome.result }
+                }
+                elseif ($text.StartsWith('data:')) {
+                    & $addDataLine ($text.Substring(5).TrimStart())
+                }
             }
-            if ($line.StartsWith('data:')) {
-                $dataLines.Add($line.Substring(5).TrimStart())
-            }
+        }
+
+        # A stream can end without a trailing newline, and an event without the blank line
+        # after it: both are still complete.
+        if ($line.Length -gt 0) {
+            $text = $line.ToString()
+            [void]$line.Clear()
+            if ($text.StartsWith('data:')) { & $addDataLine ($text.Substring(5).TrimStart()) }
+        }
+        if ($state.lines.Count -gt 0) {
+            $outcome = & $handleEvent
+            if ($null -ne $outcome) { return $outcome.result }
+        }
+        if ((Get-Date) -ge $deadline) {
+            throw "MCP '$($Server.Name)' timed out waiting for the SSE response."
         }
         throw "MCP '$($Server.Name)' SSE stream ended without a matching response."
     }
@@ -385,7 +518,16 @@ function Start-OcMcpServer {
     $argumentString = (@($arguments | ForEach-Object { ConvertTo-OcArgString -Argument ([string]$_) }) -join ' ')
 
     if ($executable -match '\.(cmd|bat)$') {
-        $argumentString = '/c "' + $executable + '" ' + $argumentString
+        # cmd.exe parses the /c string itself, so the argv escaping above protects nothing
+        # here: without quoting, & | < > in an argument are taken as a command separator or a
+        # redirection instead of being passed to the script. Build a cmd-grammar command line
+        # instead, which also refuses the characters cmd cannot be made to treat literally.
+        try {
+            $argumentString = Join-OcCmdCommandLine -Executable $executable -Arguments $arguments
+        }
+        catch {
+            throw "MCP server '$Name' cannot be launched: $($_.Exception.Message)"
+        }
         $executable = 'cmd.exe'
     }
 
@@ -441,20 +583,54 @@ function Start-OcMcpServer {
         $server.StdErrState = $stdErrState
         $drain = [powershell]::Create()
         [void]$drain.AddScript({
-            param($Reader, $Sink)
+            param($Reader, $Sink, $MaxLineChars)
+            # Bounded chunk reads. ReadLine builds a line of any length before the caller can
+            # truncate it, so the 8 KB buffer below did not constrain the read itself: a server
+            # that never sent a newline grew the string to the size of that line first. The
+            # pipe still has to be drained (a full redirected pipe blocks the server), so an
+            # over-long line is discarded as it arrives instead of accumulated.
+            $buffer = [char[]]::new(4096)
+            $line = New-Object System.Text.StringBuilder
+            $overlong = $false
             while ($true) {
-                $line = $null
-                try { $line = $Reader.ReadLine() } catch { break }
-                if ($null -eq $line) { break }
-                $text = [string]$Sink.Text + $line + "`n"
-                if ($text.Length -gt 8192) { $text = $text.Substring($text.Length - 8192) }
-                $Sink.Text = $text
+                $count = 0
+                try { $count = $Reader.Read($buffer, 0, $buffer.Length) } catch { break }
+                if ($count -le 0) { break }
+                for ($index = 0; $index -lt $count; $index++) {
+                    $character = $buffer[$index]
+                    if ($character -eq "`n") {
+                        $text = $line.ToString()
+                        [void]$line.Clear()
+                        if ($text.EndsWith("`r")) { $text = $text.Substring(0, $text.Length - 1) }
+                        if ($overlong) { $text += ' ...[line truncated]'; $overlong = $false }
+                        $all = [string]$Sink.Text + $text + "`n"
+                        if ($all.Length -gt 8192) { $all = $all.Substring($all.Length - 8192) }
+                        $Sink.Text = $all
+                    }
+                    elseif ($line.Length -ge $MaxLineChars) {
+                        $overlong = $true
+                    }
+                    else {
+                        [void]$line.Append($character)
+                    }
+                }
             }
-        }).AddArgument($process.StandardError).AddArgument($stdErrState)
+        }).AddArgument($process.StandardError).AddArgument($stdErrState).AddArgument(8192)
         $server.StdErrDrain = $drain
-        try { [void]$drain.BeginInvoke() } catch { }
+        [void]$drain.BeginInvoke()
     }
-    catch { }
+    catch {
+        # Without a drain a chatty server fills the 4 KB stderr pipe and blocks forever, so the
+        # first request would time out with no explanation. Say why instead, and do not leave
+        # the half-built runspace or the process behind. The process is stopped first for the
+        # same reason as in the handshake failure below: disposing a drain that is already
+        # blocked reading stderr would wait for that read to return.
+        try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+        if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
+        $server.StdErrDrain = $null
+        try { $process.Dispose() } catch { }
+        throw "MCP server '$Name' started but its stderr could not be drained: $($_.Exception.Message)"
+    }
 
     try {
         $initialize = Send-OcMcpRequest -Server $server -Method 'initialize' -Params @{
@@ -477,7 +653,21 @@ function Start-OcMcpServer {
         return $server
     }
     catch {
-        try { $process.Kill() } catch { }
+        # The server is only registered once initialize and tools/list have succeeded, so
+        # Stop-OcMcpServer cannot clean it up from here: a failed handshake has to stop the
+        # whole process tree and dispose the stderr drain itself, or every retry leaks both
+        # (the configured command is usually a wrapper, so the real server is a child).
+        # The order matters: the drain is blocked reading stderr, so it is disposed only after
+        # the process is gone and its pipe has closed - disposing it first waits forever for a
+        # read that cannot return while the server is still alive.
+        try {
+            if (-not $process.HasExited) {
+                Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName)
+                $process.WaitForExit(2000) | Out-Null
+            }
+        }
+        catch { }
+        if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
         try { $process.Dispose() } catch { }
         throw
     }

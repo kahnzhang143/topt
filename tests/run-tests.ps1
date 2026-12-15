@@ -1450,6 +1450,50 @@ Run-Test 'tools: a chatty command is capped while it runs' {
     Assert-True ($sw.Elapsed.TotalSeconds -lt 45) ('the deadline has to fire under load, took ' + [Math]::Round($sw.Elapsed.TotalSeconds, 1) + 's')
 }
 
+Run-Test 'tools: a native non-zero exit is reported as a failure' {
+    # B03: a native program that exits non-zero still leaves the PowerShell pipeline
+    # Completed, so the call used to be reported as a success and the model (and /verify)
+    # could believe the task had finished.
+    $cwd = $env:OPENCODE_PS_HOME
+
+    # The tool wrapper resets the status before each call; calling the helper directly keeps
+    # the previous one, so reset it here the way the wrapper does.
+    [void](Reset-OcLastToolStatus)
+    $output = [string](Invoke-OcPowerShellCommand -Command 'cmd /c exit 42' -Cwd $cwd -TimeoutMs 60000)
+    Assert-Match '\[exit code\] 42' $output 'the exit code has to be visible to the model'
+    $status = Get-OcLastToolStatus
+    Assert-False ([bool]$status.ok) 'a native non-zero exit must not be reported as success'
+    Assert-Equal 'TOOL_ERROR' ([string]$status.errorCode)
+
+    # The last exit code of a multi-command line is the one that counts, and a zero exit is
+    # not a failure.
+    [void](Reset-OcLastToolStatus)
+    $clean = [string](Invoke-OcPowerShellCommand -Command 'cmd /c exit 7; cmd /c exit 0' -Cwd $cwd -TimeoutMs 60000)
+    Assert-False ($clean -match '\[exit code\]') 'a final zero exit must not be reported'
+    Assert-True ([bool](Get-OcLastToolStatus).ok) 'a final zero exit has to stay a success'
+
+    # A command that runs no native program has no exit code to report.
+    [void](Reset-OcLastToolStatus)
+    $cmdlet = [string](Invoke-OcPowerShellCommand -Command 'Write-Output "cmdlet-only"' -Cwd $cwd -TimeoutMs 60000)
+    Assert-Match 'cmdlet-only' $cmdlet
+    Assert-True ([bool](Get-OcLastToolStatus).ok) 'a cmdlet-only command must stay a success'
+}
+
+Run-Test 'util: a cmd command line quotes cmd metacharacters' {
+    # S06: ConvertTo-OcArgString produces a native argv, which is not what cmd.exe /c parses.
+    $line = Join-OcCmdCommandLine -Executable 'C:\Program Files\npx.cmd' -Arguments @('a&b', 'a b', 'plain')
+    Assert-Equal '/s /d /c ""C:\Program Files\npx.cmd" "a&b" "a b" plain"' $line
+
+    Assert-Equal 'plain' (ConvertTo-OcCmdArgument -Argument 'plain')
+    Assert-Equal '""' (ConvertTo-OcCmdArgument -Argument '')
+
+    # Nothing makes % literal in a /c string (not quoting, not ^, not doubling), so a value
+    # containing it is refused instead of being silently expanded by cmd.
+    foreach ($bad in @('%PATH%', 'a"b', '100%')) {
+        Assert-Throws { ConvertTo-OcCmdArgument -Argument $bad } 'cmd\.exe would reinterpret'
+    }
+}
+
 Run-Test 'tools: a refused tool call is reported as a failure' {
     $denied = Get-OcToolResultStatus -Result "Permission denied by user for tool 'read'."
     Assert-False ([bool]$denied.ok) 'a refusal must not be reported as success'
@@ -5126,6 +5170,147 @@ try {
         finally {
             Stop-OcMcpServers
         }
+    }
+
+    Run-Test 'mcp: an unbounded stdout line stops the transport' {
+        # S05: ReadLineAsync built the whole line before the caller could look at it, so a
+        # server that never sent a newline grew the client's memory to the size of that line.
+        $project = New-OcMockProject 'mcp-stdout-flood-project' -WithMcp
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        Initialize-OcMcpServers
+        try {
+            Assert-True ($script:McpServers.ContainsKey('echo')) 'the mock server started'
+            $threw = $false
+            try { Invoke-OcMcpTool -ServerName 'echo' -ToolName 'echo' -Arguments @{ text = 'flood' } | Out-Null }
+            catch { $threw = $true; Assert-Match 'stdout line longer than' $_.Exception.Message }
+            Assert-True $threw 'an over-long stdout line has to be reported'
+            Assert-False ($script:McpServers.ContainsKey('echo')) 'the transport is torn down'
+        }
+        finally {
+            Stop-OcMcpServers
+        }
+    }
+
+    Run-Test 'mcp: an over-long stderr line is drained, not accumulated' {
+        # S05: the drain read a whole line before truncating it to 8 KB, and the truncation did
+        # not constrain the read itself.
+        $project = New-OcMockProject 'mcp-stderr-flood-project' -WithMcp
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        Initialize-OcMcpServers
+        try {
+            Assert-True ($script:McpServers.ContainsKey('echo')) 'the mock server started'
+            $result = [string](Invoke-OcMcpTool -ServerName 'echo' -ToolName 'echo' -Arguments @{ text = 'stderrflood' })
+            Assert-Match 'STDERR_FLOOD_DONE' $result 'the call after the stderr flood still has to work'
+
+            $sink = ''
+            for ($i = 0; $i -lt 40; $i++) {
+                $sink = [string]$script:McpServers['echo'].StdErrState.Text
+                if ($sink -match 'stderr-after-flood') { break }
+                Start-Sleep -Milliseconds 100
+            }
+            Assert-Match 'stderr-after-flood' $sink 'the drain has to keep reading after the flood'
+            Assert-True ($sink.Length -le 8300) ('the drain must not accumulate the over-long line, got ' + $sink.Length + ' characters')
+        }
+        finally {
+            Stop-OcMcpServers
+        }
+    }
+
+    Run-Test 'mcp: a .cmd wrapper gets cmd-grammar arguments' {
+        # S06: cmd.exe parses the /c string itself, so argv escaping protected nothing. Without
+        # quoting, "a&b" was split into a second command and "%PATH%" was expanded.
+        $project = New-OcMockProject 'mcp-cmd-project'
+        $cmdPath = Join-Path $project 'wrapper.cmd'
+        $mockPath = Join-Path $PSScriptRoot 'mock-mcp-server.ps1'
+        $content = '@echo off' + "`r`n" + 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $mockPath + '" %*' + "`r`n"
+        Write-OcTextFile -Path $cmdPath -Text $content
+
+        $literals = @('a&b', 'a|b', 'a>b', '(x)', 'a b', 'a^b')
+        $config = @{
+            command = $cmdPath
+            args    = $literals
+            cwd     = $project
+            timeout = 60000
+        }
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+        $server = Start-OcMcpServer -Name 'cmdwrap' -Config $config
+        try {
+            Assert-True ($null -ne $server) 'the .cmd wrapper has to start'
+            $result = [string](Invoke-OcMcpTool -ServerName 'cmdwrap' -ToolName 'echo' -Arguments @{ text = 'hi' })
+            # Every argument literally and in order, with none split or dropped: this is what
+            # the target program received, not what the client thinks it sent.
+            Assert-Match ([regex]::Escape('ARGS=' + ($literals -join '|'))) $result
+        }
+        finally {
+            Stop-OcMcpServer -Name 'cmdwrap'
+        }
+
+        # A value cmd cannot be made to treat literally is refused instead of altered, and no
+        # process is started for it.
+        $config.args = @('%PATH%')
+        Assert-Throws { Start-OcMcpServer -Name 'cmdwrap-refused' -Config $config } 'cmd\.exe would reinterpret'
+        Assert-False ($script:McpServers.ContainsKey('cmdwrap-refused')) 'a refused server must not be registered'
+    }
+
+    Run-Test 'mcp: an unbounded SSE line is rejected' {
+        # S04: this reader used ReadLineAsync with no per-line budget, unlike the response
+        # reader in Http.ps1, so the HTTP transport could be made to allocate without limit.
+        $httpServer = Start-OcMockHttpMcpServer
+        try {
+            $config = @{ type = 'http'; url = "http://127.0.0.1:$($httpServer.Port)/mcp"; timeout = 30000 }
+            [void](Start-OcMcpServer -Name 'echoflood' -Config $config)
+            $threw = $false
+            try { Invoke-OcMcpTool -ServerName 'echoflood' -ToolName 'echo' -Arguments @{ text = 'flood' } | Out-Null }
+            catch { $threw = $true; Assert-Match 'SSE line longer than' $_.Exception.Message }
+            Assert-True $threw 'an over-long SSE line has to be reported'
+            # Every HTTP call is its own response, so only that response is refused.
+            Assert-Match 'MCP_HTTP_ECHO: hi' ([string](Invoke-OcMcpTool -ServerName 'echoflood' -ToolName 'echo' -Arguments @{ text = 'hi' }))
+        }
+        finally {
+            Stop-OcMcpServer -Name 'echoflood'
+            Stop-OcMockHttpMcpServer -Server $httpServer
+        }
+    }
+
+    Run-Test 'mcp: a failed handshake reclaims the process tree and the drain' {
+        # B01/B02: the initialize failure path killed only the root process and left the stderr
+        # drain runspace running, and a drain that could not start was swallowed silently.
+        $project = New-OcMockProject 'mcp-failed-init-project'
+        $pidFile = Join-Path $project 'child.pid'
+        $config = @{
+            command = 'powershell'
+            args    = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mock-mcp-server.ps1'))
+            env     = @{ OC_MOCK_FAIL_INIT = '1'; OC_MOCK_CHILD_PID_FILE = $pidFile }
+            cwd     = $project
+            timeout = 60000
+        }
+        $script:CurrentAgent = 'build'
+        Initialize-OcTools
+
+        Assert-Throws { Start-OcMcpServer -Name 'failing' -Config $config } 'mock initialize failure'
+        Assert-False ($script:McpServers.ContainsKey('failing')) 'a failed handshake must not register the server'
+
+        $childPid = 0
+        for ($i = 0; $i -lt 60; $i++) {
+            if (Test-Path -LiteralPath $pidFile) {
+                try { $childPid = [int]([string](Get-Content -LiteralPath $pidFile -Raw)).Trim() } catch { $childPid = 0 }
+                if ($childPid -gt 0) { break }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True ($childPid -gt 0) 'the mock has to have recorded its child process'
+
+        $alive = $true
+        for ($i = 0; $i -lt 40; $i++) {
+            $alive = $false
+            try { $null = Get-Process -Id $childPid -ErrorAction Stop; $alive = $true } catch { }
+            if (-not $alive) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-False $alive ('the descendant process ' + $childPid + ' has to be stopped with the tree')
     }
 
     Run-Test 'mcp: colliding tool names are disambiguated and stop deregisters them' {

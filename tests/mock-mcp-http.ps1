@@ -121,6 +121,20 @@ while ($listener.IsListening) {
             if ($message.params -and $message.params.arguments -and $message.params.arguments.text) {
                 $text = [string]$message.params.arguments.text
             }
+            if ($text -eq 'flood') {
+                # One SSE line with no terminator, far past the client's per-line budget.
+                $response.StatusCode = 200
+                $response.ContentType = 'text/event-stream'
+                try { $response.Headers.Add('Mcp-Session-Id', $script:SessionId) } catch { }
+                $floodWriter = New-Object System.IO.StreamWriter($response.OutputStream, $utf8)
+                $floodWriter.Write('data: ')
+                $chunk = 'X' * 4096
+                for ($i = 0; $i -lt 512; $i++) { $floodWriter.Write($chunk) }
+                $floodWriter.Flush()
+                $floodWriter.Dispose()
+                $response.Close()
+                continue
+            }
             if ($text -eq 'wrongid') {
                 # Answer for a different request id: the client has to reject it instead of
                 # accepting it as this call's result.

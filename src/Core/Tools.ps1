@@ -1330,6 +1330,11 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 `$__limit = $maxChars
 `$__builder = New-Object System.Text.StringBuilder
 `$__dropped = `$false
+# A native program's exit code is the only reliable failure signal: a non-zero exit still
+# leaves the PowerShell pipeline Completed, so it has to be read from $LASTEXITCODE here (and
+# it holds the last exit code of a multi-command line). Cleared first so a command that runs
+# no native program reports $null rather than a value left over from something else.
+`$global:LASTEXITCODE = `$null
 & {
 $Command
 } | ForEach-Object {
@@ -1344,7 +1349,11 @@ $Command
         }
     }
 }
-[pscustomobject]@{ Text = `$__builder.ToString(); Dropped = `$__dropped }
+[pscustomobject]@{
+    Text = `$__builder.ToString()
+    Dropped = `$__dropped
+    NativeExitCode = `$global:LASTEXITCODE
+}
 "@
 
     $maxErrors = 200
@@ -1356,6 +1365,7 @@ $Command
     $invokeError = $null
     $invokeState = ''
     $failed = $false
+    $nativeExitCode = $null
 
     $powerShell = [powershell]::Create()
     $async = $null
@@ -1407,6 +1417,9 @@ $Command
             if ($textOutput) { $parts += $textOutput }
         }
         if ($report.Dropped) { $dropped = $true }
+        if ($null -ne $report.NativeExitCode) {
+            try { $nativeExitCode = [int]$report.NativeExitCode } catch { $nativeExitCode = $null }
+        }
     }
     # Host output (Write-Host) travels in the information stream, not the pipeline.
     if ($infoBuilder.Length -gt 0) {
@@ -1415,12 +1428,15 @@ $Command
     }
     if ($errorLines.Count -gt 0) { $parts += (($errorLines | ForEach-Object { "[stderr] $_" }) -join "`n") }
     if ($invokeError) { $parts += "[error] $invokeError" }
+    if ($null -ne $nativeExitCode -and $nativeExitCode -ne 0) { $parts += "[exit code] $nativeExitCode" }
     if ($dropped) { $parts += "[output truncated by topt while the command was running: it produced more than $maxChars characters]" }
 
     $result = ($parts -join "`n").Trim()
-    if ($failed) {
+    if ($failed -or ($null -ne $nativeExitCode -and $nativeExitCode -ne 0)) {
         # The command itself failed: report it here, because the outer tool call would
-        # otherwise pass the [error]/[stderr] text through as a successful result.
+        # otherwise pass the [error]/[stderr] text through as a successful result. A native
+        # program that exits non-zero counts as a failure too, or the model (and /verify) is
+        # told a failed command succeeded.
         [void](Set-OcLastToolStatus -ErrorCode 'TOOL_ERROR' -Ok $false)
     }
     if (-not $result) { return '(no output)' }
