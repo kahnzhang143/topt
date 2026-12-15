@@ -32,8 +32,37 @@ try {
 
     $roots = @(Get-ChildItem -LiteralPath $dir -Directory)
     if ($roots.Count -ne 1) { throw 'The archive did not contain exactly one top-level folder.' }
-    $installer = Join-Path $roots[0].FullName 'install.ps1'
+    $root = $roots[0].FullName
+    $installer = Join-Path $root 'install.ps1'
     if (-not (Test-Path -LiteralPath $installer)) { throw 'install.ps1 is missing from the archive.' }
+
+    # The archive carries no .git, so install.ps1 cannot derive a build stamp the way it does in
+    # a checkout: it falls back to src\Core\build-version.txt. Ask GitHub which commit this ref
+    # is at and leave the answer where the installer looks, or an installed copy shows no version.
+    $sha = ''
+    try {
+        $json = Invoke-WebRequest -Uri ('https://api.github.com/repos/' + $repo + '/commits/' + $ref) -UseBasicParsing -Headers @{ 'User-Agent' = 'topt-install-online' }
+        $sha = [string](($json.Content | ConvertFrom-Json).sha)
+    }
+    catch { }
+    if (-not $sha) {
+        # The API rate-limits anonymous callers, so fall back to asking git directly.
+        try {
+            $gitExe = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($gitExe) {
+                $ls = @(& $gitExe.Source ls-remote ('https://github.com/' + $repo) ('refs/heads/' + $ref) 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $ls.Count -gt 0) { $sha = ([string]$ls[0]).Split([char]9)[0].Trim() }
+            }
+        }
+        catch { }
+    }
+    if ($sha.Length -ge 7) {
+        Set-Content -LiteralPath (Join-Path $root 'src\Core\build-version.txt') -Value $sha.Substring(0, 7) -Encoding ASCII -Force
+        Write-Host ('   build stamp ' + $sha.Substring(0, 7)) -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host '   (could not read the commit id; the installed copy will show no version)' -ForegroundColor DarkYellow
+    }
 
     # A child PowerShell, and not '& $installer': install.ps1 defines helper functions at its
     # top level, which '&' would leave behind in the caller's session. Bypass also covers the
