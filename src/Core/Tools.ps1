@@ -5,6 +5,38 @@ $script:ToolsInitialized = $false
 # Set by a host that can reach the user (the web server), so the question tool does
 # not have to guess whether a human is listening.
 $script:QuestionHandler = $null
+# Images a tool produced for the model (the computer tool's screenshot). Reset alongside
+# the tool status so one call never sees another call's picture.
+$script:OcLastToolImages = @()
+
+# Computer use: the enable flag and a *fallback* availability check. The screenshot and
+# input code lives in Computer.ps1, which a host antivirus/AMSI policy can refuse to load
+# (screen capture plus SendInput plus clipboard is exactly the shape it blocks). When that
+# happens these fallbacks keep the tool simply unregistered instead of breaking the module.
+$script:ComputerUseEnabled = $false
+$script:OcComputerLoaded = $false
+
+function Set-OcComputerUse {
+    param([bool]$Enabled)
+    $script:ComputerUseEnabled = [bool]$Enabled
+}
+
+function Test-OcComputerEnabled {
+    return [bool]$script:ComputerUseEnabled
+}
+
+function Test-OcComputerAvailable {
+    return [bool]$script:OcComputerLoaded
+}
+
+function Set-OcLastToolImages {
+    param($Images)
+    $script:OcLastToolImages = @($Images)
+}
+
+function Get-OcLastToolImages {
+    return @($script:OcLastToolImages)
+}
 
 function Set-OcQuestionHandler {
     param([scriptblock]$Handler = $null)
@@ -152,6 +184,7 @@ function Reset-OcLastToolStatus {
     $script:OcLastToolErrorCode = ''
     $script:OcLastToolOk = $true
     $script:OcLastToolReported = $false
+    $script:OcLastToolImages = @()
     return @{ ok = $true; errorCode = ''; reported = $false }
 }
 
@@ -823,6 +856,50 @@ function Register-OcBuiltinTools {
     Register-OcTool -Name 'propose' -Description 'Propose 1-20 complete file replacements without writing workspace files. Returns a reviewable ID; only the user can run /apply. Files must be readable, non-sensitive and inside this workspace.' -Permission 'propose' -Resource { param($a) 'file-proposal' } -Parameters @{
         type = 'object'; properties = @{ title = @{ type = 'string' }; edits = @{ type = 'array'; items = @{ type = 'object'; properties = @{ path = @{ type = 'string' }; content = @{ type = 'string' } }; required = @('path','content') } } }; required = @('edits')
     } -Handler { param($a) Format-OcProductReport -Report (New-OcFileProposal -Edits $a.edits -Title ([string]$a.title)) }
+
+    # Computer use is registered only when the interactive CLI turned it on, so the model is
+    # never offered it otherwise. Screenshots return as an image the model can see; the path
+    # is confined to the tool, and -ReadOnly / permission rules still gate every call.
+    if ((Test-OcComputerEnabled) -and (Test-OcComputerAvailable)) {
+        $computerActions = @('screenshot','cursor_position','mouse_move','left_click','right_click','middle_click','double_click','triple_click','left_click_drag','scroll','type','key','wait','clipboard_get','clipboard_set')
+        Register-OcTool -Name 'computer' -Permission 'computer' -Resource { param($a) [string]$a.action } -Description ('Control this Windows machine: take a screenshot of the screen and drive the mouse and keyboard. Use it to operate graphical apps that have no command line. A screenshot is returned to you as an image and its pixel coordinates (0,0 at the top-left of the image) are what the click and move actions expect; take a screenshot first to establish them. Every action is a real click or keypress on the user machine and needs the user permission, so act deliberately and prefer keyboard input where it is reliable.') -Parameters @{
+            type = 'object'
+            properties = @{
+                action     = @{ type = 'string'; enum = $computerActions; description = 'The action to perform.' }
+                x          = @{ type = 'integer'; description = 'Image x coordinate (clicks, moves, drag start, scroll target).' }
+                y          = @{ type = 'integer'; description = 'Image y coordinate.' }
+                coordinate = @{ type = 'array'; items = @{ type = 'integer' }; description = 'Alternative [x, y] form.' }
+                x2         = @{ type = 'integer'; description = 'Drag end x.' }
+                y2         = @{ type = 'integer'; description = 'Drag end y.' }
+                end        = @{ type = 'array'; items = @{ type = 'integer' }; description = 'Alternative drag end [x, y].' }
+                text       = @{ type = 'string'; description = 'Text to type, or clipboard content.' }
+                key        = @{ type = 'string'; description = 'Named key or chord, for example Enter, Tab, ctrl+c, alt+F4.' }
+                direction  = @{ type = 'string'; enum = @('up','down','left','right'); description = 'Scroll direction.' }
+                amount     = @{ type = 'integer'; description = 'Scroll notches (1-50).' }
+                seconds    = @{ type = 'number'; description = 'Seconds to wait (0-10).' }
+                monitor    = @{ type = 'integer'; description = '1-based monitor for a screenshot; omit for all monitors.' }
+            }
+            required = @('action')
+        } -Handler {
+            param($a)
+            $action = ([string]$a.action).Trim().ToLowerInvariant()
+            # Reading the screen is harmless; anything that moves the mouse or types is a
+            # state change and is refused in a read-only session or when input is off.
+            if ($action -notin @('screenshot','cursor_position','wait')) {
+                if ($script:PermissionOptions.ReadOnly) { throw 'This session is read-only (-ReadOnly), so computer input is disabled.' }
+                if (-not (Get-OcComputerConfig).allowInput) { throw 'computer.allowInput is false; only screenshot and cursor_position are allowed.' }
+            }
+            $params = @{}
+            foreach ($key in @('x','y','coordinate','x2','y2','end','text','key','direction','amount','seconds','monitor')) {
+                if ($a.ContainsKey($key) -and $null -ne $a[$key]) { $params[$key] = $a[$key] }
+            }
+            $result = Invoke-OcComputerAction -Action $action -Params $params
+            if ($result.image) {
+                [void](Set-OcLastToolImages -Images @(@{ type = 'image'; mediaType = $result.image.mediaType; data = $result.image.data; name = 'screenshot' }))
+            }
+            return [string]$result.text
+        }
+    }
 
 }
 

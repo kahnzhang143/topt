@@ -13,6 +13,7 @@ $coreOrder = @(
     'Provider',
     'Session',
     'Permission',
+    'Computer',
     'Diagnostics',
     'Product',
     'Prompt',
@@ -32,6 +33,14 @@ foreach ($name in $coreOrder) {
     $file = Join-Path (Join-Path $PSScriptRoot 'Core') "$name.ps1"
     if (-not (Test-Path -LiteralPath $file)) {
         throw "OpenCode-PS is missing implementation file: $file"
+    }
+    if ($name -eq 'Computer') {
+        # Optional on purpose: a host AV/AMSI policy can refuse to load screen-capture and
+        # input code. topt keeps working without computer use in that case (the tool stays
+        # unregistered); the alternative is the whole module failing to import.
+        try { . $file }
+        catch { Write-Warning ('computer use is unavailable on this machine: ' + $_.Exception.Message) }
+        continue
     }
     . $file
 }

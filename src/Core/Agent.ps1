@@ -171,6 +171,14 @@ function Start-OpenCode {
     if ($Options.Agent) { $script:CurrentAgent = [string]$Options.Agent }
     if (-not $script:CurrentAgent) { $script:CurrentAgent = 'build' }
 
+    # Computer use (screenshot + mouse/keyboard) is opt-in and interactive-CLI only: a
+    # one-shot -Run, the web host and every subagent runspace leave the tools unregistered,
+    # even when the config enables it. -ComputerUse turns it on for this session.
+    $interactiveHost = (-not $Options.Run) -and (-not $Options.Web)
+    $wantComputer = [bool]$Options.ComputerUse
+    if (-not $wantComputer) { $wantComputer = [bool](Get-OcValue -Object $script:Config -Path 'computer.enabled' -Default $false) }
+    Set-OcComputerUse -Enabled ($interactiveHost -and $wantComputer)
+
     # Builtin tools then plugins, in the one place every host uses (see
     # Initialize-OcHostTools). MCP servers come later in this host, inside the try below.
     Initialize-OcHostTools
@@ -696,6 +704,9 @@ function Invoke-OcAgentTurn {
             if (-not $Json -and @($response.toolCalls).Count -gt 1) {
                 $parallelResults = Get-OcParallelToolResults -Calls @($response.toolCalls) -AgentName $script:CurrentAgent
             }
+            # Images (a computer screenshot) produced during this step. They are appended once,
+            # after every tool message, so the one-tool-result-per-call ordering is preserved.
+            $stepImages = @()
 
             foreach ($call in @($response.toolCalls)) {
                 $toolName = [string]$call.function.name
@@ -788,6 +799,27 @@ function Invoke-OcAgentTurn {
                 $messages += $toolMessage
                 Add-OcSessionMessage -Message $toolMessage | Out-Null
                 Save-OcSession
+
+                $callImages = @(Get-OcLastToolImages)
+                if ($callImages.Count -gt 0) { $stepImages += $callImages }
+            }
+
+            if ($stepImages.Count -gt 0) {
+                # Show the screenshot to the model as an image on a user turn: the OpenAI and
+                # Anthropic converters already turn a user attachment into an image part, so
+                # this needs no provider change. It is deliberately not saved to the session
+                # (base64 screenshots would bloat it) and only the newest is kept in context, so
+                # a long loop cannot grow without bound.
+                $messages = @($messages | Where-Object { -not ($_ -is [System.Collections.IDictionary] -and $_.Contains('screenshot')) })
+                $shot = $script:OcComputerLastShot
+                $size = ''
+                if ($shot) { $size = (' {0}x{1}' -f $shot.imageWidth, $shot.imageHeight) }
+                $messages += @{
+                    role        = 'user'
+                    content     = ('[Screenshot' + $size + ' attached. Image pixel coordinates are what the computer actions expect.]')
+                    attachments = @($stepImages)
+                    screenshot  = $true
+                }
             }
         }
 

@@ -33,6 +33,7 @@ param(
     [switch]$NoColor,
     [switch]$Doctor,
     [switch]$DoctorOnline,
+    [switch]$ComputerUse,
     [switch]$Version,
     [switch]$Help
 )
@@ -95,6 +96,8 @@ Options:
                         (default 2000, or options.maxToolOutputLines in config)
   -Doctor               Offline environment check; no session or model request
   -DoctorOnline         Explicit small API probe (may incur charges)
+  -ComputerUse          Enable screenshot + mouse/keyboard tools for this session
+                        (interactive CLI only; still gated by permissions/-ReadOnly)
   -DebugLog             Write debug logs
   -NoColor              Disable ANSI colors
 
@@ -181,6 +184,7 @@ $options = @{
     MaxToolOutputLines = [int]$MaxToolOutputLines
     Debug     = [bool]$DebugLog
     NoColor   = [bool]$NoColor
+    ComputerUse = [bool]$ComputerUse
     ScriptDir = $PSScriptRoot
 }
 
