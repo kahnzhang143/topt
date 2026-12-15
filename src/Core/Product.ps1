@@ -597,6 +597,21 @@ function Import-OcTeamPreset {
     return @{ kind = 'preset'; action = 'import'; note = 'Only no-secret model/UI fields were imported. No executable extensions or project trust were granted. Restart/reload config to use it.' }
 }
 
+function Assert-OcIndexFitsArtifactLimit {
+    # The 8 MiB artifact limit applies to the *serialized* object, which is much larger than the text
+    # it holds: every chunk adds a JSON envelope, and escaping and pretty-printed indentation add
+    # more on top. Checking only the 10 MiB text cap let a build run to the end and only then be
+    # refused by Save-OcProductObject. This measures the real size through the same serialization the
+    # save uses, so the refusal is exact; it runs during the build as well as before the save, so it
+    # normally happens early rather than after all the work.
+    param($Index, [long]$TextBytes = 0)
+
+    $serialized = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-OcJson -InputObject $Index -Pretty) + "`n")
+    if ($serialized -gt (8MB - 65536)) {
+        throw ('The index would serialize to more than the 8 MiB artifact limit (already ' + [Math]::Round($serialized / 1MB, 1) + ' MiB after ' + [Math]::Round($TextBytes / 1MB, 1) + ' MiB of text); index a smaller root or fewer files.')
+    }
+}
+
 function Build-OcDocumentIndex {
     param([string]$Path = '.')
     $root = Resolve-OcProductPath -Path $Path
@@ -604,6 +619,11 @@ function Build-OcDocumentIndex {
     $files = @(Get-OcProductTextFiles -Root $root -Extensions @('.md','.txt','.csv','.json','.jsonc'))
     if ($files.Count -gt 200) { throw 'Index supports at most 200 candidate files; select a smaller root.' }
     $items = @(); $bytes = 0; $skipped = 0; $partial = @(); $totalLines = 0; $indexedLines = 0
+    # The first exact measurement runs once 4 MiB of text is in, and after that every 1 MiB of
+    # growth, so a build that passes the artifact limit is refused within a megabyte of crossing it
+    # rather than after all the work. A near-cap build pays for a handful of measurements at most
+    # (a small measured overhead is around 115 bytes per chunk on top of the text).
+    $checkAtBytes = 4194304
     foreach ($f in $files) {
         try { $state = Get-OcProductFileState -Path $f.FullName -Content } catch { $skipped++; continue }
         $bytes += [Text.Encoding]::UTF8.GetByteCount($state.text); if ($bytes -gt 10MB) { throw 'Index text exceeds 10 MiB.' }
@@ -615,12 +635,22 @@ function Build-OcDocumentIndex {
         for ($i=0;$i -lt $count;$i+=40) {
             $end = [Math]::Min($i+39,$count-1)
             $items += @{ path = $state.relative; hash = $state.hash; start = $i+1; end = $end+1; text = ($lines[$i..$end] -join "`n") }
+            if ($bytes -gt $checkAtBytes) {
+                $checkAtBytes += 1048576
+                [void](Assert-OcIndexFitsArtifactLimit -TextBytes $bytes -Index @{
+                        version = 1; kind = 'index'; id = 'local'; projectHash = (Get-OcProjectHash -Path (Get-OcProjectRoot)); createdAt = (Get-OcNowIso)
+                        items = $items; skipped = $skipped; totalLines = $totalLines; indexedLines = $indexedLines; partialFiles = $partial; truncated = [bool]$partial.Count; note = ''
+                    })
+            }
         }
     }
     $partial = @($partial | Sort-Object -Unique)
     $note = 'Explicit text-only lexical index, 200 files/10 MiB, up to 3000 lines per file; no embedding/network/background watcher.'
     if ($partial.Count) { $note += ' Partial coverage for ' + $partial.Count + ' file(s) longer than 3000 lines; read/grep those tails directly.' }
     $obj = @{ version = 1; kind = 'index'; id = 'local'; projectHash = Get-OcProjectHash -Path (Get-OcProjectRoot); createdAt = Get-OcNowIso; items = $items; skipped = $skipped; totalLines = $totalLines; indexedLines = $indexedLines; partialFiles = $partial; truncated = [bool]$partial.Count; note = $note }
+    # One last check before the save, so a build that grew past the limit between two measurement
+    # points is still refused here instead of by Save-OcProductObject's own message.
+    [void](Assert-OcIndexFitsArtifactLimit -TextBytes $bytes -Index $obj)
     Save-OcProductObject -Kind 'indices' -Object $obj | Out-Null
     return @{ kind = 'index'; chunks = $items.Count; skipped = $skipped; root = $root; totalLines = $totalLines; indexedLines = $indexedLines; partialFiles = $partial; truncated = [bool]$partial.Count; note = $note }
 }

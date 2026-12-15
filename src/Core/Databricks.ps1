@@ -3,6 +3,30 @@
 $script:DatabricksTokenCache = @{}
 $script:DatabricksModelCache = @{}
 
+function Get-OcDatabricksIdentityKey {
+    # The host alone is not the identity: the same host serves a different endpoint list - and
+    # accepts a different token - for a different profile or credential, so a cache keyed only by
+    # host would hand one identity's result to another. The credential is contributed as a hash,
+    # so the key changes when it does without the key ever holding a secret.
+    param($Provider, [string]$HostName)
+
+    $authMode = [string]$Provider.auth
+    if (-not $authMode) { $authMode = 'cli' }
+    $profileName = [string]$Provider.profile
+    if (-not $profileName) { $profileName = 'DEFAULT' }
+
+    $identity = $authMode + '|' + $profileName
+    if ($authMode -ne 'cli') {
+        # A CLI token is not available locally before the CLI runs, so its identity is the
+        # profile the CLI would use; anything else is fingerprinted from the configured key.
+        $credential = ''
+        try { $credential = [string](Get-OcProviderApiKey -Provider $Provider) } catch { $credential = '' }
+        if (-not $credential) { $credential = [string][Environment]::GetEnvironmentVariable('DATABRICKS_TOKEN') }
+        if ($credential) { $identity += '|' + (Get-OcTextFingerprint -Text $credential) }
+    }
+    return $HostName + '#' + $identity
+}
+
 function Get-OcDatabricksToken {
     param(
         $Provider,
@@ -25,7 +49,7 @@ function Get-OcDatabricksToken {
     $profileName = [string]$Provider.profile
     if (-not $profileName) { $profileName = 'DEFAULT' }
 
-    $cacheKey = "$hostName|$profileName|$($Provider.auth)"
+    $cacheKey = Get-OcDatabricksIdentityKey -Provider $Provider -HostName $hostName
     if (-not $ForceRefresh -and $script:DatabricksTokenCache.ContainsKey($cacheKey)) {
         $cached = $script:DatabricksTokenCache[$cacheKey]
         if ($cached.ExpiresAt -gt (Get-Date).AddMinutes(5)) {
@@ -73,6 +97,13 @@ function Get-OcDatabricksToken {
             elseif ($parsed.token) { $token = [string]$parsed.token }
             if ($parsed.expires_on) {
                 $expiresAt = Convert-OcDatabricksExpiry -Value $parsed.expires_on
+                if ($null -eq $expiresAt) {
+                    # Unknown validity: a window shorter than the five minutes the cache honours
+                    # means this token is never cached, so the next request asks the CLI again
+                    # instead of reusing a token that may already be expired. The current call
+                    # still gets the token.
+                    $expiresAt = (Get-Date).AddMinutes(2)
+                }
             }
         }
         else {
@@ -110,6 +141,10 @@ function Get-OcDatabricksToken {
 function Convert-OcDatabricksExpiry {
     param($Value)
 
+    # $null means "the validity is unknown". Returning a made-up window instead - the old code used
+    # one hour - put a token whose expires_on was unreadable into the cache as good for an hour, so
+    # a token that had already expired kept being used. The caller applies a short validity, which
+    # also means it is not cached.
     try {
         if ($Value -is [long] -or $Value -is [int] -or ([string]$Value -match '^\d+$')) {
             return Convert-OcDatabricksEpoch -Value $Value
@@ -117,7 +152,8 @@ function Convert-OcDatabricksExpiry {
         return [datetime]::Parse([string]$Value).ToLocalTime()
     }
     catch {
-        return (Get-Date).AddHours(1)
+        Write-OcLog -Level 'WARN' -Message 'Databricks expires_on could not be parsed; the token validity is unknown.'
+        return $null
     }
 }
 
@@ -130,7 +166,7 @@ function Convert-OcDatabricksEpoch {
         return $epoch.AddSeconds($number).ToLocalTime()
     }
     catch {
-        return (Get-Date).AddHours(1)
+        return $null
     }
 }
 
@@ -157,7 +193,10 @@ function Get-OcDatabricksModels {
     }
     $hostName = $hostName.TrimEnd('/')
 
-    $cacheKey = $hostName
+    # Keyed by identity as well as host: the same host serves a different endpoint list to a
+    # different profile or credential, and a cached list from one identity would show endpoints
+    # this user cannot call (B17).
+    $cacheKey = Get-OcDatabricksIdentityKey -Provider $Provider -HostName $hostName
     if (-not $ForceRefresh -and $script:DatabricksModelCache.ContainsKey($cacheKey)) {
         $cached = $script:DatabricksModelCache[$cacheKey]
         if ($cached.Time -gt (Get-Date).AddMinutes(-10)) {
@@ -170,6 +209,7 @@ function Get-OcDatabricksModels {
     $models = New-Object System.Collections.Generic.List[object]
     $pageToken = $null
     $pages = 0
+    $truncated = $false
 
     try {
         do {
@@ -211,6 +251,13 @@ function Get-OcDatabricksModels {
             if ($response -and $response.next_page_token) { $pageToken = [string]$response.next_page_token }
             $pages++
         } while ($pageToken -and $pages -lt 5)
+
+        # The page cap is a safety limit, not a complete answer: a token still pending means the
+        # list stopped early and must not be presented as everything the account has (B19).
+        $truncated = [bool]$pageToken
+        if ($truncated) {
+            Write-OcLog -Level 'WARN' -Message "Databricks discovery stopped at the $pages page cap with a next_page_token pending; the model list is partial."
+        }
     }
     catch {
         Write-OcLog -Level 'WARN' -Message "Databricks REST discovery failed: $($_.Exception.Message)"
@@ -221,10 +268,26 @@ function Get-OcDatabricksModels {
     # convert through the helper instead of assuming one of them.
     $result = ConvertTo-OcArray -Items $models
     $script:DatabricksModelCache[$cacheKey] = @{
-        Time   = Get-Date
-        Models = $result
+        Time      = Get-Date
+        Models    = $result
+        Truncated = $truncated
     }
     return $result
+}
+
+function Test-OcDatabricksModelsPartial {
+    # Whether the cached list for this identity stopped at the page cap, so a caller that presents it
+    # can say it is partial instead of implying every endpoint was found (B19).
+    param($Provider)
+
+    if ($null -eq $Provider) { return $false }
+    $hostName = [string]$Provider.host
+    if (-not $hostName) { $hostName = [Environment]::GetEnvironmentVariable('DATABRICKS_HOST') }
+    if (-not $hostName) { return $false }
+    $hostName = $hostName.TrimEnd('/')
+    $cacheKey = Get-OcDatabricksIdentityKey -Provider $Provider -HostName $hostName
+    if (-not $script:DatabricksModelCache.ContainsKey($cacheKey)) { return $false }
+    return [bool]$script:DatabricksModelCache[$cacheKey].Truncated
 }
 
 function Get-OcDatabricksModelsFromCli {

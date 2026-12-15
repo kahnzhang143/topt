@@ -307,6 +307,50 @@ Run-Test 'databricks: epoch expiry' {
     Assert-Equal 2023 $date.Year
 }
 
+Run-Test 'databricks: an unreadable expiry is not treated as a valid window' {
+    # B18: both parse failures returned "now + 1 hour", so a token whose expires_on could not be
+    # read was cached as good for an hour and kept being used after it had expired. Unknown expiry
+    # is now reported as unknown so the caller can refuse to cache it.
+    Assert-True ($null -eq (Convert-OcDatabricksExpiry -Value 'not-a-date')) 'a non-date expiry has to be unknown'
+    Assert-True ($null -eq (Convert-OcDatabricksExpiry -Value '31/31/2026')) 'a malformed date has to be unknown'
+    Assert-True ($null -eq (Convert-OcDatabricksEpoch -Value 'not-a-number')) 'an unparseable epoch has to be unknown'
+    # A readable value still resolves, so the strictness did not spill into the normal path.
+    Assert-Equal 2023 (Convert-OcDatabricksExpiry -Value 1700000000).Year
+}
+
+Run-Test 'databricks: caches are keyed by identity, not just by host' {
+    # B17: the model cache key was the host alone, so a list discovered for one profile or
+    # credential was handed to a different identity on the same host.
+    $hostName = 'https://adb-1.azuredatabricks.net'
+    $one = Get-OcDatabricksIdentityKey -Provider @{ auth = 'env'; apiKey = 'key-one' } -HostName $hostName
+    $two = Get-OcDatabricksIdentityKey -Provider @{ auth = 'env'; apiKey = 'key-two' } -HostName $hostName
+    Assert-True ($one -ne $two) 'a different credential has to key differently'
+    Assert-False ($one.Contains('key-one')) 'the key must never hold the credential itself'
+
+    $first = Get-OcDatabricksIdentityKey -Provider @{ auth = 'cli'; profile = 'P1' } -HostName $hostName
+    $second = Get-OcDatabricksIdentityKey -Provider @{ auth = 'cli'; profile = 'P2' } -HostName $hostName
+    Assert-True ($first -ne $second) 'a different profile has to key differently'
+
+    $other = Get-OcDatabricksIdentityKey -Provider @{ auth = 'cli'; profile = 'P1' } -HostName 'https://adb-2.azuredatabricks.net'
+    Assert-True ($first -ne $other) 'a different host has to key differently'
+}
+
+Run-Test 'databricks: a capped discovery is reported as partial' {
+    # B19: the five-page cap was applied silently and the result cached as if it were the whole
+    # list, so endpoints past the cap looked like they did not exist.
+    $provider = @{ auth = 'cli'; profile = 'P1'; host = 'https://adb-1.azuredatabricks.net' }
+    $cacheKey = Get-OcDatabricksIdentityKey -Provider $provider -HostName 'https://adb-1.azuredatabricks.net'
+    Assert-False ([bool](Test-OcDatabricksModelsPartial -Provider $provider)) 'nothing cached yet is not partial'
+
+    $script:DatabricksModelCache[$cacheKey] = @{ Time = Get-Date; Models = @(); Truncated = $true }
+    Assert-True ([bool](Test-OcDatabricksModelsPartial -Provider $provider)) 'a capped list has to read as partial'
+
+    $script:DatabricksModelCache[$cacheKey] = @{ Time = Get-Date; Models = @(); Truncated = $false }
+    Assert-False ([bool](Test-OcDatabricksModelsPartial -Provider $provider)) 'a list that ended normally is not partial'
+
+    $script:DatabricksModelCache.Remove($cacheKey)
+}
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------

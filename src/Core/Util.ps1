@@ -1160,6 +1160,23 @@ function Join-OcCmdCommandLine {
     return '/s /d /c "' + ($parts -join ' ') + '"'
 }
 
+function Get-OcTextFingerprint {
+    # A short, non-reversible fingerprint of a value, for cache and identity keys: the key has to
+    # change when the value does, but a key that is logged or shown must never hold the value
+    # itself (a credential would otherwise end up in a cache key).
+    param([string]$Text)
+
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').Substring(0, 16)
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
 function Expand-OcEnvTemplate {
     param([string]$Value)
     if ([string]::IsNullOrEmpty($Value)) { return $Value }

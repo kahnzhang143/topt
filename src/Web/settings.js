@@ -144,7 +144,14 @@ export function createSettings(options) {
     return postJson("/api/models/refresh", {}).then(function (info) {
       if (token !== modelRefreshToken) { return; }
       renderModelOptions(info.models, info.model);
-      if (modelHint) { modelHint.textContent = t("setting.modelCount", (info.models || []).length); }
+      if (modelHint) {
+        // A provider whose discovery stopped at its page cap is named here, so the count is not
+        // read as "this is everything your account has".
+        const partialIds = info.partialIds || [];
+        modelHint.textContent = partialIds.length
+          ? t("setting.modelPartial", (info.models || []).length, partialIds.join(", "))
+          : t("setting.modelCount", (info.models || []).length);
+      }
     }).catch(function () {
       if (token !== modelRefreshToken) { return; }
       if (modelHint) { modelHint.textContent = t("setting.modelRefreshFailed"); }

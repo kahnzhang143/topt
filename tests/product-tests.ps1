@@ -161,6 +161,23 @@ Run-Test 'a rolled-back apply removes only the snapshots it created' {
         Assert-Equal 1 @($script:Session.snapshots | Where-Object { $_.path -like '*a.txt' }).Count
     }finally{Remove-Item -LiteralPath $root -Recurse -Force}
 }
+Run-Test 'an index that would exceed the artifact limit is refused before the save' {
+    # B21: the build accepted up to 10 MiB of text while the artifact is refused past 8 MiB once
+    # serialized (a JSON envelope per chunk, escaping and pretty-printed indentation all add on
+    # top), so a build could run all the way to the end and only then fail in Save-OcProductObject.
+    $root=New-OcTestProject 'index-oversize'
+    try{
+        Initialize-OcConfig -Options @{Project=$root}|Out-Null;$script:PermissionOptions=@{ReadOnly=$true;Yes=$true}
+        $items=@();$chunk=('x' * 3000)
+        for($i=0;$i -lt 3000;$i++){$items+=@{path='big.md';hash='h';start=1;end=40;text=$chunk}}
+        $index=@{version=1;kind='index';id='local';projectHash=(Get-OcProjectHash -Path $root);createdAt=(Get-OcNowIso);items=$items;skipped=0;totalLines=0;indexedLines=0;partialFiles=@();truncated=$false;note=''}
+        Assert-Throws { Assert-OcIndexFitsArtifactLimit -TextBytes 8MB -Index $index } '8 MiB artifact limit'
+        # The same shape below the limit still passes: this is a measured limit, not a text budget.
+        $index.items=@($items|Select-Object -First 20)
+        [void](Assert-OcIndexFitsArtifactLimit -TextBytes 60000 -Index $index)
+    }finally{Remove-Item -LiteralPath $root -Recurse -Force}
+}
+
 Run-Test 'a delivery marks a verification that predates later edits as stale' {
     $root=New-OcTestProject 'delivery-stale';'{"ok":true}'|Set-Content -LiteralPath (Join-Path $root 'ok.json') -Encoding UTF8
     try{

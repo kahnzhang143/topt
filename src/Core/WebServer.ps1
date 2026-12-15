@@ -2072,10 +2072,16 @@ function Invoke-OcWebRequest {
         # settings panel paints the configured list first and then calls this to widen it.
         # A provider that cannot be reached is logged and skipped; the others still answer.
         $config = Get-OcConfig
+        $partialIds = @()
         foreach ($id in @($config.providers.Keys)) {
             $provider = $config.providers[$id]
             if (-not (Test-OcProviderAvailable -Provider $provider)) { continue }
-            try { [void](Update-OcProviderModels -ProviderId $id) }
+            try {
+                [void](Update-OcProviderModels -ProviderId $id)
+                # A discovery that stopped at its page cap is reported rather than silently
+                # presented as the whole list (B19).
+                if ($provider.type -eq 'databricks' -and (Test-OcDatabricksModelsPartial -Provider $provider)) { $partialIds += $id }
+            }
             catch { Write-OcLogOnce -Key "web-models-refresh:$id" -Message "web models: '$id' refresh failed: $($_.Exception.Message)" }
         }
 
@@ -2092,7 +2098,7 @@ function Invoke-OcWebRequest {
         $currentModel = $null
         try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
 
-        Send-OcWebJson -Context $Context -Object @{ ok = $true; model = $currentModel; models = $models }
+        Send-OcWebJson -Context $Context -Object @{ ok = $true; model = $currentModel; models = $models; partialIds = $partialIds }
         return
     }
 
