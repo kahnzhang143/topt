@@ -6,6 +6,20 @@ function Get-OcWebRoot {
     return (Join-Path $root 'Web')
 }
 
+function Add-OcWebSecurityHeaders {
+    # Browser-side hardening for every answer this server sends. The UI is same-origin with no CDN,
+    # inline script or third-party font, so the strict policy costs nothing here, and it closes the
+    # clickjacking, content-sniffing and referrer gaps the static and JSON paths left open (C03).
+    # Images may be data: URLs (attachments) or remote http(s) ones from model output, which the
+    # product deliberately keeps loading; markdown.js drops the referrer per image (C04).
+    param($Response)
+
+    try { $Response.Headers.Add('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") } catch { }
+    try { $Response.Headers.Add('X-Content-Type-Options', 'nosniff') } catch { }
+    try { $Response.Headers.Add('X-Frame-Options', 'DENY') } catch { }
+    try { $Response.Headers.Add('Referrer-Policy', 'no-referrer') } catch { }
+}
+
 function Send-OcWebResponse {
     param($Context, [int]$StatusCode, [string]$ContentType, [string]$Body)
 
@@ -14,6 +28,8 @@ function Send-OcWebResponse {
     $response.StatusCode = $StatusCode
     $response.ContentType = $ContentType
     $response.ContentLength64 = $bytes.Length
+    # Headers have to be set before the body starts: HttpListener refuses them afterwards.
+    Add-OcWebSecurityHeaders -Response $response
     try {
         $response.OutputStream.Write($bytes, 0, $bytes.Length)
     }
@@ -114,6 +130,7 @@ function Send-OcWebStatic {
     $response.ContentType = $contentType
     # Always revalidate so a rebuilt UI is picked up without a hard refresh.
     try { $response.Headers.Add('Cache-Control', 'no-cache, no-store, must-revalidate') } catch { }
+    Add-OcWebSecurityHeaders -Response $response
     $response.ContentLength64 = $bytes.Length
     try {
         $response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -1491,6 +1508,7 @@ function Start-OcWebSse {
     $response.StatusCode = 200
     $response.ContentType = 'text/event-stream'
     try { $response.Headers.Add('Cache-Control', 'no-cache') } catch { }
+    Add-OcWebSecurityHeaders -Response $response
     $response.SendChunked = $true
 
     $writer = New-Object System.IO.StreamWriter($response.OutputStream, (New-Object System.Text.UTF8Encoding($false)))
@@ -2547,6 +2565,7 @@ function Start-OcWebServer {
                     $busy = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many concurrent requests"}')
                     $context.Response.StatusCode = 503
                     $context.Response.ContentType = 'application/json'
+                    Add-OcWebSecurityHeaders -Response $context.Response
                     $context.Response.ContentLength64 = $busy.Length
                     $context.Response.OutputStream.Write($busy, 0, $busy.Length)
                 }

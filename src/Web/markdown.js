@@ -134,7 +134,7 @@ function renderInline(text) {
   });
 
   src = src.replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, function (match, alt, url) {
-    return '<img src="' + url + '" alt="' + alt + '" loading="lazy">';
+    return '<img src="' + url + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer">';
   });
   src = src.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, function (match, label, url) {
     return '<a href="' + url + '" target="_blank" rel="noreferrer noopener">' + label + "</a>";

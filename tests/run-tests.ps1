@@ -375,6 +375,76 @@ Run-Test 'workspace: a failed switch leaves the previous workspace active' {
     Assert-Equal $beforeHash (Get-OcProjectHash -Path (Get-OcProjectRoot)) 'the previous project has to stay active'
 }
 
+Run-Test 'permission: an equal-specificity overlap resolves to deny either way' {
+    # C01: only a strictly longer pattern replaced the current winner, so two patterns of the same
+    # length that both matched were decided by hashtable iteration order.
+    Assert-Equal 'deny' (Resolve-OcRuleDecision -Rules @{ 'a*' = 'allow'; 'ab' = 'deny' } -Resource 'ab')
+    Assert-Equal 'deny' (Resolve-OcRuleDecision -Rules @{ 'ab' = 'deny'; 'a*' = 'allow' } -Resource 'ab')
+    # A strictly longer pattern still wins, and an all-allow overlap still allows.
+    Assert-Equal 'allow' (Resolve-OcRuleDecision -Rules @{ 'a*' = 'deny'; 'abc*' = 'allow' } -Resource 'abc')
+    Assert-Equal 'allow' (Resolve-OcRuleDecision -Rules @{ 'a*' = 'allow'; 'ab' = 'allow' } -Resource 'ab')
+}
+
+Run-Test 'web: every answer carries the browser hardening headers' {
+    # C03: responses set only type, cache and length, so nothing stopped framing, content sniffing or
+    # a referrer leak.
+    $headers = New-Object 'System.Net.WebHeaderCollection'
+    $response = New-Object psobject -Property @{ Headers = $headers }
+    Add-OcWebSecurityHeaders -Response $response
+
+    $policy = [string]$headers['Content-Security-Policy']
+    Assert-Match "script-src 'self'" $policy
+    Assert-Match "frame-ancestors 'none'" $policy
+    Assert-Match "object-src 'none'" $policy
+    Assert-Equal 'nosniff' ([string]$headers['X-Content-Type-Options'])
+    Assert-Equal 'DENY' ([string]$headers['X-Frame-Options'])
+    Assert-Equal 'no-referrer' ([string]$headers['Referrer-Policy'])
+
+    # Every response path has to set them, not only the JSON one.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw
+    Assert-True (@([regex]::Matches($source, 'Add-OcWebSecurityHeaders -Response')).Count -ge 4) 'the static, JSON, SSE and busy paths all have to set them'
+}
+
+Run-Test 'install: a junction cannot stand in for a protected install directory' {
+    # C05: the guards compared strings, so a junction whose own name looked ordinary could point the
+    # recursive delete at a system or user directory.
+    $corePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'install-core.ps1'
+    . $corePath
+    $base = Join-Path $env:OPENCODE_PS_HOME ('junction-probe-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $base | Out-Null
+    $repo = Split-Path -Parent $PSScriptRoot
+    $link = Join-Path $base 'looks-harmless'
+    try {
+        $ordinary = Test-SafeInstallDir -Directory (Join-Path $base 'plain') -SourceRoot $repo
+        Assert-True ([bool]$ordinary.Safe) 'an ordinary directory is still allowed'
+
+        [void](New-Item -ItemType Junction -Path $link -Value $repo)
+        $linked = Test-SafeInstallDir -Directory $link -SourceRoot $repo
+        Assert-False ([bool]$linked.Safe) 'a junction to the repository has to be refused'
+        Assert-Match 'repository' ([string]$linked.Reason)
+    }
+    finally {
+        # Delete the link, never what it points at: Directory.Delete without recursion removes the
+        # reparse point and cannot walk into its target.
+        if (Test-Path -LiteralPath $link) { try { [System.IO.Directory]::Delete($link, $false) } catch { } }
+        Remove-Item -LiteralPath $base -Recurse -Force -EA SilentlyContinue
+    }
+}
+
+Run-Test 'install: only the root release manifest is exempt from the coverage check' {
+    # C06: the exclusion was by file name, so a nested release-manifest.json was skipped as well.
+    $installer = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Install-ToptPackage.ps1') -Raw
+    Assert-Match '\$file\.FullName-ne\$manifestPath' $installer 'the exemption has to name the root manifest path'
+    Assert-False ($installer -match "Name-ne'release-manifest") 'a name-only exemption is exactly what was reported'
+}
+
+Run-Test 'databricks: the wizard persists the model it was asked to set' {
+    # C07: the connection was saved, but the model choice only lived in the in-memory config, so it
+    # was gone after a restart.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\Databricks.ps1') -Raw
+    Assert-Match 'Save-OcUserConfig -Patch @\{ model = \$config\.model \}' $source 'the chosen model has to be written to the user config'
+}
+
 Run-Test 'search: only the vendor being called contributes its key' {
     # B20: the fallback walked BRAVE_API_KEY and then BING_API_KEY whatever the backend, so a Brave
     # key was sent to Bing (and the Bing call failed) when both were set.

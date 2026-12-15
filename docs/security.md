@@ -43,6 +43,10 @@
 - `bash` 工具的取消/超时只保证结束**这个 runspace 的管道**：它启动的原生子进程（例如 `git`、`npm`）没有被跟踪，卡死的那个可能活过调用。对不可信命令请配合 `-ReadOnly` / 权限 `deny`
 - Web 端**不做**同机进程鉴权（没有启动令牌 / Bearer）：按你的选择保留现状，来源校验只防跨站页面与 DNS rebinding，挡不住同一台机器上其他本地进程伪造 `Host: 127.0.0.1:<port>` 直接调用 API。需要更强的隔离时，用独立 Windows 账户或防火墙限制本机回环访问
 - 项目里的 `AGENTS.md` / `instructions` 仍然会被加载（这是提示词注入面），只信任你读过的仓库
+- 自定义命令（`.opencode/commands/*.md`）与 skills 走同一套规则：每个命令根目录先过 `Test-OcContextRoot` 鉴权（解析后越出授权根的目录直接忽略并记日志），每个文件过 `Read-OcContextFile`（敏感文件与越权路径同样跳过）。命令**同名时按根目录顺序覆盖**，而**项目内**的命令目录本身就在上面那条提示词注入面之内——在不可信仓库里启动会加载它的命令模板，请只信任读过的仓库。命令缓存是会话级的，切换工作区会 `Reset-OcCustomCommands` / `Reset-OcSkills` 清掉，不会把上一个工作区的命令带过来
+- 浏览器端加固：所有响应（静态资源、JSON、SSE、503）都带 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`object-src 'none'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。UI 无 CDN / 内联脚本 / 第三方字体，所以收紧 CSP 不影响功能；模型输出里的 Markdown 图片仍按你选择照常加载（`img-src` 放行 `https:` 与 `data:`），只在每张图上加 `referrerpolicy="no-referrer"`，不回传 referrer
+- 安装目录的链接解析：`install.ps1` 的目标保护不再只比较字符串，而是先**沿路径解析 Junction / 符号链接**（`Get-RealDirectoryPath`），再拿解析后的真实路径去比对盘根、用户目录与仓库自身。一个名字看着无害、实际指向受保护目录的联接点会被拒绝；链接读不到或嵌套过深按不安全处理
+- 在线安装（`irm ... | iex`）的信任模型：`install-online.ps1` 本身来自当前分支的 `raw.githubusercontent.com`，它只是**解析并锁定提交 SHA**再下载对应归档（归档内容不可能在下载过程中被换成别的提交），但 TLS 不等于「固定版本 + 发行签名」。用于企业受控部署时请优先用**离线包**（`tools/Install-ToptPackage.ps1`：外部可信 SHA256、可选 `-RequiredSigner` 签名校验、资源上限、仅 HTTPS 且逐跳不允许降级），并从一个你独立信任的来源获取 bootstrap 本身
 
 ---
 

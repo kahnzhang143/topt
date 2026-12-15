@@ -27,6 +27,19 @@ function Set-OcPermissionOptions {
     $script:PermissionOptions.NonInteractive = [bool]$Options.NonInteractive
 }
 
+function Select-OcMoreRestrictive {
+    # Between two rules that match equally specifically, the more restrictive one decides. Which of two
+    # equal-length patterns a hashtable yields first is an implementation detail, so without this the
+    # outcome of an overlapping allow/deny pair depended on iteration order (C01). Deny wins, which is
+    # the same precedence the rest of the permission layer documents.
+    param([string]$Current, [string]$Candidate)
+
+    if ([string]::IsNullOrEmpty($Candidate)) { return $Current }
+    if ([string]::IsNullOrEmpty($Current)) { return $Candidate }
+    if ($Candidate -eq 'deny' -and $Current -ne 'deny') { return $Candidate }
+    return $Current
+}
+
 function Resolve-OcRuleDecision {
     param($Rules, [string]$Resource)
 
@@ -51,6 +64,9 @@ function Resolve-OcRuleDecision {
                     $bestLength = [int]$pattern.Length
                     $bestValue = ([string]$value).ToLowerInvariant()
                 }
+                elseif ([int]$pattern.Length -eq $bestLength) {
+                    $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$value).ToLowerInvariant()
+                }
             }
         }
         return $bestValue
@@ -69,6 +85,9 @@ function Resolve-OcRuleDecision {
                     if ([int]$rule.pattern.Length -gt $bestLength) {
                         $bestLength = [int]$rule.pattern.Length
                         $bestValue = ([string]$rule.action).ToLowerInvariant()
+                    }
+                    elseif ([int]$rule.pattern.Length -eq $bestLength) {
+                        $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$rule.action).ToLowerInvariant()
                     }
                 }
             }

@@ -478,16 +478,26 @@ Alternatively set DATABRICKS_HOST and DATABRICKS_TOKEN and skip /connect.
         $pick = Read-Host "Set model now? Enter number or id, or press Enter to skip"
         if ($pick) {
             $pick = $pick -replace '^databricks/', ''
+            $chosen = $null
             if ($pick -match '^\d+$') {
                 $index = [int]$pick - 1
-                if ($index -ge 0 -and $index -lt $models.Count) {
-                    $config.model = "databricks/$($models[$index].id)"
-                    Write-OcSuccess "Model set to $($config.model)"
-                }
+                if ($index -ge 0 -and $index -lt $models.Count) { $chosen = [string]$models[$index].id }
             }
             elseif ($db.models.ContainsKey($pick)) {
-                $config.model = "databricks/$pick"
-                Write-OcSuccess "Model set to $($config.model)"
+                $chosen = $pick
+            }
+            if ($chosen) {
+                $config.model = "databricks/$chosen"
+                # The pick has to be persisted, not only set on the in-memory config: the connection
+                # above was just saved, and a model that lived only in this session was lost on the
+                # next start, which is the opposite of what the wizard promises (C07).
+                try {
+                    [void](Save-OcUserConfig -Patch @{ model = $config.model })
+                    Write-OcSuccess "Model set to $($config.model)"
+                }
+                catch {
+                    Write-OcColorLine -Text ("Model set to $($config.model) for this session, but saving it failed: " + $_.Exception.Message) -Color 'muted'
+                }
             }
         }
     }

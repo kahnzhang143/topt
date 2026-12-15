@@ -153,7 +153,7 @@ try{
             if($sig.Status-ne'Valid' -or $sig.SignerCertificate.Thumbprint-ne$RequiredSigner){throw 'Release signature/trust mismatch.'}
         }
     }
-    foreach($file in @(Get-ChildItem -LiteralPath $extract -Recurse -File)){if($file.Name-ne'release-manifest.json' -and -not $approved.ContainsKey($file.FullName)){throw 'Archive contains files not covered by the manifest.'}}
+    foreach($file in @(Get-ChildItem -LiteralPath $extract -Recurse -File)){if($file.FullName-ne$manifestPath -and -not $approved.ContainsKey($file.FullName)){throw 'Archive contains files not covered by the manifest.'}}
     # Validate the preset against the packaged code *now*, while nothing on this machine has
     # changed: a bad preset must not be discovered after the runtime is already published.
     $presetClean=$null
