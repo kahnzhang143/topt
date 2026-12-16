@@ -828,7 +828,6 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
             '$liveBase = Get-OcHeap',
             '$count = 0',
             '$readerBest = [long]::MaxValue',
-            '$controlWorst = [long]::MinValue',
             'for ($round = 1; $round -le 3; $round++) {',
             '    $before = Get-OcHeap',
             '    $count = Get-OcFileLineCount -Path $Huge',
@@ -837,6 +836,14 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
             '    # garbage, and how much of it is still pending when it is read depends on this machine''s',
             '    # ephemeral budget (2.9 MB here, 14.5 MB on a CI runner).',
             '    if ($reader -lt $readerBest) { $readerBest = $reader }',
+            '}',
+            '# The live figure is read here, before the control below ever allocates anything on the large',
+            '# object heap: up to this point this process has only ever moved kilobytes, so the reading is',
+            '# about the objects that are actually reachable - and the large-object segments the control',
+            '# churns do not sit in it on one engine and do on another.',
+            '$live = Get-OcHeap',
+            '$controlWorst = [long]::MinValue',
+            'for ($round = 1; $round -le 3; $round++) {',
             '    # The control is the same file counted the way the defect did it. Its reading is taken as the',
             '    # *worst* of three, because the string it builds can itself be collected again before the',
             '    # heap is read.',
@@ -845,7 +852,6 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
             '    $control = [GC]::GetTotalMemory($false) - $before',
             '    if ($control -gt $controlWorst) { $controlWorst = $control }',
             '}',
-            '$live = Get-OcHeap',
             'Write-Output (''COUNT='' + $count + '';HEAP='' + $readerBest + '';CONTROLHEAP='' + $controlWorst + '';LIVE='' + ($live - $liveBase))'
         )
         $engine = 'powershell'
@@ -861,11 +867,11 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
         $controlDelta = [long]$controlMatch.Groups['value'].Value
         $liveDelta = [long]$liveMatch.Groups['value'].Value
         Assert-True ($liveDelta -lt 8MB) ('the block has to be released, the live heap grew ' + [Math]::Round($liveDelta / 1MB, 2) + ' MB')
-        # Measured on a 12-core machine: reader 0.3-3.4 MB against the control's 80-171 MB. The figure
-        # that is machine-dependent is the reader's own pending garbage (14.5 MB on the CI runner) and
-        # the control can lose its own figure to a collection, which is exactly why both are sampled
-        # three times - cheapest for the reader, worst for the control.
-        Assert-True (($controlDelta - $heapDelta) -gt 20MB) ('the reader must cost far less than holding the whole file: reader ' + [Math]::Round($heapDelta / 1MB, 2) + ' MB, ReadAllLines ' + [Math]::Round($controlDelta / 1MB, 2) + ' MB')
+        # Measured on a 12-core machine: reader 0.3-3.4 MB against the control's 80-171 MB, live growth
+        # 0.00-0.06 MB. The reader's own figure is the machine-dependent one (its pending garbage, 14.5 MB
+        # on the CI runner) and the control can lose its own figure to a collection, which is exactly why
+        # both are sampled three times - cheapest for the reader, worst for the control.
+        Assert-True (($controlDelta - $heapDelta) -gt 20MB) ('the reader must cost far less than holding the whole file: reader ' + [Math]::Round($heapDelta / 1MB, 2) + ' MB, ReadAllLines ' + [Math]::Round($controlDelta / 1MB, 2) + ' MB, live ' + [Math]::Round($liveDelta / 1MB, 2) + ' MB')
     }
     finally {
         Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue
