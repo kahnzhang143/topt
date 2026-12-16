@@ -25,7 +25,6 @@
 | 会话 | 自动保存、`-Continue`、`/sessions`、`/undo` 文件快照、`/undo all`、`/compact` 结构化压缩 |
 | 工作流 | `/diff` 改动汇总、`/review` 评审子代理、`/commit` 生成 message 并提交 |
 | 扩展 | MCP stdio + Streamable HTTP、PowerShell 插件、SKILL.md、项目/全局记忆 |
-
 | 界面语言 | `/language en\|zh` 切换中英文，系统提示词保持英文 |
 | 体验 | 流式 Markdown、代码高亮、彩色 diff、PSReadLine 历史与补全、`@file`、`!cmd`、只读工具并行 |
 
@@ -101,5 +100,3 @@ topt -Web -WebPort 8080   # 换端口
 - 不支持 opencode 的 npm 插件包与 `package` 运行时
 - `providers.<id>.package` 仅用于推断协议类型
 - 仅实现 opencode.json 的一个实用子集，未知字段会被忽略
-
-
