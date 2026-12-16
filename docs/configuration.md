@@ -105,6 +105,67 @@ databricks auth token --profile DEFAULT --output json
 - 请求发往 `POST {host}/serving-endpoints/chat/completions`
 - 没有 CLI 时可用 `DATABRICKS_HOST` + `DATABRICKS_TOKEN`
 
+## 交互式 Provider 向导
+
+直接运行 `/connect`（不带参数）会打开编号式向导：
+
+```text
+Providers
+  [1] anthropic     needs key  https://api.anthropic.com
+  [2] databricks    OAuth      https://your-workspace.cloud.databricks.com
+  [3] deepseek      ready      https://api.deepseek.com/v1
+  ...
+  [n] New custom provider
+Select provider number/id:
+```
+
+流程：
+
+1. 选择内置 provider，或输入 `n` 新建自定义 provider。
+2. 内置 provider：可以修改 baseURL（代理/网关），输入 API key；如果环境变量里已经有 key，留空即沿用。
+3. 自定义 provider：输入 id、显示名、协议（OpenAI-compatible / Anthropic）、baseURL、模型 id、上下文窗口、输出上限、是否支持 tool calling。
+4. 密钥存储方式：
+   - `[1]` 加密写入用户配置（Windows DPAPI，默认）
+   - `[2]` 仅当前会话
+   - `[3]` 不存储，显示对应的环境变量名
+   - `[4]` 明文写入用户配置（仅用于需要跨机器同步的场景）
+5. OpenAI-compatible provider 会自动请求 `/models` 发现模型；失败会警告，但保留手工输入的模型。
+6. 从编号列表选择默认模型；如果 provider 已保存，模型也会写入用户配置。
+7. 可以选择用一条最小请求测试连接（token 消耗极小）。
+8. `/connect deepseek` 可以跳过菜单直接配置指定 provider；`/connect databricks` 进入 OAuth 流程。
+
+只切换模型时仍然可以直接用 `/model`；如果首次启动没有任何可用 provider，会询问是否直接进入向导。
+
+### 第一次使用一个 provider
+
+```powershell
+# 1) 直接用环境变量
+$env:DEEPSEEK_API_KEY = "sk-..."
+.\True_Opencode_Powershell_Terminal.ps1
+
+# 2) 或者复制示例配置再改
+Copy-Item .\opencode.example.json .\opencode.json
+notepad .\opencode.json
+```
+
+启动后：
+
+```text
+/connect deepseek      # 配置 key（交互式向导）
+/models                # 列出可用模型
+/model deepseek/deepseek-chat
+/status
+```
+
+## 非交互运行
+
+```powershell
+.\True_Opencode_Powershell_Terminal.ps1 -Run "找出所有未使用的函数并给出清理建议" -Yes
+.\True_Opencode_Powershell_Terminal.ps1 -Run "解释这个项目的入口" -Json
+```
+
+`-Json` 输出 JSONL 事件流（每行一个事件），适合脚本消费；`-Yes` 自动批准权限询问。
+
 ---
 
 [← 返回 README](../README.md)

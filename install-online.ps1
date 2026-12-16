@@ -3,6 +3,10 @@
 #
 #   irm https://raw.githubusercontent.com/kahnzhang143/topt/main/install-online.ps1 | iex
 #
+# Running it again is the update: the install directory carries install.ps1's own marker, so it is
+# accepted as the previous release, staged over and swapped in, and the old copy stays as a backup
+# until it proves unused. The run reports whether the version actually changed.
+#
 # It downloads the current main branch archive from GitHub and runs the real install.ps1 from
 # inside it. install.ps1 cannot be piped on its own: it copies the project files that sit next
 # to it ($PSScriptRoot), and a piped script has none.
@@ -16,6 +20,21 @@ $ErrorActionPreference = 'Stop'
 
 $repo = 'kahnzhang143/topt'
 $ref = 'main'
+
+# Re-running this one-liner IS the update path: the install directory carries the installer's
+# own marker, so install.ps1 treats it as its own previous release, stages the new copy and swaps
+# it in (keeping the old one as a backup until it proves unused). The version that was there is
+# read first so the run can say what actually happened instead of leaving the user guessing
+# whether anything changed.
+$installDir = Join-Path $env:LOCALAPPDATA 'topt'
+$previousVersion = ''
+try {
+    $stampPath = Join-Path $installDir 'src\Core\build-version.txt'
+    if (Test-Path -LiteralPath $stampPath) {
+        $previousVersion = ([string](Get-Content -LiteralPath $stampPath -Raw)).Trim()
+    }
+}
+catch { $previousVersion = '' }
 
 # GitHub refuses TLS 1.0/1.1, and a stock Windows PowerShell 5.1 still negotiates those.
 try {
@@ -89,6 +108,21 @@ try {
 
     & $candidate.Source -NoProfile -ExecutionPolicy Bypass -File $installer
     if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw ('The installer exited with code ' + $LASTEXITCODE + '.') }
+
+    # Say whether this run changed anything, so "already up to date" is distinguishable from a
+    # real update. An install with no stamp is an older release or a first install.
+    if ($sha.Length -ge 7) {
+        $fresh = $sha.Substring(0, 7)
+        if ($previousVersion -and $previousVersion -eq $fresh) {
+            Write-Host ('== Already at ' + $fresh + '; the existing install was refreshed in place.') -ForegroundColor Green
+        }
+        elseif ($previousVersion) {
+            Write-Host ('== Updated ' + $previousVersion + ' -> ' + $fresh) -ForegroundColor Green
+        }
+        else {
+            Write-Host ('== Installed ' + $fresh) -ForegroundColor Green
+        }
+    }
 }
 finally {
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue

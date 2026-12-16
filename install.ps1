@@ -9,6 +9,11 @@
     in a new terminal. Runtime data (config, sessions, memory) stays in
     %USERPROFILE%\.topt and is never touched by this script.
 
+    Running it again over its own previous install (one that carries the
+    install marker) is the upgrade path: the new copy is staged, verified and
+    swapped in, and the old one is kept as a backup until it proves unused.
+    The published install is never edited in place.
+
 .PARAMETER NoAddToPath
     Do not touch the user PATH. The launcher still works through its full
     path; this is what unattended automation should pass.
