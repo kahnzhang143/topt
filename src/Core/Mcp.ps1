@@ -35,7 +35,8 @@ function Get-OcMcpDiagnostics {
 
     try {
         $stderrText = ''
-        if ($Server.StdErrState) { $stderrText = [string]$Server.StdErrState.Text }
+        # The drain keeps its bounded tail in its own sink (see Start-OcBoundedDrain).
+        if ($Server.StdErrDrain) { $stderrText = Get-OcBoundedDrainText -Drain $Server.StdErrDrain }
         if ($stderrText) {
             $oneLine = ($stderrText -replace '\s+', ' ').Trim()
             if ($oneLine.Length -gt 400) { $oneLine = $oneLine.Substring(0, 400) + '...' }
@@ -572,71 +573,24 @@ function Start-OcMcpServer {
         NextId    = 1
         Timeout   = (Get-OcMcpTimeout -Config $Config)
         Tools     = @()
-        # Recorded at launch: cleanup uses it to recognize this server's own descendants even after
-        # the wrapper process is gone (see Get-OcMcpDescendantProcesses).
-        StartedAt = (Get-Date)
     }
 
     # Keep draining stderr, but bounded. A redirected but unread pipe fills up (4 KB) and
     # then blocks the server, which hangs the first request; ReadToEndAsync kept the whole
-    # stderr in memory, so a chatty server grew without bound. A small runspace drains it
-    # into a capped buffer (the last ~8 KB is what diagnostics needs).
-    try {
-        $stdErrState = [hashtable]::Synchronized(@{ Text = '' })
-        $server.StdErrState = $stdErrState
-        $drain = [powershell]::Create()
-        [void]$drain.AddScript({
-            param($Reader, $Sink, $MaxLineChars)
-            # Bounded chunk reads. ReadLine builds a line of any length before the caller can
-            # truncate it, so the 8 KB buffer below did not constrain the read itself: a server
-            # that never sent a newline grew the string to the size of that line first. The
-            # pipe still has to be drained (a full redirected pipe blocks the server), so an
-            # over-long line is discarded as it arrives instead of accumulated.
-            $buffer = [char[]]::new(4096)
-            $line = New-Object System.Text.StringBuilder
-            $overlong = $false
-            while ($true) {
-                $count = 0
-                try { $count = $Reader.Read($buffer, 0, $buffer.Length) } catch { break }
-                if ($count -le 0) { break }
-                for ($index = 0; $index -lt $count; $index++) {
-                    $character = $buffer[$index]
-                    if ($character -eq "`n") {
-                        $text = $line.ToString()
-                        [void]$line.Clear()
-                        if ($text.EndsWith("`r")) { $text = $text.Substring(0, $text.Length - 1) }
-                        if ($overlong) { $text += ' ...[line truncated]'; $overlong = $false }
-                        $all = [string]$Sink.Text + $text + "`n"
-                        if ($all.Length -gt 8192) { $all = $all.Substring($all.Length - 8192) }
-                        $Sink.Text = $all
-                    }
-                    elseif ($line.Length -ge $MaxLineChars) {
-                        $overlong = $true
-                    }
-                    else {
-                        [void]$line.Append($character)
-                    }
-                }
-            }
-        }).AddArgument($process.StandardError).AddArgument($stdErrState).AddArgument(8192)
-        $server.StdErrDrain = $drain
-        $server.StdErrHandle = $drain.BeginInvoke()
-    }
-    catch {
+    # stderr in memory, so a chatty server grew without bound. The shared bounded drain keeps
+    # only the last ~8 KB (what diagnostics needs) and is closed with a deadline.
+    $server.StdErrDrain = Start-OcBoundedDrain -Reader $process.StandardError -MaxChars 8192 -MaxLineChars 8192
+    if (-not $server.StdErrDrain.Started) {
         # Without a drain a chatty server fills the 4 KB stderr pipe and blocks forever, so the
-        # first request would time out with no explanation. Say why instead, and do not leave the
-        # half-built runspace or the process behind. The process is stopped first for the same
-        # reason as in the handshake failure below: disposing a drain that is already blocked reading
+        # first request would time out with no explanation. Say why instead, and do not leave
+        # the half-built runspace or the process behind. The process is stopped first for the same
+        # reason as in the handshake failure below: closing a drain that is already blocked reading
         # stderr would wait for that read to return. The drain this block created is disposed even
         # when it never made it onto the server object (R07).
         try { Stop-OcMcpProcessTree -Server $server } catch { }
         Close-OcMcpDrain -Server $server
-        try { if ($drain) { if ($server.StdErrHandle) { [void]$drain.EndInvoke($server.StdErrHandle) } } } catch { }
-        try { if ($drain) { $drain.Dispose() } } catch { }
-        $server.StdErrDrain = $null
-        $server.StdErrHandle = $null
         try { $process.Dispose() } catch { }
-        throw "MCP server '$Name' started but its stderr could not be drained: $($_.Exception.Message)"
+        throw "MCP server '$Name' started but its stderr could not be drained."
     }
 
     try {
@@ -731,56 +685,30 @@ function Invoke-OcMcpTool {
     return ($prefix + ($parts -join "`n"))
 }
 
-function Get-OcMcpDescendantProcesses {
-    # Descendants of a root pid that may already be gone. Windows keeps ParentProcessId pointing at the
-    # (now dead) root, so a child can still be found after the wrapper exited - which matters because
-    # the configured command is usually a wrapper and the real server is its child: with the root gone,
-    # a cleanup that only stopped "the process" left that server holding the stderr pipe (R07). Only
-    # processes created at or after the recorded start time are taken, so a recycled pid cannot pull
-    # in something unrelated.
-    param([int]$RootId, $StartedAt = $null)
 
-    $result = @()
-    if ($RootId -le 0) { return $result }
+
+function Get-OcMcpDescendantProcesses {
+    # Queries the candidates and then applies the ownership rule above. Windows keeps ParentProcessId
+    # pointing at the (now dead) root, so a child can still be found after the wrapper exited, and a
+    # recycled pid is excluded by Select-OcOwnedProcesses.
+    param([int]$RootId, $WindowStart = $null, $WindowEnd = $null)
+
+    if ($RootId -le 0) { return @() }
+    if (-not $WindowStart -or -not $WindowEnd) { return @() }
     try {
         $children = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $RootId) -ErrorAction SilentlyContinue)
     }
-    catch { return $result }
-
-    $start = $null
-    try { if ($StartedAt) { $start = [datetime]$StartedAt } } catch { $start = $null }
-
-    foreach ($child in $children) {
-        if (-not $child -or -not $child.ProcessId) { continue }
-        if ($start) {
-            # CIM hands back a DateTime on PS 7 and a DMTF string on 5.1; a value that cannot be read
-            # is not filtered on, since dropping the child would be the leak this fixes.
-            $created = $null
-            try {
-                $rawCreated = $child.CreationDate
-                if ($rawCreated -is [datetime]) { $created = $rawCreated }
-                elseif ($rawCreated) {
-                    try { $created = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$rawCreated) }
-                    catch { try { $created = [datetime]$rawCreated } catch { $created = $null } }
-                }
-            }
-            catch { $created = $null }
-            if ($created) {
-                try { $created = $created.ToLocalTime() } catch { }
-                if ($created -lt ($start.AddSeconds(-5))) { continue }
-            }
-        }
-        $name = ''
-        try { $name = [System.IO.Path]::GetFileNameWithoutExtension([string]$child.Name) } catch { $name = '' }
-        $result += @{ id = [int]$child.ProcessId; name = $name }
-    }
-    return $result
+    catch { return @() }
+    return (Select-OcOwnedProcesses -Children $children -WindowStart $WindowStart -WindowEnd $WindowEnd)
 }
+
 
 function Stop-OcMcpProcessTree {
     # Stops the server process and its descendants. The root is validated before its children are
     # touched, and when the root has already exited its recorded descendants are stopped instead of
-    # returning early - otherwise a wrapper that died first would leak the real server.
+    # returning early - otherwise a wrapper that died first would leak the real server. Descendants are
+    # only taken when their creation time falls inside the root's own lifetime, so a recycled pid
+    # cannot make an unrelated process tree look like this server's (T07).
     param($Server)
 
     if ($null -eq $Server -or $null -eq $Server.Process) { return }
@@ -799,22 +727,31 @@ function Stop-OcMcpProcessTree {
         return
     }
 
-    foreach ($child in @(Get-OcMcpDescendantProcesses -RootId $rootId -StartedAt $Server.StartedAt)) {
+    # The window has to be read while the object is still usable, and it is the *whole* interval the
+    # root existed: a child created before the root started, or after it had already exited, belongs to
+    # whatever holds the pid now.
+    $lifetime = Get-OcProcessLifetime -Process $process
+    $windowStart = $lifetime.Start
+    $windowEnd = $lifetime.End
+    if (-not $windowStart -or -not $windowEnd) {
+        Write-OcLog -Level 'WARN' -Message ("MCP '" + [string]$Server.Name + "': its process identity could not be read after exit, so any descendants were left running rather than risk stopping an unrelated process.")
+        return
+    }
+
+    foreach ($child in @(Get-OcMcpDescendantProcesses -RootId $rootId -WindowStart $windowStart -WindowEnd $windowEnd)) {
         Stop-OcProcessTree -ProcessId ([int]$child.id) -ExpectedName ([string]$child.name)
     }
 }
 
 function Close-OcMcpDrain {
-    # Disposes the stderr drain and its async handle. Callers stop the process first: this waits on a
-    # read that cannot return while the server is still alive.
+    # Disposes the stderr drain within a deadline. Callers stop the process first; if the read is
+    # still blocked after that (the tree could not be stopped, or another child inherited the pipe),
+    # the drain pipeline is stopped rather than waited on forever (T08).
     param($Server)
 
     if ($null -eq $Server -or -not $Server.StdErrDrain) { return }
-    $drain = $Server.StdErrDrain
-    try { if ($Server.StdErrHandle) { [void]$drain.EndInvoke($Server.StdErrHandle) } } catch { }
-    try { $drain.Dispose() } catch { }
+    Close-OcBoundedDrain -Drain $Server.StdErrDrain -WaitMs 2000
     $Server.StdErrDrain = $null
-    $Server.StdErrHandle = $null
 }
 
 function Stop-OcMcpServer {

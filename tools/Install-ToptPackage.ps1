@@ -63,8 +63,10 @@ function Receive-OcPackageDownload {
         $request = [Net.HttpWebRequest]::Create($target)
         $request.Method = 'GET'
         $request.AllowAutoRedirect = $false
-        # Never longer than what is left of the budget.
-        $hopTimeoutMs = [Math]::Max(1000, [Math]::Min($remainingMs, $TimeoutSec * 1000))
+        # Never longer than what is left of the budget, and no floor above it: a 1000 ms floor meant
+        # the last hop could take up to a second past the deadline (P03). The floor is 1 ms so the
+        # budget itself is what ends the transfer.
+        $hopTimeoutMs = [Math]::Max(1, [Math]::Min($remainingMs, $TimeoutSec * 1000))
         $request.Timeout = $hopTimeoutMs
         $request.ReadWriteTimeout = $hopTimeoutMs
         $location = $null

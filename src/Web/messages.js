@@ -183,6 +183,25 @@ export function diffSplitHtml(lines) {
   return parts.join("");
 }
 
+// Which pending card a tool_result finishes. A pure function of the pending ids and names, so the rule
+// can be tested without a DOM, and exported for exactly that. An explicit id that matches nothing
+// returns -1 instead of falling through to a different card (R12): a duplicate or a late event for one
+// tool would otherwise close another, and every later event would be matched to the wrong card. The
+// name/FIFO fallback only applies when the protocol sent no id at all.
+export function pendingMatchIndex(entries, id, name) {
+  const list = entries || [];
+  if (id) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === id) { return i; }
+    }
+    return -1;
+  }
+  for (let i = 0; i < list.length; i++) {
+    if (!name || (list[i] && list[i].name === name)) { return i; }
+  }
+  return list.length ? 0 : -1;
+}
+
 export function createTranscript(options) {
   const container = options.container;
   const onRetry = options.onRetry || function () {};
@@ -638,24 +657,17 @@ export function createTranscript(options) {
     });
   }
 
+  // Which pending card a tool_result finishes (see pendingMatchIndex above, the pure rule).
+
   function takePending(id, name) {
     const turn = current;
     if (!turn) { return null; }
-    if (id) {
-      for (let i = 0; i < turn.pending.length; i++) {
-        if (turn.pending[i].el.getAttribute("data-id") === id) { return turn.pending.splice(i, 1)[0]; }
-      }
-      // An explicit id that matches nothing is not a licence to consume a different card. Falling
-      // through to a name or FIFO match would complete somebody else's running card - a duplicate or
-      // late event for one tool would close another, and the queue would drift for every later event
-      // (R12).
-      return null;
-    }
-    // Only the legacy protocol, which sends no id at all, falls back to a name or the oldest card.
-    for (let i = 0; i < turn.pending.length; i++) {
-      if (!name || turn.pending[i].name === name) { return turn.pending.splice(i, 1)[0]; }
-    }
-    return turn.pending.length ? turn.pending.shift() : null;
+    const entries = turn.pending.map(function (card) { return { id: card.el.getAttribute("data-id"), name: card.name }; });
+    const at = pendingMatchIndex(entries, id, name);
+    // An id that matches nothing must not consume a different card: a duplicate or late event for one
+    // tool would otherwise close another, and every later event would be off by one (R12).
+    if (at < 0) { return null; }
+    return turn.pending.splice(at, 1)[0];
   }
 
   function finishTool(spec) {

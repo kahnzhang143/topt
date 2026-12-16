@@ -485,11 +485,50 @@ Run-Test 'install: a junction cannot stand in for a protected install directory'
     }
 }
 
-Run-Test 'util: the in-process file lock is the same object for the same path' {
-    # R17: the store and per-key monitor were created with check-then-act, so two threads racing the
-    # first access could each create one and end up holding different monitors - which is exactly the
-    # no-mutex fallback's job to prevent. The creation is serialized now.
-    $key = [System.IO.Path]::GetFullPath((Join-Path $env:OPENCODE_PS_HOME 'lock-probe.json')).ToLowerInvariant()
+Run-Test 'util: a cold-start race on the file lock still yields one lock' {
+    # R17/T01: the store and its per-key monitor were created with check-then-act inside a gate that
+    # had the same hole, so two threads reaching the first call together could each create one and end
+    # up holding *different* locks - exactly the no-mutex fallback this exists for. Sequential calls
+    # (the previous version of this test) cannot see that. Six runspaces are released by one barrier
+    # and then have to exclude each other, which only holds if they all got the same lock; that is
+    # observable across runspaces without comparing objects between them.
+    $key = [System.IO.Path]::GetFullPath((Join-Path $env:OPENCODE_PS_HOME 'cold-lock-probe.json')).ToLowerInvariant()
+    $workers = 6
+    $sync = [hashtable]::Synchronized(@{ holders = 0; max = 0; operations = 0; errors = @() })
+    $barrier = New-Object System.Threading.Barrier -ArgumentList $workers
+    $runspaces = @()
+    for ($index = 0; $index -lt $workers; $index++) {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param($ModuleRoot, $Key, $Barrier, $Sync)
+            Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -WarningAction SilentlyContinue
+            # Every worker reaches the first call for this key at the same moment: the creation race
+            # is the thing under test, so the reads must not be serialized by the import.
+            [void]$Barrier.SignalAndWait(30000)
+            $monitor = Get-OcFileLockMonitor -Key $Key
+            for ($round = 0; $round -lt 12; $round++) {
+                [System.Threading.Monitor]::Enter($monitor)
+                try {
+                    $Sync.holders = [int]$Sync.holders + 1
+                    if ([int]$Sync.holders -gt [int]$Sync.max) { $Sync.max = [int]$Sync.holders }
+                    if ([int]$Sync.holders -ne 1) { $Sync.errors = @($Sync.errors) + 'two holders at once' }
+                    $Sync.operations = [int]$Sync.operations + 1
+                    Start-Sleep -Milliseconds 4
+                    $Sync.holders = [int]$Sync.holders - 1
+                }
+                finally { [System.Threading.Monitor]::Exit($monitor) }
+            }
+        }).AddArgument($script:ModuleRoot).AddArgument($key).AddArgument($barrier).AddArgument($sync)
+        $runspaces += @{ ps = $ps; handle = $ps.BeginInvoke() }
+    }
+    foreach ($r in $runspaces) {
+        try { [void]$r.ps.EndInvoke($r.handle) } catch { $sync.errors = @($sync.errors) + ('worker failed: ' + $_.Exception.Message) }
+        $r.ps.Dispose()
+    }
+    Assert-Equal 0 @($sync.errors).Count ('the lock has to exclude across runspaces: ' + (@($sync.errors) -join '; '))
+    Assert-Equal 1 ([int]$sync.max) 'at most one holder at a time'
+    Assert-Equal ($workers * 12) ([int]$sync.operations) 'every critical section ran'
+
     $first = Get-OcFileLockMonitor -Key $key
     $second = Get-OcFileLockMonitor -Key $key
     Assert-True ([object]::ReferenceEquals($first, $second)) 'the same key has to yield the same monitor object'
@@ -554,8 +593,14 @@ Run-Test 'web: streams have their own ceiling so they cannot starve the control 
     Assert-Match '\[int\]\$state\.SseCount -ge \$sseMax' $source 'streams need their own ceiling'
     Assert-Match '\$state\.SseCount = \[int\]\$state\.SseCount \+ 1' $source 'the slot has to be reserved at admission'
     Assert-Match 'too many open streams' $source 'the refusal has to say what is wrong'
-    # The slot is released when the stream ends and when the worker could not start.
-    Assert-True (@([regex]::Matches($source, '\.SseCount = \[Math\]::Max\(0, \[int\]\$[Ss]tate\.SseCount - 1\)')).Count -ge 2) 'both release paths have to exist'
+    # The slot is owned by the lease and released in exactly one guarded place: a counter that gives the
+    # slot back twice underflows (masked by Math.Max) and then advertises room that does not exist
+    # (T02/T03). The refusal, the failed initialisation, the registration failure and the normal
+    # disconnect all reach that single release.
+    Assert-Equal 1 (@([regex]::Matches($source, '\.SseCount = \[Math\]::Max\(0, \[int\]\$state\.SseCount - 1\)')).Count) 'the decrement lives in one guarded release'
+    Assert-Match 'if \(\$Lease\.Released\) \{ return \}' $source 'releasing has to be idempotent'
+    Assert-Match '\$state\.SseCount = \[int\]\$state\.SseCount \+ 1' $source 'the slot has to be reserved at admission'
+    Assert-Equal 3 (@([regex]::Matches($source, 'Release-OcWebStreamLease -Lease \$[A-Za-z]+')).Count) 'the worker, the listener and the reclaim sweep each release'
     Assert-Match 'SseCount       = 0' $source 'the state has to carry the counter'
     # And the general ceiling is unchanged.
     Assert-Match '\$maxWorkers = 32' $source
@@ -566,13 +611,61 @@ Run-Test 'install: the archive is bounded before it is unpacked' {
     # R05: the previous check looked at the downloaded size and then expanded, so a small archive with
     # a high compression ratio could fill the disk before the entry and byte limits were consulted.
     $source = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'install-online.ps1') -Raw
-    $probeAt = $source.IndexOf('[IO.Compression.ZipFile]::OpenRead')
+    $probeAt = $source.IndexOf('Test-OcPackageArchiveBounds -Path')
     $expandAt = $source.IndexOf('Expand-Archive')
     Assert-True ($probeAt -gt 0) 'the metadata probe has to exist'
     Assert-True ($expandAt -gt 0) 'the extraction has to exist'
     Assert-True ($probeAt -lt $expandAt) 'the bounds have to be read from the archive before anything is written'
     Assert-Match 'The archive has more than' $source
     Assert-Match 'expands to more than' $source
+
+    # And the rule really is consulted, not just written down: two fixture archives are built and fed
+    # to the same function the installer calls. The helper-only seam in install-online.ps1 loads the
+    # definitions and stops before the network, so the rule can be driven in CI (R05).
+    $dir = Join-Path $env:OPENCODE_PS_HOME 'archive-bounds'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    try {
+        $child = Join-Path $dir 'archive-bounds-probe.ps1'
+        $installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'install-online.ps1'
+        $lines = @(
+            '$env:OC_ONLINE_HELPERS_ONLY = ''1''',
+            ('. ' + "'" + $installer + "'"),
+            'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+            '$ok = Join-Path $env:OPENCODE_PS_HOME ''archive-ok.zip''',
+            '$many = Join-Path $env:OPENCODE_PS_HOME ''archive-many.zip''',
+            'foreach ($item in @(@{ p = $ok; n = 3 }, @{ p = $many; n = 5001 })) {',
+            '    $zip = [IO.Compression.ZipFile]::Open($item.p, ''Create'')',
+            '    try {',
+            '        for ($i = 0; $i -lt $item.n; $i++) {',
+            '            $entry = $zip.CreateEntry((''f'' + $i + ''.txt''), [IO.Compression.CompressionLevel]::NoCompression)',
+            '            $writer = New-Object System.IO.StreamWriter($entry.Open())',
+            '            try { $writer.Write(([string]::new([char]120, 10))) } finally { $writer.Dispose() }',
+            '        }',
+            '    }',
+            '    finally { $zip.Dispose() }',
+            '}',
+            '$result = Test-OcPackageArchiveBounds -Path $ok',
+            'Write-Output (''OK=entries='' + $result.entries + '';bytes='' + $result.expandedBytes)',
+            'try { [void](Test-OcPackageArchiveBounds -Path $many); Write-Output ''MANY=accepted'' } catch { Write-Output (''MANY='' + $_.Exception.Message) }',
+            'try { [void](Test-OcPackageArchiveBounds -Path $ok -MaxExpandedBytes 20); Write-Output ''WIDE=accepted'' } catch { Write-Output (''WIDE='' + $_.Exception.Message) }',
+            'try { [void](Test-OcPackageArchiveBounds -Path (Join-Path $env:OPENCODE_PS_HOME ''archive-absent.zip'')); Write-Output ''ABSENT=accepted'' } catch { Write-Output (''ABSENT='' + $_.Exception.Message) }'
+        )
+        Set-Content -LiteralPath $child -Value $lines -Encoding ASCII
+        $engine = 'powershell'
+        if ($PSVersionTable.PSEdition -eq 'Core') { $engine = 'pwsh' }
+        $output = @(& $engine -NoProfile -ExecutionPolicy Bypass -File $child 2>&1 | ForEach-Object { [string]$_ })
+        $joined = ($output -join "`n")
+        Assert-Match 'OK=entries=3;bytes=30' $joined 'a small archive has to be accepted with its real sizes'
+        Assert-Match 'MANY=The archive has more than 5000 entries' $joined 'an entry flood has to be refused'
+        Assert-Match 'WIDE=The archive expands to more than' $joined 'a tiny archive that expands beyond the byte budget has to be refused'
+        Assert-Match 'ABSENT=The archive was not found' $joined 'a missing archive has to fail loudly'
+    }
+    finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -EA SilentlyContinue
+        foreach ($name in 'archive-ok.zip', 'archive-many.zip') {
+            Remove-Item -LiteralPath (Join-Path $env:OPENCODE_PS_HOME $name) -Force -EA SilentlyContinue
+        }
+    }
 }
 
 Run-Test 'web and log call sites carry the fixes that need a DOM or a live server' {
@@ -583,17 +676,24 @@ Run-Test 'web and log call sites carry the fixes that need a DOM or a live serve
     Assert-Match 'return postJson\("/api/chat", body\)' $app 'R01: the send chain has to be returned or the composer never learns the send failed'
     Assert-Match 'buildChatBody\(text, images\)' $app 'R09: the posted body has to be the measured one'
 
+    # R12 and R21 are *behavioural* cases in the JS suite now (Q01): pendingMatchIndex against a
+    # synthetic card list, and the permission card driven with a deferred postJson. Asserting them here
+    # as full-file regexes proved nothing - the patterns also matched the previous, still-vulnerable
+    # source.
     $messages = Get-Content -LiteralPath (Join-Path $root 'Web\messages.js') -Raw
-    Assert-Match 'return null;' $messages 'R12: an explicit tool id that matches nothing must not consume another card'
+    Assert-Match 'export function pendingMatchIndex' $messages 'the matching rule has to stay reachable for a test'
 
     $permission = Get-Content -LiteralPath (Join-Path $root 'Web\permission.js') -Raw
-    Assert-Match 'if \(resolved\) \{ return; \}' $permission 'R21: a resolved card must not re-enable its buttons'
+    Assert-Match 'events\.postJson \|\| postJson' $permission 'the network call has to stay injectable for the deferred test'
 
     $api = Get-Content -LiteralPath (Join-Path $root 'Web\api.js') -Raw
     Assert-Match 'finally \{' $api 'R14: the clipboard fallback has to remove its textarea in a finally'
 
     $composer = Get-Content -LiteralPath (Join-Path $root 'Web\composer.js') -Raw
-    Assert-Match 'pendingChars' $composer 'R08: concurrent adds need a reservation'
+    # The reservation and the draft ownership of an in-flight read (R08/T12/T13) are behavioural cases
+    # in the JS suite, driven with a deferred FileReader; 'pendingChars' appearing anywhere in the file
+    # matched a comment and proved nothing.
+    Assert-Match 'export function createComposer' $composer 'the composer has to stay constructible for a test'
     Assert-Match '\+\+fileSeq' $composer 'the file request id has to be a sequence, not a timestamp'
 
     $connect = Get-Content -LiteralPath (Join-Path $root 'UI\Connect.ps1') -Raw
@@ -685,20 +785,63 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
         Remove-Item -LiteralPath $list -Force -EA SilentlyContinue
     }
 
-    # A single enormous line must not be allocated as one string: the count stays correct while the
-    # process keeps a constant amount of memory (R06). The file is 20 million characters with no
-    # terminator at all.
+    # A single enormous line must not be allocated as one string (R06). The file is 20 million
+    # characters with no terminator at all.
+    #
+    # Q03: "net memory after an explicit collection" cannot see a peak allocation - a
+    # ReadAllLines()-style implementation builds one 20M-character string (about 40 MB, on the large
+    # object heap) and drops it again before the collection, so the net figure was small either way.
+    # The measurement below therefore runs in its own process and reads the managed heap *without*
+    # forcing a collection, right after the call: that is where a big temporary string is still
+    # sitting, because the LOH is not collected between calls. The child also reports the live figure
+    # separately, so the two claims stay apart.
     $huge = Join-Path $env:OPENCODE_PS_HOME 'line-count-huge.txt'
     $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]('x' * 20000000))
     $writeStream = [System.IO.File]::Create($huge)
     try { $writeStream.Write($bytes, 0, $bytes.Length) } finally { $writeStream.Dispose() }
+    $small = Join-Path $env:OPENCODE_PS_HOME 'line-count-small.txt'
+    [IO.File]::WriteAllText($small, "one`ntwo`n", (New-Object System.Text.UTF8Encoding($false)))
     try {
-        $before = [GC]::GetTotalMemory($true)
         Assert-Equal 1 ([int](Get-OcFileLineCount -Path $huge)) 'a file with no terminator is one line'
-        $after = [GC]::GetTotalMemory($true)
-        Assert-True (($after - $before) -lt 5MB) ('the count must not allocate the line, grew ' + [Math]::Round(($after - $before) / 1MB, 2) + ' MB')
+        Assert-Equal 2 ([int](Get-OcFileLineCount -Path $small)) 'a small file counts normally in the same run'
+
+        $probeDir = Join-Path $env:OPENCODE_PS_HOME 'line-count-probe'
+        New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+        $probe = Join-Path $probeDir 'measure.ps1'
+        Set-Content -LiteralPath $probe -Encoding ASCII -Value @(
+            'param([string]$ModuleRoot, [string]$Small, [string]$Huge)',
+            'Import-Module (Join-Path $ModuleRoot ''OpenCodePS.psm1'') -WarningAction SilentlyContinue',
+            '[void](Get-OcFileLineCount -Path $Small)',
+            '[GC]::Collect()',
+            '[GC]::WaitForPendingFinalizers()',
+            '[GC]::Collect()',
+            '$before = [GC]::GetTotalMemory($false)',
+            '$count = Get-OcFileLineCount -Path $Huge',
+            '$after = [GC]::GetTotalMemory($false)',
+            '[GC]::Collect()',
+            '$live = [GC]::GetTotalMemory($false)',
+            'Write-Output (''COUNT='' + $count + '';HEAP='' + ($after - $before) + '';LIVE='' + ($live - $before))'
+        )
+        $engine = 'powershell'
+        if ($PSVersionTable.PSEdition -eq 'Core') { $engine = 'pwsh' }
+        $output = @(& $engine -NoProfile -ExecutionPolicy Bypass -File $probe -ModuleRoot $script:ModuleRoot -Small $small -Huge $huge 2>&1 | ForEach-Object { [string]$_ })
+        $joined = ($output -join "`n")
+        Assert-Match 'COUNT=1;' $joined 'the child has to report the same count'
+        $heapMatch = [regex]::Match($joined, 'HEAP=(?<value>-?\d+)')
+        $liveMatch = [regex]::Match($joined, 'LIVE=(?<value>-?\d+)')
+        Assert-True ([bool]$heapMatch.Success) ('the child has to report its heap delta: ' + $joined)
+        $heapDelta = [long]$heapMatch.Groups['value'].Value
+        # Calibrated on both engines: the chunked reader moves 2.9-3.4 MB of managed memory, while
+        # ReadAllLines() in the same harness moves 80 MB (Windows PowerShell) / 174 MB (PowerShell 7).
+        Assert-True ($heapDelta -lt 8MB) ('the count must not allocate the line, the heap grew ' + [Math]::Round($heapDelta / 1MB, 2) + ' MB')
+        Assert-True ([bool]$liveMatch.Success) ('the child has to report its live memory: ' + $joined)
+        $liveDelta = [long]$liveMatch.Groups['value'].Value
+        Assert-True ($liveDelta -lt 5MB) ('the block has to be released, ' + [Math]::Round($liveDelta / 1MB, 2) + ' MB stayed live')
     }
-    finally { Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue }
+    finally {
+        Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue
+        Remove-Item -LiteralPath $small -Force -EA SilentlyContinue
+    }
 }
 
 Run-Test 'workspace: a ~ path is expanded instead of taken literally' {
@@ -5709,7 +5852,7 @@ try {
 
             $sink = ''
             for ($i = 0; $i -lt 40; $i++) {
-                $sink = [string]$script:McpServers['echo'].StdErrState.Text
+                $sink = Get-OcBoundedDrainText -Drain $script:McpServers['echo'].StdErrDrain
                 if ($sink -match 'stderr-after-flood') { break }
                 Start-Sleep -Milliseconds 100
             }
@@ -7286,36 +7429,41 @@ Run-Test 'agent: -Json emits JSONL events' {
     }
 
     Run-Test 'files: the in-process lock is shared by every runspace' {
-        # The fallback (in-process) lock lived in a $script variable, and a module instance is
-        # per runspace, so two runspaces each locked their own copy and did not serialize at
-        # all. It now lives in AppDomain data, which every runspace of the process shares.
+        # The fallback (in-process) lock lived in a $script variable, and a module instance is per
+        # runspace, so two runspaces each locked their own copy and did not serialize at all; moving it
+        # into AppDomain data then left the store's creation itself racing (T01). It is the CLR's intern
+        # table now - one instance per key for the whole process, with no initialisation step of ours to
+        # race over - and the observable claim is that a runspace cannot take the lock this runspace
+        # already holds.
         $project = New-OcTestProject 'file-lock-project'
         [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
         $target = Join-Path $project 'locked.txt'
         Write-OcTextFile -Path $target -Text 'start' -Encoding ([System.Text.UTF8Encoding]::new($false))
-        Invoke-OcFileTransaction -Path $target -Action { Write-OcTextFile -Path $target -Text 'first' -Encoding ([System.Text.UTF8Encoding]::new($false)) } | Out-Null
         $key = ([System.IO.Path]::GetFullPath($target)).ToLowerInvariant()
-        $store = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
-        Assert-True ($null -ne $store) 'the lock store lives in AppDomain data'
-        Assert-True ([bool]$store.ContainsKey($key)) 'the file has a lock entry'
-        $localHash = $store[$key].GetHashCode()
+        $monitor = Get-OcFileLockMonitor -Key $key
+        Assert-True ([object]::ReferenceEquals($monitor, (Get-OcFileLockMonitor -Key $key))) 'the same key has to yield the same lock object here'
 
-        $ps = [powershell]::Create()
-        [void]$ps.AddScript({
-                param($ModuleRoot, $Path, $Key)
-                Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
-                $done = Invoke-OcFileTransaction -Path $Path -Action { 'locked' }
-                $theirStore = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
-                $hash = 0
-                if ($theirStore -and $theirStore.ContainsKey($Key)) { $hash = $theirStore[$Key].GetHashCode() }
-                "$hash|$done"
-            }).AddArgument($script:ModuleRoot).AddArgument($target).AddArgument($key)
-        $output = @()
-        try { $output = @($ps.Invoke()) } finally { $ps.Dispose() }
-        $text = [string]($output | Select-Object -Last 1)
-        $parts = $text -split '\|'
-        Assert-Equal 'locked' ([string]$parts[1]) 'the other runspace ran the action'
-        Assert-Equal $localHash ([int]$parts[0]) 'both runspaces lock the same object'
+        # Hold it, and let another runspace try: with different objects per runspace it would succeed
+        # immediately, with one shared lock it cannot.
+        $sync = [hashtable]::Synchronized(@{ entered = $false; ran = $false })
+        [System.Threading.Monitor]::Enter($monitor)
+        try {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+                    param($ModuleRoot, $Key, $Sync)
+                    Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
+                    $theirLock = Get-OcFileLockMonitor -Key $Key
+                    if ([System.Threading.Monitor]::TryEnter($theirLock, 250)) {
+                        [System.Threading.Monitor]::Exit($theirLock)
+                        $Sync.entered = $true
+                    }
+                    $Sync.ran = $true
+                }).AddArgument($script:ModuleRoot).AddArgument($key).AddArgument($sync)
+            try { [void]$ps.Invoke() } finally { $ps.Dispose() }
+        }
+        finally { [System.Threading.Monitor]::Exit($monitor) }
+        Assert-True ([bool]$sync.ran) 'the other runspace has to have run'
+        Assert-False ([bool]$sync.entered) 'a runspace must not be able to take the lock this runspace holds'
     }
 
     Run-Test 'session: a model switch and a rewind keep a rename made meanwhile' {
@@ -7358,6 +7506,303 @@ Run-Test 'agent: -Json emits JSONL events' {
 }
 finally {
     Stop-OcMockServer -Server $mockServer
+}
+
+# ---------------------------------------------------------------------------
+# Third review: behavioural cases for T01-T14
+# ---------------------------------------------------------------------------
+
+Run-Test 'web: a stream lease is given back exactly once' {
+    # T02/T03: the refusal, the failed initialisation and the normal disconnect all end a request, and a
+    # counter that gives the slot back twice underflows - masked by Math.Max, so the server advertises
+    # fewer live streams than there are and then admits more than its ceiling. The slot is owned by the
+    # lease object instead, which makes releasing idempotent.
+    $state = @{ PendingLock = (New-Object System.Object); SseCount = 3 }
+    $lease = New-OcWebStreamLease -State $state -Stream $true
+    Assert-Equal 3 ([int]$state.SseCount) 'the slot is reserved by the caller, not by the lease'
+    Release-OcWebStreamLease -Lease $lease
+    Assert-Equal 2 ([int]$state.SseCount) 'the first release gives the slot back'
+    Release-OcWebStreamLease -Lease $lease
+    Assert-Equal 2 ([int]$state.SseCount) 'the second release must not give it back again'
+
+    # A request that never held a slot (every other endpoint) must not release one.
+    $plain = New-OcWebStreamLease -State $state -Stream $false
+    Release-OcWebStreamLease -Lease $plain
+    Assert-Equal 2 ([int]$state.SseCount) 'a non-stream request has no slot to release'
+    Release-OcWebStreamLease -Lease $null
+    Assert-Equal 2 ([int]$state.SseCount) 'a missing lease is not a release'
+
+    $state.SseCount = 0
+    $last = New-OcWebStreamLease -State $state -Stream $true
+    Release-OcWebStreamLease -Lease $last
+    Release-OcWebStreamLease -Lease $last
+    Assert-Equal 0 ([int]$state.SseCount) 'the count must not underflow'
+
+    # Two threads releasing the same lease at once: the flag is read and written under the state lock,
+    # so exactly one of them may decrement.
+    $state.SseCount = 4
+    $shared = New-OcWebStreamLease -State $state -Stream $true
+    $gate = New-Object System.Threading.Barrier -ArgumentList 3
+    $worker = {
+        param($ModuleRoot, $Lease, $Gate)
+        Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -WarningAction SilentlyContinue
+        [void]$Gate.SignalAndWait(30000)
+        Release-OcWebStreamLease -Lease $Lease
+    }
+    $workers = @()
+    for ($index = 0; $index -lt 2; $index++) {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript($worker).AddArgument($script:ModuleRoot).AddArgument($shared).AddArgument($gate)
+        $workers += @{ ps = $ps; handle = $ps.BeginInvoke() }
+    }
+    [void]$gate.SignalAndWait(30000)
+    foreach ($w in $workers) { try { [void]$w.ps.EndInvoke($w.handle) } catch { }; $w.ps.Dispose() }
+    Assert-Equal 3 ([int]$state.SseCount) 'a lease released concurrently is still released once'
+}
+
+Run-Test 'mcp: a process is only owned when its creation time proves it' {
+    # T07: the cleanup used "created after the root started" as a lower bound only, so the children of a
+    # recycled pid - created long after the root exited - were claimed and stopped. The rule is a pure
+    # function of the candidate list and the root's lifetime, so the recycled case is driven with
+    # synthetic entries instead of with real, unrelated processes.
+    $start = [datetime]::SpecifyKind([datetime]'2026-01-01T10:00:00', [System.DateTimeKind]::Local)
+    $end = [datetime]::SpecifyKind([datetime]'2026-01-01T10:05:00', [System.DateTimeKind]::Local)
+    $inside = [datetime]::SpecifyKind([datetime]'2026-01-01T10:00:30', [System.DateTimeKind]::Local)
+    $after = [datetime]::SpecifyKind([datetime]'2026-01-01T12:00:00', [System.DateTimeKind]::Local)
+    # The same instant as a Windows PowerShell 5.1 DMTF string, which CIM hands back instead of a
+    # DateTime when it does not convert one: the offset in a DMTF string is the machine's own, so a
+    # hardware-independent fixture has to derive it.
+    $offsetMinutes = [int][System.TimeZoneInfo]::Local.BaseUtcOffset.TotalMinutes
+    $sign = '+'
+    if ($offsetMinutes -lt 0) { $sign = '-'; $offsetMinutes = -$offsetMinutes }
+    $dmft = $inside.ToString('yyyyMMddHHmmss') + '.000000' + $sign + ('{0:D3}' -f $offsetMinutes)
+    $children = @(
+        @{ ProcessId = 101; Name = 'node.exe'; CreationDate = $inside },
+        @{ ProcessId = 102; Name = 'node.exe'; CreationDate = $dmft },
+        @{ ProcessId = 103; Name = 'node.exe'; CreationDate = $after },
+        @{ ProcessId = 104; Name = 'node.exe' }
+    )
+    $owned = @(Select-OcOwnedProcesses -Children $children -WindowStart $start -WindowEnd $end)
+    $ids = @($owned | ForEach-Object { [int]$_.id })
+    Assert-Equal 2 $ids.Count ('only the candidates inside the window are owned, got ' + ($ids -join ', '))
+    Assert-True ($ids -contains 101) 'a candidate created inside the window is owned'
+    Assert-True ($ids -contains 102) 'a Windows PowerShell 5.1 DMTF creation time has to be read the same way'
+    Assert-False ($ids -contains 103) 'a recycled pid created after the root exited is not owned'
+    Assert-False ($ids -contains 104) 'an unreadable creation time is not proof of ownership'
+    Assert-Equal 0 @(Select-OcOwnedProcesses -Children $children -WindowStart $null -WindowEnd $null).Count 'with no readable window nothing below the root is owned'
+    Assert-Equal 0 @(Select-OcOwnedProcesses -Children @() -WindowStart $start -WindowEnd $end).Count 'an empty candidate list owns nothing'
+}
+
+Run-Test 'mcp: stopping a tree reclaims its own children and touches nothing else' {
+    # T07, end to end: Windows keeps the recorded parent id of a process whose parent exited long ago,
+    # so the query for a live wrapper's children also returns the session's own processes (csrss,
+    # winlogon and dwm all carry a recycled session-manager id). The old walk stopped them and left the
+    # real child running; the fixture below is a wrapper with one real child, and the assertion is
+    # twofold - the child is gone, and the walk raised no "access is denied" while trying to stop
+    # something it did not own.
+    if (-not (Get-Command cmd.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        Assert-True $true 'cmd.exe is required for this fixture'
+        return
+    }
+    $marker = 'topt-tree-fixture-' + [guid]::NewGuid().ToString('N')
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = 'cmd.exe'
+    $info.Arguments = '/c "powershell -NoProfile -Command ""while($true){Start-Sleep -Seconds 600}"" ' + $marker + '"'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $wrapper = New-Object System.Diagnostics.Process
+    $wrapper.StartInfo = $info
+    try {
+        [void]$wrapper.Start()
+        Start-Sleep -Milliseconds 700
+        $children = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + [int]$wrapper.Id) -ErrorAction SilentlyContinue)
+        Assert-True ($children.Count -ge 1) 'the fixture has to have a child to reclaim'
+        $owned = @(Select-OcOwnedProcesses -Children $children -WindowStart (Get-OcProcessLifetime -Process $wrapper).Start -WindowEnd (Get-OcProcessLifetime -Process $wrapper).End)
+        Assert-True ($owned.Count -ge 1) 'the fixture own child has to be provable, or nothing can be reclaimed'
+
+        $walkErrors = @()
+        Stop-OcProcessTree -ProcessId ([int]$wrapper.Id) -ExpectedName ([string]$wrapper.ProcessName) -ErrorVariable +walkErrors -ErrorAction Continue
+        Assert-Equal 0 $walkErrors.Count ('the walk has to leave unowned processes alone: ' + (@($walkErrors | ForEach-Object { $_.Exception.Message }) -join '; '))
+
+        Start-Sleep -Milliseconds 500
+        $stray = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marker) })
+        Assert-Equal 0 $stray.Count 'the wrapper own child has to be reclaimed'
+    }
+    finally {
+        foreach ($stray in @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marker) })) {
+            try { Stop-Process -Id ([int]$stray.ProcessId) -Force } catch { }
+        }
+        try { $wrapper.Dispose() } catch { }
+    }
+}
+
+Run-Test 'util: the line counter follows the file encoding' {
+    # T09: the byte scan broke the decoding contract - a UTF-16LE file counted every terminator twice
+    # plus a phantom line for the trailing NUL, and a file holding only a BOM counted as one line.
+    $dir = Join-Path $env:OPENCODE_PS_HOME 'line-encodings'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    try {
+        $text = "a`nbeta`ngamma"
+        $cases = @(
+            @{ name = 'utf8'; encoding = (New-Object System.Text.UTF8Encoding($false)); expected = 3 },
+            @{ name = 'utf8-bom'; encoding = (New-Object System.Text.UTF8Encoding($true)); expected = 3 },
+            @{ name = 'utf16le'; encoding = [System.Text.Encoding]::Unicode; expected = 3 },
+            @{ name = 'utf16be'; encoding = [System.Text.Encoding]::BigEndianUnicode; expected = 3 }
+        )
+        foreach ($case in $cases) {
+            $path = Join-Path $dir ($case.name + '.txt')
+            [System.IO.File]::WriteAllText($path, $text, $case.encoding)
+            Assert-Equal $case.expected ([int](Get-OcFileLineCount -Path $path)) ('the count for ' + $case.name)
+        }
+        $bomOnly = Join-Path $dir 'bom-only.txt'
+        [System.IO.File]::WriteAllText($bomOnly, '', (New-Object System.Text.UTF8Encoding($true)))
+        Assert-Equal 0 ([int](Get-OcFileLineCount -Path $bomOnly)) 'a file that holds only a BOM has no lines'
+    }
+    finally { Remove-Item -LiteralPath $dir -Recurse -Force -EA SilentlyContinue }
+}
+
+Run-Test 'log: secrets are redacted by structure, quoted values included' {
+    # T11: the patterns only matched bare tokens, so a value containing spaces or a JSON field was
+    # written to the log verbatim.
+    Assert-Equal 'password=[redacted]' (Protect-OcLogText -Text 'password="correct horse battery staple"') 'a quoted value must not survive'
+    Assert-Equal '{"[redacted]":"[redacted]"}' (Protect-OcLogText -Text '{"token":"opaque-value-123"}') 'a JSON field and its value are both structural secrets'
+    Assert-Equal 'api_key = [redacted]' (Protect-OcLogText -Text 'api_key = sk-abcdef123456') 'an unquoted assignment stays covered'
+    Assert-Equal 'authorization: Bearer [redacted]' (Protect-OcLogText -Text 'authorization: Bearer abc.def.ghi') 'the bearer value is the secret, the scheme is not'
+    Assert-Equal 'no secret here at all' (Protect-OcLogText -Text 'no secret here at all') 'ordinary text is left alone'
+}
+
+Run-Test 'permission: every decision is normalized in one place' {
+    # T14: an unknown value only got ask's *rank* while the second combine helper still treated it as
+    # allow, so two call sites could disagree about the same string.
+    Assert-Equal 0 (Get-OcDecisionRank -Decision 'allow') 'allow ranks lowest'
+    Assert-Equal 0 (Get-OcDecisionRank -Decision '  ALLOW ') 'case and padding do not change the rank'
+    Assert-Equal 2 (Get-OcDecisionRank -Decision 'deny') 'deny ranks highest'
+    Assert-Equal 1 (Get-OcDecisionRank -Decision 'bogus') 'an unknown value ranks as ask'
+
+    Assert-Equal 'allow' (ConvertTo-OcPermissionDecision -Decision ' ALLOW ') 'a valid value is normalized'
+    Assert-Equal 'ask' (ConvertTo-OcPermissionDecision -Decision 'bogus') 'an unknown value is normalized to ask, not passed through'
+    Assert-Equal 'deny' (ConvertTo-OcPermissionDecision -Decision 'bogus' -Default 'deny') 'an explicit default is honoured'
+
+    Assert-Equal 'ask' (Select-OcMoreRestrictive -Current 'allow' -Candidate 'bogus') 'the more restrictive of two decisions treats an unknown as ask'
+    Assert-Equal 'ask' (Select-OcMoreRestrictive -Current 'bogus' -Candidate 'allow') 'order does not matter'
+    Assert-Equal 'deny' (Select-OcMoreRestrictive -Current 'deny' -Candidate 'bogus') 'deny still wins'
+    Assert-Equal 'ask' (Get-OcStricterPermissionDecision -A 'bogus' -B 'allow') 'the second combine helper agrees with the first'
+    Assert-Equal 'ask' (Get-OcStricterPermissionDecision -A 'allow' -B 'bogus') 'in either order'
+    Assert-Equal 'deny' (Get-OcStricterPermissionDecision -A ' allow ' -B 'deny') 'a valid value still decides'
+}
+
+Run-Test 'mcp: a drain keeps a bounded tail and closes on its deadline' {
+    # T06: stderr was read with ReadToEndAsync, so a tool that floods it grew memory without bound.
+    # T05: closing had to stop a drain whose source never ends instead of waiting for it - end to end
+    # the two claims are "the kept text is bounded and holds the tail" and "close returns near its
+    # budget".
+    $flood = Join-Path $env:OPENCODE_PS_HOME 'drain-flood.txt'
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append([string]::new([char]121, 200000))
+    [void]$builder.Append("`n")
+    for ($line = 1; $line -le 5; $line++) { [void]$builder.Append(('line ' + $line + "`n")) }
+    [void]$builder.Append('TAIL-MARKER')
+    [IO.File]::WriteAllText($flood, $builder.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    $reader = $null
+    $drain = $null
+    try {
+        $reader = [IO.File]::OpenText($flood)
+        $drain = Start-OcBoundedDrain -Reader $reader -MaxChars 1024 -MaxLineChars 256
+        Close-OcBoundedDrain -Drain $drain -WaitMs 5000
+        $tail = Get-OcBoundedDrainText -Drain $drain
+        Assert-True ($tail.Length -le 1040) ('the kept text has to be bounded, kept ' + $tail.Length + ' characters')
+        Assert-Match 'TAIL-MARKER' $tail 'the end of the stream is what diagnostics need'
+        Assert-Match 'line truncated' $tail 'an overlong line is truncated, not accumulated'
+    }
+    finally {
+        if ($drain) { Close-OcBoundedDrain -Drain $drain -WaitMs 500 }
+        if ($reader) { $reader.Dispose() }
+        Remove-Item -LiteralPath $flood -Force -EA SilentlyContinue
+    }
+
+    # The source that never ends: the reader stays blocked while the writer keeps the pipe open.
+    $engine = 'powershell'
+    if ($PSVersionTable.PSEdition -eq 'Core') { $engine = 'pwsh' }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $engine
+    $info.Arguments = '-NoProfile -Command "while($true){ [Console]::Error.WriteLine(''flood-line-abcdefgh'') }"'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardOutput = $true
+    $flooder = New-Object System.Diagnostics.Process
+    $flooder.StartInfo = $info
+    $endless = $null
+    try {
+        [void]$flooder.Start()
+        $endless = Start-OcBoundedDrain -Reader $flooder.StandardError -MaxChars 2048 -MaxLineChars 2048
+        # Wait (bounded) for evidence that the drain is consuming the stream: a faster engine can start
+        # writing later than a fixed sleep assumes.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        $endlessTail = ''
+        while ($wait.Elapsed.TotalSeconds -lt 20 -and -not $endlessTail) {
+            $endlessTail = Get-OcBoundedDrainText -Drain $endless
+            if (-not $endlessTail) { Start-Sleep -Milliseconds 200 }
+        }
+        Assert-Match 'flood-line' $endlessTail 'the flooding writer has to be read at all'
+
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        Close-OcBoundedDrain -Drain $endless -WaitMs 500
+        $watch.Stop()
+        Assert-True ($watch.Elapsed.TotalSeconds -lt 4) ('closing an endless drain has to respect its budget, took ' + [Math]::Round($watch.Elapsed.TotalSeconds, 1) + 's')
+        $endlessTail = Get-OcBoundedDrainText -Drain $endless
+        Assert-True ($endlessTail.Length -le 2064) ('the drain must not accumulate the stream, kept ' + $endlessTail.Length + ' characters')
+        Assert-Match 'flood-line' $endlessTail 'what was kept still reports the writer'
+    }
+    finally {
+        if ($endless) { Close-OcBoundedDrain -Drain $endless -WaitMs 500 }
+        try { Stop-OcProcessTree -ProcessId ([int]$flooder.Id) -ExpectedName ([string]$flooder.ProcessName) } catch { }
+        try { $flooder.Dispose() } catch { }
+    }
+}
+
+Run-Test 'grep: a tool that hangs silently is stopped at the deadline' {
+    # T04: a synchronous Read cannot be interrupted, so the deadline could never end a search whose tool
+    # never wrote anything: Wait(3000) returned and .Result then blocked with no bound at all. The
+    # fixture below writes nothing and never exits; with a synchronous read this call would hang for
+    # ever (there is no per-test timeout to hide it), and with the deadline it returns in about the
+    # budget.
+    $project = Join-Path $env:OPENCODE_PS_HOME 'grep-hang-project'
+    New-Item -ItemType Directory -Force -Path $project | Out-Null
+    $marker = 'topt-quiet-fixture-' + [guid]::NewGuid().ToString('N')
+    $fixture = Join-Path $env:OPENCODE_PS_HOME 'quiet-rg.cmd'
+    Set-Content -LiteralPath $fixture -Encoding ASCII -Value @(
+        '@echo off',
+        ('powershell -NoProfile -Command "while($true){Start-Sleep -Seconds 600}" ' + $marker)
+    )
+    # Both seams are shadowed inside this test's own scope, which also restores them on the way out: the
+    # machine's rg would answer instantly, and the default 60s budget would make the run take a minute.
+    function Get-OcGrepToolPath { return $script:OcQuietGrepTool }
+    function Get-OcGrepResourceBudget { return @{ TimeMs = 1500; ScanLines = 20000; StderrChars = 1024 } }
+    $script:OcQuietGrepTool = $fixture
+    try {
+        [IO.File]::WriteAllText((Join-Path $project 'a.txt'), ("hello`n" + "world`n"), (New-Object System.Text.UTF8Encoding($false)))
+        [void](Add-OcTrustedProject -ProjectRoot $project)
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Initialize-OcTools
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $text = [string](Invoke-OcTool -Name 'grep' -Arguments @{ pattern = 'hello' } -SkipPermission)
+        $watch.Stop()
+        Assert-Match 'timed out' $text ('the deadline has to end the call, got: ' + $text)
+        Assert-False ([bool](Get-OcLastToolStatus).ok) 'a timeout is not a successful search'
+        Assert-True ($watch.Elapsed.TotalSeconds -lt 15) ('the call has to end near the budget, took ' + [Math]::Round($watch.Elapsed.TotalSeconds, 1) + 's')
+        Start-Sleep -Milliseconds 500
+        $stray = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marker) })
+        Assert-Equal 0 $stray.Count 'the hung tool tree has to be reclaimed'
+    }
+    finally {
+        Remove-Item -LiteralPath $project -Recurse -Force -EA SilentlyContinue
+        Remove-Item -LiteralPath $fixture -Force -EA SilentlyContinue
+        $script:OcQuietGrepTool = ''
+    }
 }
 
 # ---------------------------------------------------------------------------

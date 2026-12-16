@@ -27,31 +27,47 @@ function Set-OcPermissionOptions {
     $script:PermissionOptions.NonInteractive = [bool]$Options.NonInteractive
 }
 
+function ConvertTo-OcPermissionDecision {
+    # The single normalizer. Every decision that leaves the permission layer is one of deny, ask or
+    # allow, so an unrecognised configured value cannot travel on as itself and be interpreted as a
+    # grant somewhere downstream. It normalizes to ask - a typo results in a confirmation prompt rather
+    # than silently allowing the action (T14).
+    param([string]$Decision, [string]$Default = 'ask')
+
+    switch (([string]$Decision).Trim().ToLowerInvariant()) {
+        'deny' { return 'deny' }
+        'ask' { return 'ask' }
+        'allow' { return 'allow' }
+        default { return $Default }
+    }
+}
+
 function Get-OcDecisionRank {
-    # deny > ask > allow. An unrecognised value ranks with ask: it must not silently outrank deny,
-    # and it should end in a confirmation rather than being treated as a grant.
+    # deny > ask > allow, over the normalized decision, so the rank and the returned value cannot
+    # disagree the way two separate tables did (T14).
     param([string]$Decision)
 
-    switch ([string]$Decision) {
+    switch (ConvertTo-OcPermissionDecision -Decision $Decision) {
         'deny' { return 2 }
         'ask' { return 1 }
-        'allow' { return 0 }
-        default { return 1 }
+        default { return 0 }
     }
 }
 
 function Select-OcMoreRestrictive {
-    # Between two rules that match equally specifically, the more restrictive one decides: deny beats
-    # ask beats allow. Which of two equal-length patterns a hashtable yields first is an implementation
-    # detail, so without this the outcome of an overlapping pair depended on iteration order. The first
-    # fix only handled deny, which still left an equal-length ask/allow overlap to iteration order
-    # (C01/R10).
+    # Between two rules that match equally specifically, the more restrictive normalized decision
+    # decides: deny beats ask beats allow. Which of two equal-length patterns a hashtable yields first is
+    # an implementation detail, so without this the outcome of an overlapping pair depended on iteration
+    # order. The first fix only handled deny, which still left an equal-length ask/allow overlap to
+    # iteration order (C01/R10).
     param([string]$Current, [string]$Candidate)
 
     if ([string]::IsNullOrEmpty($Candidate)) { return $Current }
     if ([string]::IsNullOrEmpty($Current)) { return $Candidate }
-    if ((Get-OcDecisionRank -Decision $Candidate) -gt (Get-OcDecisionRank -Decision $Current)) { return $Candidate }
-    return $Current
+    $currentDecision = ConvertTo-OcPermissionDecision -Decision $Current
+    $candidateDecision = ConvertTo-OcPermissionDecision -Decision $Candidate
+    if ((Get-OcDecisionRank -Decision $candidateDecision) -gt (Get-OcDecisionRank -Decision $currentDecision)) { return $candidateDecision }
+    return $currentDecision
 }
 
 function Resolve-OcRuleDecision {
@@ -59,7 +75,7 @@ function Resolve-OcRuleDecision {
 
     if ($null -eq $Rules) { return $null }
     if ($Rules -is [string]) {
-        if ($Rules) { return $Rules.ToLowerInvariant() }
+        if ($Rules) { return (ConvertTo-OcPermissionDecision -Decision $Rules) }
         return $null
     }
 
@@ -76,10 +92,10 @@ function Resolve-OcRuleDecision {
                 # rule override a narrower one.
                 if ([int]$pattern.Length -gt $bestLength) {
                     $bestLength = [int]$pattern.Length
-                    $bestValue = ([string]$value).ToLowerInvariant()
+                    $bestValue = ConvertTo-OcPermissionDecision -Decision ([string]$value)
                 }
                 elseif ([int]$pattern.Length -eq $bestLength) {
-                    $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$value).ToLowerInvariant()
+                    $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$value)
                 }
             }
         }
@@ -92,16 +108,16 @@ function Resolve-OcRuleDecision {
         foreach ($rule in $Rules) {
             if ($null -eq $rule) { continue }
             if ($rule -is [string]) {
-                return $rule.ToLowerInvariant()
+                return (ConvertTo-OcPermissionDecision -Decision $rule)
             }
             if ($rule.pattern -and $rule.action) {
                 if (Test-OcWildcard -Text $Resource -Pattern ([string]$rule.pattern)) {
                     if ([int]$rule.pattern.Length -gt $bestLength) {
                         $bestLength = [int]$rule.pattern.Length
-                        $bestValue = ([string]$rule.action).ToLowerInvariant()
+                        $bestValue = ConvertTo-OcPermissionDecision -Decision ([string]$rule.action)
                     }
                     elseif ([int]$rule.pattern.Length -eq $bestLength) {
-                        $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$rule.action).ToLowerInvariant()
+                        $bestValue = Select-OcMoreRestrictive -Current $bestValue -Candidate ([string]$rule.action)
                     }
                 }
             }
@@ -317,16 +333,15 @@ function Get-OcToolPermissionPlan {
 }
 
 function Get-OcStricterPermissionDecision {
-    # deny beats ask beats allow, so an extra restriction can only tighten a decision.
+    # deny beats ask beats allow, so an extra restriction can only tighten a decision. Shares the single
+    # normalizer and ranking above: this helper used its own table whose unknown default was "allow
+    # level", so an unrecognised value could win a tie and then be treated as a grant (T14).
     param([string]$A, [string]$B)
 
-    $rank = @{ deny = 0; ask = 1; allow = 2 }
-    $rankA = 2
-    $rankB = 2
-    if ($rank.ContainsKey($A)) { $rankA = [int]$rank[$A] }
-    if ($rank.ContainsKey($B)) { $rankB = [int]$rank[$B] }
-    if ($rankA -le $rankB) { return $A }
-    return $B
+    $normalizedA = ConvertTo-OcPermissionDecision -Decision $A
+    $normalizedB = ConvertTo-OcPermissionDecision -Decision $B
+    if ((Get-OcDecisionRank -Decision $normalizedA) -ge (Get-OcDecisionRank -Decision $normalizedB)) { return $normalizedA }
+    return $normalizedB
 }
 
 function Request-OcToolPermission {

@@ -301,7 +301,7 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 | F11 | **持久化缺跨 runspace/进程事务**：`Save-OcUserConfig` 读-改-写无锁；`Save-OcMemoryStore`/`Save-OcSession` 用固定 `path.tmp` + `Move-Item`；`Add-OcMemory` 读改写会丢条目；损坏 JSON 被当空库读取。现在新增 `Invoke-OcFileTransaction`（进程内 monitor + Windows 命名 mutex，按规范化路径加锁），配置与记忆的读-改-写都在锁内完成；三处写入改用 `Write-OcTextFileAtomic`（唯一临时文件 + 原子替换）；记忆库解析失败先备份为 `*.corrupt-<时间戳>` 再返回空。用例：6 个 runspace 并发加记忆一条不少、并发改两个配置字段都保留、损坏库被备份而非覆盖、无残留 `.tmp` |
 | F09 | **运行中可改/删/回退当前会话**：`/api/session/new`、`open`、`delete`、`rename`、`rewind`、`/api/model`、`/api/agent` 与 compact/undo 各自直接改数据，没有协调器也没有版本。现在统一走 `Invoke-OcWebSessionChange`：在 `State.BusyLock` 下检查「是否有回合在跑」与会话版本，运行中一律 409；改动在锁内执行并递增 `sessionVersion`（`/api/state` 暴露，请求可带 `version`，过期 409）；rename 改为锁内**重读 + 原子上写标题**，不再回写整个旧快照。用例：运行中拒绝且动作不执行、过期版本拒绝、当前版本通过 |
 | F14 | **重复压缩丢旧摘要 / fallback 事实消失 / 超大单回合无预算**：新摘要输入现在带 `<previous_summary>`（旧摘要作为新摘要的输入）；fallback 改用 `<conversation_summary>`（与真实摘要同型，下一回合才会被恢复，不再消失）；单回合无法在 user 边界切且已超过模型窗口时抛出明确预算错误，不再静默发超限请求。用例：注入摘要调用失败 → fallback 仍是 `<conversation_summary>` 型 |
-| F17 | **资源上限缺分层预算**：Web 请求体改为**分块 + 字符上限（4M）+ 读取 deadline**，超限返回 413；每客户端 SSE 队列积压超过 8192 就丢弃事件（浏览器连接后会重取状态与历史）；MCP stderr 由无界的 `ReadToEndAsync` 改为后台 runspace 排空进 **8KB 上限**的环形缓冲（服务器停止时释放该 runspace）。这一项以读取路径本身为主，未单独加断言，相关既有 Web/MCP 用例保持通过 |
+| F17 | **资源上限缺分层预算**：Web 请求体改为**分块 + 字符上限（4M）+ 读取 deadline**，超限返回 413；每客户端 SSE 队列积压超过 8192 就丢弃事件（浏览器连接后会重取状态与历史）；MCP stderr 由无界的 `ReadToEndAsync` 改为后台 runspace 排空进 **8KB 上限**的环形缓冲（服务器停止时释放该 runspace）。这一项以读取路径本身为主，未单独加断言，相关既有 Web/MCP 用例保持通过。**第二十轮 T04–T08 复核后收紧**：排空/关闭提成共用助手（`Start/Close-OcBoundedDrain`，关闭有 deadline，不碰 `Task.Result`），rg 的 stdout 改成 `ReadAsync` + 剩余预算 `Wait`（同步 `Read` 无法被 deadline 打断），并在 EOF 冲刷未换行的最后一行，见下一轮 |
 
 **本轮测试**：新增 4 个 PowerShell 用例（并发配置合并、并发记忆 + 损坏库隔离、会话变更协调与版本、fallback 摘要类型）。合计 **194 PowerShell**（5.1 与 7）+ **28 前端**。
 
@@ -333,7 +333,7 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 | F21 | 追加一次 hash 后不再复查，合法名与生成名重合时会静默覆盖（`a_b` + `a_b__5125f722` + `a-b`） | 生成候选名后**反复确认唯一**（`__<hash>`、`_1`、`_2`…），仍冲突则**拒绝注册并警告**，绝不覆盖；Stop 只注销本 server 拥有的工具 |
 | F17 | `ReadLineAsync` 先分配完整一行；SSE 行 / 事件 / 总文本没有统一上限 | `Read-OcSseStream` 改为**分块读取并自行切分 CR / LF / CRLF**，带**单行上限**（1 MB）与**整流上限**（64 MB），超限抛错而不是静默截断；仍会在看到完成标记时提前停止 |
 | F08 | 末尾「还是当前回合才解锁」与指针清空仍是未同步的 check-then-write | 指针比较 / 清空与解锁一起放进 `State.BusyLock`（与 chat start 同一把锁），回合自身的 finally 也在锁内比较后释放 |
-| 文件事务 | 命名 mutex 创建失败时，fallback 的 monitor 存在 `$script:` 里，**不是全进程共享** | fallback 锁表改放 **AppDomain 数据**（同进程所有 runspace 共享）；`AbandonedMutexException` 按「已获得锁」处理；注释与文档写清平台边界 |
+| 文件事务 | 命名 mutex 创建失败时，fallback 的 monitor 存在 `$script:` 里，**不是全进程共享** | fallback 锁表改放 **AppDomain 数据**（同进程所有 runspace 共享）；`AbandonedMutexException` 按「已获得锁」处理；注释与文档写清平台边界。**第二十轮 T01 复核后收紧**：该存储的**首次创建本身**仍是 check-then-act（门自身也可能被建两次），改为直接用 CLR 字符串驻留表（`[string]::Intern`）当锁对象——进程级同一实例，且没有我们自己的初始化步骤可竞争，见下一轮 |
 
 **验收（新增 8 个 PowerShell 用例 + 2 个前端用例）**：
 
@@ -385,4 +385,45 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 - 输入法守卫是用合成 `CompositionEvent` / `KeyboardEvent` 验的，不是真实 Windows IME 输入
 - 无头 Edge 的交互脚本是**手工验收手段，不在 CI 里**（CI 不装浏览器）；CI 保证的是上面那 43 个 Node 用例
 - 前插分页仍然要以「整回合」为粒度：单个回合极大时，一次加载更早仍会渲染整页 DOM
+
+## 第二十轮迭代（2026-12-16）
+
+来源：`topt_third_review_0fc9a87.html`（针对 `0fc9a87` 的第三轮静态复审，14 项 + 4 项候选边界 + 4 项测试质量）。审查方同时指出**上一轮「21 项全部关闭」的结论不成立**（13 项原问题静态修复成立、8 项仍有残留），并指出上一轮新增的部分断言**是空断言**：R12 / R21 用整文件正则，在**含漏洞的旧源码上同样匹配通过**；R17 只测顺序调用；R06 用「强制 GC 后的净内存」冒充峰值分配。本轮逐条复核后：**原问题确实是问题，全部按原路径修复**，并把那四个空断言换成**会真的失败**的行为用例（含修前回退验证）。
+
+| ID | 问题 | 本轮修复 |
+|---|---|---|
+| T01（高） | 文件锁的**首次竞争**仍在：存储有锁，但门自身是「检查后创建」，两个线程可能各建一把 | 不再自建存储/门，改用 CLR 字符串驻留表 `[string]::Intern('topt.filelock|' + $key)` 当锁对象：进程级同一实例、无我们自己的初始化步骤可竞争。用例：6 个 runspace 由同一条 `Barrier` 释放后首次调用，**跨 runspace 互斥**计数必须恒为 1（原先只测顺序调用） |
+| T02/T03 | SSE 额度可能泄漏或**重复归还** | 新增 `New/Release-OcWebStreamLease`：额度归**租约对象**所有，归还**幂等**（标志位在 `PendingLock` 内检查）；准入只为 `GET /api/stream` 且本机来源预留；worker 的 `finally`、listener 的失败路径、回收扫描三处都归还同一份租约，先到者生效。用例：两次归还只减一次、非流请求不归还、并发归还仍只减一次、计数不下溢 |
+| T04 | rg 超时无效：同步 `Read` 无法被计时器打断，`Wait(3000)` 后再 `.Result` 仍可能无限等待 | stdout 改 `ReadAsync` + **剩余预算** `Wait`（读写共享同一 deadline），超时即停整棵树并抛出「grep timed out after Xs」；不再触碰未完成的任务。用例：静默挂起的假 rg fixture + 1.5s 预算 → 在预算附近返回（同步实现会**挂死**），且 fixture 进程树被回收 |
+| T05/T08 | `EndInvoke`/`Task.Result` 在未完成时可无界阻塞 | 新增共用 `Start/Close-OcBoundedDrain`：关闭按 `WaitMs` 等待，未完成先 `Stop()` 再限时等待，**只在句柄真正完成后** `EndInvoke`；rg 的 stderr 与 MCP 的 stderr 都用它，且不再读 `Result` |
+| T06 | stderr 用 `ReadToEndAsync` 累积，洪泛无界 | 同一个共用排空助手：固定块读取、**只留最后 N 个字符**（含单行上限与截断标记），并在 EOF **冲刷未换行的最后一行**（否则最后一条诊断会丢）。用例：200k 字符单行 + 尾部标记，保留长度有界、标记仍在；写入端永不停止时关闭仍在预算内返回 |
+| T07（高） | MCP 清理可能**误杀无关进程**：只用「创建时间下界」不能排除 PID 复用 | 归属规则提成纯函数 `Select-OcOwnedProcesses`（候选必须落在 root 的 **[Start, Exit]** 窗口±2s，读不到创建时间即**不归我所有**）；`Get-OcProcessLifetime` 对**仍在运行**的进程把窗口末端取「现在」。**复核时发现共用助手 `Stop-OcProcessTree` 每一层都在误杀**：实测它把 `csrss`/`dwm`/`winlogon`（记录的是一个早已回收的 session manager PID）当成「子进程」去停——现在该助手也走同一套归属窗口，四个调用点（MCP / rg / Web worker）一并受益。用例：合成候选（含 5.1 的 DMTF 字符串、时间不可读）只认窗口内的两个；真实 wrapper 树只回收自己的子进程且**不再对系统进程报「拒绝访问」** |
+| T09 | 行数统计丢了解码语义（UTF-16 双计、仅有 BOM 的文件算一行） | `StreamReader`（自动识别 BOM）+ 固定 `char[]` 块计数。用例：UTF-8 / 带 BOM / UTF-16LE / UTF-16BE 都算 3 行，只有 BOM 的文件算 0 行 |
+| T10 | `files.title` 被上一轮的「去重」删掉，而 `index.html` 仍在引用 | 补回中英两份文案；并新增**引用存在性**用例：扫描 `src/Web/*.js` 里全部 `t("key")`（忽略 3 个运行期前缀）逐个查字典，缺一即失败 |
+| T11 | 日志脱敏只匹配裸 token，带空格/JSON 形状的值原样落盘 | 增加**结构**模式：引号值、JSON 字段名与值、`Bearer` 后只脱敏凭据。用例覆盖四种形状与「普通文本不动」 |
+| T12 | 附件仍在读时**允许发送**，图片被漏掉并挂到下一跳 | `submit` 在读未完时**拒绝发送**（`pendingChars > 0`）并提示 `toast.imagePending`，文字与附件都留在输入区；草稿代次（`draftSeq`）让提交后被读完的图不会挂到下一条。用例：deferred `FileReader` —— 选图、立刻提交、再 `onload`，必须「不发无图消息」且读完后图片仍在 |
+| T13 | 失败恢复未看**仍在读**的新附件预留，可双份超额 | `restoreInput` 在 `pendingChars > 0` 时把失败负载暂存（`failedDraft`），由最后一个读完的附件触发 `tryRestoreFailedDraft` 再统一恢复；恢复仍受 `bodyFits` 约束，且不覆盖用户新加的图片。用例：A（2.5MB）发送失败期间加 B（2MB），失败不得把 A 恢复在 B 的预留之上，B 读完后只发 1 张且整包在预算内 |
+| T14 | 非法权限值只拿到 ask 的**排序**，另一处 combine 仍按 allow | 统一 `ConvertTo-OcPermissionDecision`（trim/lower，未知 → `ask`，可显式给默认）作为唯一规范化入口，`Get-OcDecisionRank`、`Select-OcMoreRestrictive`、`Get-OcStricterPermissionDecision` 全部走它（后者原先是**相反的一张表**）。用例：`bogus` 在两个 combine helper 里都得到 `ask`，` allow ` 仍按 allow |
+| P01 | 冷启动的 5.1 没有加载 `ZipFile` 所在程序集 | `install-online.ps1` 在探查前显式 `Add-Type -AssemblyName System.IO.Compression.FileSystem`（失败即明确报错） |
+| P03 | 跳转超时下限 1000ms 过粗 | 降到 1ms |
+| R05（复核） | 归档边界只断言「源码里有这段字」 | 归档边界提成 `Test-OcPackageArchiveBounds`，并加 `OC_ONLINE_HELPERS_ONLY` 装配缝：CI 里用**真实 fixture 归档**（正常 / 5000+ 条目 / 超字节预算 / 不存在）驱动同一函数，冷启动 5.1 子进程运行 |
+
+**把空断言换成行为用例（Q01–Q04，含修前回退验证）**：
+
+- R12：改成纯函数 `pendingMatchIndex` 的行为用例（未知 id 必须 `-1`，不吞掉别的卡片；无 id 才走名字/FIFO）——**回退后确实 FAIL**
+- R21：`createPermissionCard` 的网络调用改为可注入（`hooks.postJson`），用 **deferred fake** 驱动：已解答的卡片在请求**之后**失败时不得重新解锁（对照组：未解答的卡片失败后仍可重试）——**回退后确实 FAIL**
+- T12/T13：上面两个 composer 用例就是替换 R08 正则的行为用例，同样**回退后确实 FAIL**（四个用例一起回退时同一次运行全部失败）
+- R17：顺序调用 → `Barrier` 冷启动并发（见 T01）
+- R06：删掉「强制 GC 后净内存」的断言，改为**子进程**测量：调用后**不强制 GC** 的托管堆增量 < 8MB（校准：分块实现 2.9–3.4MB，`ReadAllLines` 同环境 80MB(5.1)/174MB(7)），另外单独报告「存活内存」< 5MB——把「峰值临时分配」与「低实时内存」分开
+- 新增：**每个 Web 模块必须能解析并导入**（本轮真的发现 `messages.js` 里一个嵌套 `export` 让整个 UI 模块加载失败——浏览器会整块拒绝，所以这条留成常驻守卫）
+
+**验收**：合计 **284 PowerShell**（5.1 与 7 均通过，各 284）+ **60 前端**（`node tests/js/run-js-tests.mjs`）。四个行为用例的修前回退：同一次运行的输出里四个都是 FAIL，恢复后全绿；R06 的两种实现在同一 harness 里对比过；T04 的 fixture 在同步实现下会挂死（该用例没有 per-test 超时，所以「挂住即是证据」）。
+
+**本轮仍有的范围限制（如实保留）**：
+
+- T12 的 `draftSeq` 分支是**防御性**的：`submit` 在 `pendingChars > 0` 时已经拒绝，所以「提交成功且仍有在途读取」在当前代码里难以构造，只有 `/command` 路径不检查预留；本轮因此只把**可观测的那一半**（拒绝发送）做成行为用例，`draftSeq` 分支没有对应用例
+- T07 的归属窗口是「±2 秒宽限 + 创建时间必须可读」，**不**解决同一时刻同一 PID 的极端竞争，也不做 Job Object；真机验收是这次 `cmd.exe` wrapper + 真实子进程回收用例，系统进程误杀只是不再**尝试**
+- T02/T03 的租约用例驱动的是**处理函数**，不驱动真实 accept 循环；SSE 计数与真实连接数的一致性仍以「准入/归还都走同一个 lease」为前提
+- R05 的 fixture 归档是本地构造（小体积 + 人为缩小字节预算），不是「小体积高压缩比」的真实炸弹样本
+- 归档声明长度与实际写入字节、同一 CLI profile 的身份缓存失效、符号链接 TOCTOU、fallback-CAS worker 一致性、自定义命令/插件/hook 组合，仍是**已记录的边界**，本轮未改
 

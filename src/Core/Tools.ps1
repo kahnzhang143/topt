@@ -1188,7 +1188,8 @@ function Invoke-OcGrepTool {
     $include = ''
     if ($Arguments.include) { $include = [string]$Arguments.include }
 
-    $rg = Get-Command -Name 'rg' -ErrorAction SilentlyContinue
+    $rg = [bool](Get-OcGrepToolPath)
+    $rgPath = if ($rg) { Get-OcGrepToolPath } else { '' }
     $sensitiveCache = @{}
     $linkCache = @{}
     # Count the files, not the matching lines: a .env with 20 hits used to report
@@ -1208,19 +1209,23 @@ function Invoke-OcGrepTool {
         # (so no single line is allocated unbounded), the process tree is stopped as soon as
         # `limit` matches are accepted, and raw lines / total time are capped too.
         $lines = New-Object System.Collections.Generic.List[string]
-        $scanBudget = 20000      # raw rg lines considered
-        $timeBudgetMs = 60000    # wall clock for the whole search
+        $budget = Get-OcGrepResourceBudget
+        $scanBudget = [int]$budget.ScanLines      # raw rg lines considered
+        $timeBudgetMs = [int]$budget.TimeMs       # wall clock for the whole search
+        $stderrChars = [int]$budget.StderrChars
         $scanLimit = [Math]::Max(1, $limit)
         $rawLines = 0
         $stoppedEarly = $false
         $rgError = ''
         $seenMatch = $false
+        $timedOut = $false
+        $errorDrain = $null
         $watch = [Diagnostics.Stopwatch]::StartNew()
 
         $process = $null
         try {
             $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-            $startInfo.FileName = $rg.Source
+            $startInfo.FileName = $rgPath
             # Arguments (a command line string), not ArgumentList: the latter does not exist on
             # Windows PowerShell 5.1, where this would fail outright. rg is a native program, so the
             # native argv escaping is the right one for it.
@@ -1234,10 +1239,11 @@ function Invoke-OcGrepTool {
             $process.StartInfo = $startInfo
             [void]$process.Start()
 
-            # stderr is drained concurrently: if it were only read after the search, a chatty error
-            # path could fill the 4 KB pipe and block rg before it produced any more output.
-            $errorTask = $null
-            try { $errorTask = $process.StandardError.ReadToEndAsync() } catch { $errorTask = $null }
+            # stderr is drained by the shared bounded helper: a full 4 KB pipe would block rg before
+            # it produced any more output, and ReadToEndAsync avoided the block but accumulated the
+            # whole stream, so an error path could grow memory without bound and bypass the tool
+            # output limit (T06).
+            $errorDrain = Start-OcBoundedDrain -Reader $process.StandardError -MaxChars $stderrChars -MaxLineChars 2048
 
             $stream = $process.StandardOutput
             $buffer = [char[]]::new(8192)
@@ -1245,8 +1251,24 @@ function Invoke-OcGrepTool {
             $outOfBudget = $false
             while (-not $stoppedEarly -and -not $outOfBudget) {
                 if ($watch.Elapsed.TotalMilliseconds -gt $timeBudgetMs) { $stoppedEarly = $true; break }
+                # A synchronous Read cannot be interrupted, so the deadline could never end a search
+                # whose stdout simply never arrives (T04): the read is started asynchronously and
+                # waited for only up to what is left of the budget. The read task cannot be
+                # cancelled, so the stream is not reused afterwards.
+                $remainingMs = [int][Math]::Max(1, ($timeBudgetMs - $watch.Elapsed.TotalMilliseconds))
+                $readTask = $stream.ReadAsync($buffer, 0, $buffer.Length)
+                $completed = $false
+                try { $completed = $readTask.Wait($remainingMs) } catch { $completed = $false }
+                if (-not $completed) {
+                    # The deadline hit while waiting for data: stop the whole tree and report it, and
+                    # never touch the still-pending task again.
+                    try { Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName) } catch { }
+                    $stoppedEarly = $true
+                    $timedOut = $true
+                    break
+                }
                 $read = 0
-                try { $read = $stream.Read($buffer, 0, $buffer.Length) } catch { break }
+                try { $read = $readTask.GetAwaiter().GetResult() } catch { break }
                 if ($read -le 0) { break }
                 for ($index = 0; $index -lt $read; $index++) {
                     $character = $buffer[$index]
@@ -1288,11 +1310,11 @@ function Invoke-OcGrepTool {
                 try { if (-not $process.HasExited) { $process.WaitForExit(5000) | Out-Null } } catch { }
             }
             try {
-                if ($errorTask) {
-                    # Bounded: the task is only awaited after the process is gone, and a task that
-                    # cannot complete is simply not used for the error message.
-                    [void]$errorTask.Wait(3000)
-                    $rgError = [string]$errorTask.Result
+                if ($errorDrain) {
+                    # Reading a bounded tail, never Task.Result: Result blocks unboundedly when the
+                    # task has not completed, which would undo the deadline (T05).
+                    Close-OcBoundedDrain -Drain $errorDrain -WaitMs 500
+                    $rgError = Get-OcBoundedDrainText -Drain $errorDrain
                 }
             }
             catch { $rgError = '' }
@@ -1300,9 +1322,15 @@ function Invoke-OcGrepTool {
             try { $exitCode = [int]$process.ExitCode } catch { $exitCode = 0 }
         }
         finally {
+            # The drain is closed here as well: an exception between starting it and the read below
+            # would otherwise leave the runspace behind.
+            if ($errorDrain) { try { Close-OcBoundedDrain -Drain $errorDrain -WaitMs 500 } catch { } }
             if ($process) { try { if (-not $process.HasExited) { Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName) } } catch { }; try { $process.Dispose() } catch { } }
         }
 
+        if ($timedOut) {
+            throw ('grep timed out after ' + [Math]::Round($timeBudgetMs / 1000.0, 1) + 's without reading enough output; the rg process was stopped. Narrow the pattern or path.')
+        }
         if ($stoppedEarly -and ($lines.Count -lt $scanLimit) -and $rawLines -gt $scanBudget) {
             # Stopped by the raw-line budget rather than by reaching the limit.
             $exitCode = 1
@@ -1625,6 +1653,24 @@ function Invoke-OcWebFetchTool {
         return Convert-OcHtmlToText -Html $text
     }
     return $text
+}
+
+function Get-OcGrepToolPath {
+    # The rg executable, or '' when it is not installed (the fallback scan is used then). A function so a
+    # test can point the tool at a fixture executable instead of the machine's rg.
+    param()
+
+    $command = Get-Command -Name 'rg' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command -and $command.Source) { return [string]$command.Source }
+    return ''
+}
+
+function Get-OcGrepResourceBudget {
+    # Time, raw-line and stderr budgets for the rg path. A function so a test can shrink them rather
+    # than waiting a minute for the deadline.
+    param()
+
+    return @{ TimeMs = 60000; ScanLines = 20000; StderrChars = 8192 }
 }
 
 function Get-OcSearchApiKey {

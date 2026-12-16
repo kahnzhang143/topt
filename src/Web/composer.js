@@ -97,6 +97,12 @@ export function createComposer(options) {
   // though each add looked fine (R08). The reservation is taken before the read and released when
   // the read finishes.
   let pendingChars = 0;
+  // Which message the attachments belong to. Bumped on every accepted send, so a read that is still
+  // in flight when the message goes out cannot attach its image to the *next* one (T12), and a failed
+  // payload waits here until the pending reads settle instead of forcing the restore through a
+  // reservation it cannot see (T13).
+  let draftSeq = 0;
+  let failedDraft = null;
 
   function autoResize() {
     input.style.height = "auto";
@@ -113,8 +119,14 @@ export function createComposer(options) {
     // B23: a send that was not accepted puts the text and attachments back so a retry does not
     // mean attaching the images again. Nothing that arrived after the failure is overwritten: the
     // text is only refilled into an empty composer, and the attachments only when the user has not
-    // attached new ones (the review's boundary case: a picture added while the failed request was
-    // still in flight must not be discarded by the restore).
+    // attached new ones and none are still being read - a read in flight has already reserved budget
+    // that this restore cannot see, so restoring now could push the total past the limit (T13).
+    if (pendingChars > 0) {
+      // Hold the payload until the reads settle; tryRestoreFailedDraft below then applies it.
+      failedDraft = { text: text, images: payload ? payload.slice() : [] };
+      if (!input.value) { input.value = text; autoResize(); input.focus(); }
+      return;
+    }
     if (!input.value) { input.value = text; }
     if (images.length === 0 && payload && payload.length) {
       // Restoring must not push the composer past the request budget either.
@@ -123,6 +135,14 @@ export function createComposer(options) {
     renderAttachments();
     autoResize();
     if (input.value) { input.focus(); }
+  }
+
+  function tryRestoreFailedDraft() {
+    // Called once the last in-flight read has released its reservation.
+    if (!failedDraft || pendingChars > 0) { return; }
+    const pending = failedDraft;
+    failedDraft = null;
+    restoreInput(pending.text, pending.images);
   }
 
   function renderAttachments() {
@@ -154,6 +174,9 @@ export function createComposer(options) {
 
   async function addFiles(fileList) {
     const files = Array.prototype.slice.call(fileList || []);
+    // The message this attachment belongs to: if it is sent while the read is still running, the
+    // image must not attach itself to the next message (T12).
+    const gen = draftSeq;
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (IMAGE_TYPES.indexOf(file.type) < 0) { toast(t("toast.imageType"), "error"); continue; }
@@ -168,12 +191,18 @@ export function createComposer(options) {
       pendingChars += cost;
       try {
         const data = await readAsDataUrl(file);
+        if (gen !== draftSeq) {
+          // The message this belonged to has already gone out.
+          toast(t("toast.imageStale"), "error");
+          continue;
+        }
         images.push({ name: file.name, mediaType: file.type, data: data, size: file.size });
       } catch (err) {
         toast(t("toast.requestFailed"), "error");
       }
       finally {
         pendingChars -= cost;
+        if (pendingChars <= 0) { pendingChars = 0; tryRestoreFailedDraft(); }
       }
     }
     renderAttachments();
@@ -263,6 +292,12 @@ export function createComposer(options) {
       return true;
     }
     if (busy) { return false; }
+    if (pendingChars > 0) {
+      // An attachment is still being read: sending now would post the message without it and then
+      // leave the image behind for the next one (T12). Keep the text and the attachments, and say so.
+      toast(t("toast.imagePending"), "error");
+      return false;
+    }
     const payload = images.slice();
     // The budget is checked against the body that will actually be posted, including the text and
     // the escaping JSON adds, so a message that would be refused by the server is refused here with
@@ -272,6 +307,9 @@ export function createComposer(options) {
       return false;
     }
     images = [];
+    // The next message is a new draft: a read still in flight from the previous one must not attach
+    // itself to it (T12).
+    draftSeq++;
     renderAttachments();
     input.value = "";
     autoResize();

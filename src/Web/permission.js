@@ -7,6 +7,10 @@ import { toolIconMarkup } from "./icons.js";
 
 export function createPermissionCard(spec, hooks) {
   const events = hooks || {};
+  // The network call is injectable so the resolve/answer interaction can be tested with a deferred
+  // fake instead of only asserted from the source: a failure arriving after the card was resolved must
+  // not re-enable its buttons (R21).
+  const post = events.postJson || postJson;
   const id = String(spec.id || "");
   const tool = String(spec.tool || "");
   const canEdit = tool === "bash";
@@ -107,7 +111,7 @@ export function createPermissionCard(spec, hooks) {
     setEnabled(false);
     const payload = { id: id, decision: decision };
     if (canEdit && input && input.value.trim()) { payload.command = input.value.trim(); }
-    postJson("/api/permission", payload).catch(function (err) {
+    post("/api/permission", payload).catch(function (err) {
       // A card that was already resolved (timeout, cancel, another tab) stays resolved: re-enabling
       // its buttons would offer to submit an answer for a question the server no longer has, and the
       // displayed state would disagree with it (R21).

@@ -36,6 +36,38 @@ try {
 }
 catch { $previousVersion = '' }
 
+function Test-OcPackageArchiveBounds {
+    # Bounds read from the archive's own metadata, before anything is extracted: a small archive with a
+    # high compression ratio must not be able to fill the disk before its entry count and expanded size
+    # are consulted (R05).
+    param([string]$Path, [int]$MaxEntries = 5000, [long]$MaxExpandedBytes = 134217728)
+
+    if (-not (Test-Path -LiteralPath $Path)) { throw ('The archive was not found: ' + $Path) }
+    # Loaded explicitly: ZipFile lives in a different assembly on .NET Framework than on .NET 7, and a
+    # cold Windows PowerShell 5.1 (a fresh one-liner bootstrap, no profile) has not necessarily loaded it
+    # (P01).
+    try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { throw ('This PowerShell could not load System.IO.Compression.FileSystem, which is needed to inspect the archive: ' + $_.Exception.Message) }
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = 0
+        $expanded = 0L
+        foreach ($entry in $zip.Entries) {
+            $entries++
+            if ($entries -gt $MaxEntries) { throw ('The archive has more than ' + $MaxEntries + ' entries.') }
+            $expanded += [long]$entry.Length
+            if ($expanded -gt $MaxExpandedBytes) {
+                throw ('The archive expands to more than ' + [int]($MaxExpandedBytes / 1MB) + ' MiB; refusing to unpack it.')
+            }
+        }
+        return @{ entries = $entries; expandedBytes = $expanded }
+    }
+    finally { $zip.Dispose() }
+}
+
+# Test seam: define the helpers and stop before touching the network or this machine, so the archive
+# bounds can be driven with fixture archives in CI.
+if ($env:OC_ONLINE_HELPERS_ONLY) { return }
+
 # GitHub refuses TLS 1.0/1.1, and a stock Windows PowerShell 5.1 still negotiates those.
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -78,7 +110,7 @@ try {
     }
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
 
-    # Bound what is about to be unpacked, from the archive's own metadata and *before* anything is
+        # Bound what is about to be unpacked, from the archive's own metadata and *before* anything is
     # written to disk: the previous check looked at the downloaded size and then expanded first, so a
     # small 64 MiB archive with a high compression ratio could fill the disk before the entry-count and
     # expanded-byte checks (which ran after the fact) rejected it (R05).
@@ -86,20 +118,7 @@ try {
     if ($archive.Length -le 0 -or $archive.Length -gt 67108864) { throw ('The archive is ' + $archive.Length + ' bytes, which is outside the expected range.') }
     $maxEntries = 5000
     $maxExpandedBytes = 134217728
-    $zipProbe = [IO.Compression.ZipFile]::OpenRead($zip)
-    try {
-        $entryCount = 0
-        $expandedBytes = 0L
-        foreach ($entry in $zipProbe.Entries) {
-            $entryCount++
-            if ($entryCount -gt $maxEntries) { throw ('The archive has more than ' + $maxEntries + ' entries.') }
-            $expandedBytes += [long]$entry.Length
-            if ($expandedBytes -gt $maxExpandedBytes) {
-                throw ('The archive expands to more than ' + [int]($maxExpandedBytes / 1MB) + ' MiB; refusing to unpack it.')
-            }
-        }
-    }
-    finally { $zipProbe.Dispose() }
+    [void](Test-OcPackageArchiveBounds -Path $zip -MaxEntries $maxEntries -MaxExpandedBytes $maxExpandedBytes)
     Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
 
     $roots = @(Get-ChildItem -LiteralPath $dir -Directory)

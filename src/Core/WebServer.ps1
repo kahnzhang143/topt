@@ -1,5 +1,64 @@
 # Local web UI: HttpListener server that reuses the topt kernel.
 
+function New-OcWebStreamLease {
+    # One lease per request that may hold a stream slot. The ownership lives on the lease object rather
+    # than in a counter, and releasing is idempotent, so the same request cannot give its slot back
+    # twice while a request that never reached the stream handler still gives it back at all (T02/T03).
+    # Every path that can end a request - the worker's own finally, the listener when the worker could
+    # not even start, and the reclaim sweep when a worker is force-disposed - calls the single release
+    # below, and the first one to run wins.
+    param($State, [bool]$Stream)
+
+    return @{
+        State    = $State
+        Stream   = [bool]$Stream
+        Released = $false
+    }
+}
+
+function Release-OcWebStreamLease {
+    # Gives a reserved stream slot back exactly once. A reject path, an initialisation failure, a
+    # registration failure and a normal disconnect all end up here, and the flag makes a second call a
+    # no-op - a counter that underflows (hidden by Math.Max) would silently advertise fewer live
+    # streams than there are and admit more than the ceiling.
+    param($Lease)
+
+    if ($null -eq $Lease -or -not $Lease.Stream) { return }
+    $state = $Lease.State
+    if ($null -eq $state) { return }
+    [System.Threading.Monitor]::Enter($state.PendingLock)
+    try {
+        if ($Lease.Released) { return }
+        $Lease.Released = $true
+        $state.SseCount = [Math]::Max(0, [int]$state.SseCount - 1)
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($state.PendingLock)
+    }
+}
+
+function Send-OcWebBusy {
+    # The 503 answer for a refused request, with the message that says which ceiling was hit.
+    param($Context, [string]$Message)
+
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"error":"' + $Message + '"}')
+        $Context.Response.StatusCode = 503
+        $Context.Response.ContentType = 'application/json'
+        Add-OcWebSecurityHeaders -Response $Context.Response
+        $Context.Response.ContentLength64 = $bytes.Length
+        $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    }
+    catch { }
+    finally { try { $Context.Response.Close() } catch { } }
+}
+
+function Send-OcWebForbidden {
+    param($Context, [string]$Reason)
+
+    Send-OcWebResponse -Context $Context -StatusCode 403 -ContentType 'text/plain; charset=utf-8' -Body ('forbidden: ' + $Reason)
+}
+
 function Get-OcWebRoot {
     $root = $script:ModuleRoot
     if (-not $root) { $root = Split-Path -Parent $PSScriptRoot }
@@ -304,6 +363,10 @@ function Clear-OcWebRunspaces {
             if ($stateName -eq 'Completed' -or $stateName -eq 'Failed' -or $stateName -eq 'Stopped') {
                 try { [void]$entry.PowerShell.EndInvoke($entry.Handle) } catch { }
                 try { $entry.PowerShell.Dispose() } catch { }
+                # A worker stopped before its own finally could run (a force-disposed pipeline) still
+                # owns its stream slot; the release is idempotent, so the normal path releases it and
+                # this only catches the cases where that never happened (T02).
+                try { if ($entry.Lease) { Release-OcWebStreamLease -Lease $entry.Lease } } catch { }
                 $list.RemoveAt($index)
             }
         }
@@ -332,11 +395,11 @@ function Clear-OcWebRunspaces {
 }
 
 function Add-OcWebRunspace {
-    param($State, $PowerShell, $Handle)
+    param($State, $PowerShell, $Handle, $Lease = $null)
 
     [System.Threading.Monitor]::Enter($State.PendingLock)
     try {
-        [void]$State.Pending.Add(@{ PowerShell = $PowerShell; Handle = $Handle })
+        [void]$State.Pending.Add(@{ PowerShell = $PowerShell; Handle = $Handle; Lease = $Lease })
     }
     finally {
         [System.Threading.Monitor]::Exit($State.PendingLock)
@@ -1561,13 +1624,9 @@ function Start-OcWebSse {
     }
     finally {
         try { $removed = $null; [void]$State.Clients.TryRemove($clientId, [ref]$removed) } catch { }
-        # Give the stream slot back: the admission control reserved it when this connection was
-        # accepted, and a disconnected page must not keep holding a share of the budget (R15).
-        try {
-            [System.Threading.Monitor]::Enter($State.PendingLock)
-            try { $State.SseCount = [Math]::Max(0, [int]$State.SseCount - 1) } finally { [System.Threading.Monitor]::Exit($State.PendingLock) }
-        }
-        catch { }
+        # The stream slot is NOT released here: the worker that called this owns the lease and
+        # releases it in its own finally, so a request that never reached this handler still gives
+        # its slot back, and one that did cannot give it back twice (T02/T03).
         try { $writer.Dispose() } catch { }
         try { $response.Close() } catch { }
     }
@@ -2574,9 +2633,19 @@ function Start-OcWebServer {
             # short control requests.
             $maxWorkers = 32
             $sseMax = 8
-            $isStream = ($path -eq '/api/stream')
+            # Only a request that can actually become a stream may hold a stream slot: a POST to the
+            # same path, or a GET from a page the origin check refuses, used to reserve one and never
+            # give it back, so eight of them would leave every real stream refused until a restart
+            # (T02). The origin check is the same one the worker applies.
+            $isStream = ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/api/stream')
+            if ($isStream -and (Test-OcWebLocalRequest -Context $context -Port ([int]$state.Port) -State $state)) {
+                Send-OcWebForbidden -Context $context -Reason 'the request is not from a local page'
+                continue
+            }
             $refuseBusy = $false
             $refuseStream = $false
+            # One lease for this request; $null when it can never hold a stream slot.
+            $lease = $null
             $inFlight = 0
             [System.Threading.Monitor]::Enter($state.PendingLock)
             try {
@@ -2587,43 +2656,26 @@ function Start-OcWebServer {
                     # Reserved while the lock is held: the accept loop is serialized, so no second
                     # stream can slip in between the check and the reservation.
                     $state.SseCount = [int]$state.SseCount + 1
+                    $lease = New-OcWebStreamLease -State $state -Stream $true
                 }
             }
             finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
             if ($refuseBusy) {
-                try {
-                    $busy = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many concurrent requests"}')
-                    $context.Response.StatusCode = 503
-                    $context.Response.ContentType = 'application/json'
-                    Add-OcWebSecurityHeaders -Response $context.Response
-                    $context.Response.ContentLength64 = $busy.Length
-                    $context.Response.OutputStream.Write($busy, 0, $busy.Length)
-                }
-                catch { }
-                finally { try { $context.Response.Close() } catch { } }
+                Send-OcWebBusy -Context $context -Message 'busy: too many concurrent requests'
                 continue
             }
             if ($refuseStream) {
-                try {
-                    $busyStream = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many open streams; close a tab and retry"}')
-                    $context.Response.StatusCode = 503
-                    $context.Response.ContentType = 'application/json'
-                    Add-OcWebSecurityHeaders -Response $context.Response
-                    $context.Response.ContentLength64 = $busyStream.Length
-                    $context.Response.OutputStream.Write($busyStream, 0, $busyStream.Length)
-                }
-                catch { }
-                finally { try { $context.Response.Close() } catch { } }
+                Send-OcWebBusy -Context $context -Message 'busy: too many open streams; close a tab and retry'
                 continue
             }
 
-            # Recorded so a worker that cannot even be started can give its SSE reservation back.
-            $workerStream = $isStream
+            # Recorded so the lease can be released on every way this request can end.
+            $workerLease = $lease
             $powerShell = [powershell]::Create()
             $registered = $false
             try {
                 [void]$powerShell.AddScript({
-                    param($Context, $State, $ModuleRoot, $ConfigPath)
+                    param($Context, $State, $ModuleRoot, $ConfigPath, $Lease)
 
                     try {
                         Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
@@ -2656,9 +2708,16 @@ function Start-OcWebServer {
                             catch { }
                         }
                     }
-                }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot).AddArgument([string]$state.ConfigPath)
+                    finally {
+                        # Releases the stream slot exactly once, on every way this request can end -
+                        # the SSE handler finishing, a refusal, a 500, or an exception before the
+                        # stream even started (T02). The release is idempotent, so the listener and
+                        # the reclaim sweep may also call it on the paths where this finally never runs.
+                        Release-OcWebStreamLease -Lease $Lease
+                    }
+                }).AddArgument($context).AddArgument($state).AddArgument($moduleRoot).AddArgument([string]$state.ConfigPath).AddArgument($lease)
                 $handle = $powerShell.BeginInvoke()
-                Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle
+                Add-OcWebRunspace -State $state -PowerShell $powerShell -Handle $handle -Lease $lease
                 $registered = $true
             }
             catch {
@@ -2673,15 +2732,7 @@ function Start-OcWebServer {
                     try { $powerShell.Stop() } catch { }
                     try { $powerShell.Dispose() } catch { }
                 }
-                if ($workerStream) {
-                    # The reservation taken at admission has to be released, or the refused stream
-                    # would permanently consume one of the eight slots.
-                    try {
-                        [System.Threading.Monitor]::Enter($state.PendingLock)
-                        try { $state.SseCount = [Math]::Max(0, [int]$state.SseCount - 1) } finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
-                    }
-                    catch { }
-                }
+                if ($workerLease) { Release-OcWebStreamLease -Lease $workerLease }
                 try { Write-OcLog -Level 'ERROR' -Message ("web: could not start a request worker: " + $_.Exception.Message) } catch { }
                 try { $context.Response.StatusCode = 500 } catch { }
                 finally { try { $context.Response.Close() } catch { } }

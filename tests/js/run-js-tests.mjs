@@ -427,6 +427,8 @@ function createStubElement(tag) {
     disabled: false,
     value: "",
     childrenCount: 0,
+    dataset: {},
+    __handlers: {},
     appendChild: function (child) {
       // Mirrors the DOM: appending an existing node moves it instead of copying it.
       if (child.__parent && child.__parent !== el) {
@@ -439,7 +441,13 @@ function createStubElement(tag) {
     },
     insertBefore: function (child) { return el.appendChild(child); },
     setAttribute: function (name, value) { el.attributes[name] = value; },
-    addEventListener: function (name, handler) { if (name === "click") { el.__click = handler; } },
+    getAttribute: function (name) { return Object.prototype.hasOwnProperty.call(el.attributes, name) ? el.attributes[name] : null; },
+    addEventListener: function (name, handler) {
+      // Every listener is recorded, not just click: a test has to be able to fire the change of a file
+      // input or a keydown, and __click stays for the older cases.
+      el.__handlers[name] = handler;
+      if (name === "click") { el.__click = handler; }
+    },
     get childNodes() { return el.children; },
     classList: {
       add: function (name) { el.classes.add(name); },
@@ -455,13 +463,103 @@ function withStubDom(body) {
   const saved = globalThis.document;
   globalThis.document = {
     createElement: createStubElement,
-    createTextNode: function (text) { return { nodeValue: text, text: String(text) }; }
+    createTextNode: function (text) { return { nodeValue: text, text: String(text) }; },
+    activeElement: null
   };
+  let result;
   try {
-    return body();
-  } finally {
-    globalThis.document = saved;
+    result = body();
   }
+  catch (err) {
+    globalThis.document = saved;
+    throw err;
+  }
+  // An async body has to keep the stub installed until it settles, or a listener that fires in a later
+  // microtask would see the real document again.
+  if (result && typeof result.then === "function") {
+    return Promise.resolve(result).finally(function () { globalThis.document = saved; });
+  }
+  globalThis.document = saved;
+  return result;
+}
+
+// A deferred FileReader: the test decides when a read finishes, which is the only way to hold an
+// attachment "still being read" while the user presses send.
+function installDeferredFileReader() {
+  const saved = globalThis.FileReader;
+  const reads = [];
+  globalThis.FileReader = function () {
+    const reader = this;
+    reader.result = "";
+    reader.onload = null;
+    reader.onerror = null;
+    reader.readAsDataURL = function (file) {
+      reads.push({ file: file, finish: function (data) { reader.result = data; reader.onload(); } });
+    };
+  };
+  return { reads: reads, restore: function () { globalThis.FileReader = saved; } };
+}
+
+function tick() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+
+// A composer with stub elements, so the attachment flows can be driven without a browser.
+function makeComposerHarness(options) {
+  const settings = options || {};
+  const input = createStubElement("textarea");
+  input.value = "";
+  input.selectionStart = 0;
+  input.scrollHeight = 20;
+  input.focus = function () { globalThis.document.activeElement = input; };
+  input.setSelectionRange = function (start) { input.selectionStart = start; };
+  const attachInput = createStubElement("input");
+  attachInput.files = [];
+  attachInput.click = function () {};
+  const toasts = [];
+  const sent = [];
+  const savedWindow = globalThis.window;
+  globalThis.window = { addEventListener: function () {} };
+  const instance = composer.createComposer({
+    input: input,
+    sendBtn: createStubElement("button"),
+    cancelBtn: createStubElement("button"),
+    attachBtn: createStubElement("button"),
+    attachInput: attachInput,
+    attachmentsEl: createStubElement("div"),
+    dropOverlay: createStubElement("div"),
+    hintEl: createStubElement("span"),
+    palette: { isOpen: function () { return false; }, show: function () {}, close: function () {}, keydown: function () { return false; } },
+    toast: function (message, kind) { toasts.push({ message: message, kind: kind, key: keyOf(message) }); },
+    onSend: function (text, images) {
+      sent.push({ text: text, images: images });
+      return settings.onSend ? settings.onSend(text, images) : true;
+    },
+    onLine: function () {},
+    onCancel: function () {}
+  });
+  return {
+    composer: instance,
+    input: input,
+    attachInput: attachInput,
+    toasts: toasts,
+    sent: sent,
+    addFiles: function (files) {
+      attachInput.files = files;
+      attachInput.__handlers.change();
+    },
+    restoreWindow: function () { globalThis.window = savedWindow; }
+  };
+}
+
+function imageFile(name, bytes) { return { name: name, type: "image/png", size: bytes }; }
+
+// The composer toasts a translated string, so a test that wants to name the message has to map it back
+// to the key instead of matching prose.
+function keyOf(message) {
+  const keys = ["toast.imagePending", "toast.imageStale", "toast.imageBudget", "toast.imageType", "toast.imageTooLarge", "toast.attached", "toast.requestFailed"];
+  for (let i = 0; i < keys.length; i++) {
+    if (message === i18n.t(keys[i]) || message.indexOf(i18n.t(keys[i])) === 0) { return keys[i]; }
+  }
+  return message;
 }
 
 function collectNotes(node, found) {
@@ -889,6 +987,214 @@ test('files: sizes and dates format for the file panel', () => {
   assertEqual('', filesModule.formatDate('not-a-date'));
   assertMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, filesModule.formatDate('2026-12-14T05:03:00Z'));
   assertEqual('function', typeof filesModule.createFilesPanel);
+});
+
+/* ---------------- third review: the behavioural cases the old assertions only imitated ---------------- */
+
+test("messages: a tool event with an unknown id must not consume another card", () => {
+  // R12, as behaviour: the previous assertion was a regex over the whole file, which also matched the
+  // vulnerable source (Q01). What decides which card an event closes is this rule.
+  const entries = [{ id: "t1", name: "read" }, { id: "t2", name: "grep" }];
+  assertEqual(1, messages.pendingMatchIndex(entries, "t2", ""), "an id picks its own card");
+  assertEqual(-1, messages.pendingMatchIndex(entries, "t9", ""), "an id that matches nothing matches nothing");
+  assertEqual(-1, messages.pendingMatchIndex([{ id: "", name: "read" }], "t9", ""), "a card without an id is not taken by a named lookup");
+  assertEqual(0, messages.pendingMatchIndex(entries, "", "read"), "without an id the name picks the card");
+  assertEqual(1, messages.pendingMatchIndex(entries, "", "grep"), "the name finds the later card");
+  assertEqual(0, messages.pendingMatchIndex(entries, "", "gone"), "an unknown name falls back to the oldest card");
+  assertEqual(-1, messages.pendingMatchIndex([], "", ""), "an empty turn has nothing to match");
+  assertEqual(-1, messages.pendingMatchIndex(null, "", ""), "a missing list matches nothing");
+});
+
+await testAsync("permission card: a failure after the card was resolved must not re-enable it", async () => {
+  // R21, driven instead of read: the answer travels to the server, the server can answer the question
+  // first (a timeout in another tab, a cancelled turn), and only then can the post fail. The old
+  // assertion was a regex that the vulnerable source matched too (Q01).
+  await withStubDom(async () => {
+    const posts = [];
+    const deferred = [];
+    const errors = [];
+    const card = permission.createPermissionCard(
+      { id: "p3", tool: "bash", action: "bash", arguments: { command: "echo hi" } },
+      {
+        postJson: function (url, payload) {
+          posts.push(payload);
+          return new Promise(function (resolve, reject) { deferred.push({ resolve: resolve, reject: reject }); });
+        },
+        onError: function (err) { errors.push(err); }
+      }
+    );
+    const buttons = [];
+    (function walk(node) {
+      (node.children || []).forEach(function (child) {
+        if (child.tagName === "button") { buttons.push(child); }
+        walk(child);
+      });
+    })(card.el);
+    assert(buttons.length >= 3, "expected the three decision buttons");
+
+    buttons[0].__click();
+    assertEqual(1, posts.length, "the answer is posted once");
+    assertEqual("allow", posts[0].decision, "the clicked decision is what is posted");
+    assert(buttons.every(function (button) { return button.disabled; }), "the buttons lock while the answer travels");
+
+    card.resolve({ allowed: true });
+    assert(!card.isPending(), "the card is resolved");
+    assert(buttons.every(function (button) { return button.disabled; }), "a resolved card stays disabled");
+
+    deferred[0].reject(new Error("the server is gone"));
+    await tick();
+    assert(buttons.every(function (button) { return button.disabled; }), "a late failure must not re-enable a resolved card");
+    assertEqual(0, errors.length, "a resolved card must not report a retryable failure");
+
+    buttons[1].__click();
+    assertEqual(1, posts.length, "a locked card must not post twice");
+
+    // The contrast, so the guard is not simply "never re-enable": an *unresolved* card whose post fails
+    // has to stay retryable.
+    let retryReject = null;
+    const retry = permission.createPermissionCard(
+      { id: "p4", tool: "bash", action: "bash" },
+      { postJson: function () { return new Promise(function (resolve, reject) { retryReject = reject; }); } }
+    );
+    const retryButtons = [];
+    (function walk(node) {
+      (node.children || []).forEach(function (child) {
+        if (child.tagName === "button") { retryButtons.push(child); }
+        walk(child);
+      });
+    })(retry.el);
+    retryButtons[0].__click();
+    assert(retryButtons.every(function (button) { return button.disabled; }), "locked while the answer travels");
+    retryReject(new Error("no server"));
+    await tick();
+    assert(retryButtons.every(function (button) { return !button.disabled; }), "an unanswered card the server refused has to be retryable");
+    assert(retry.isPending(), "and it is still pending");
+  });
+});
+
+await testAsync("composer: a send while an attachment is still being read is refused, not silently emptied (T12)", async () => {
+  // T12: addFiles reserves the budget before the read and pushes the image only afterwards, while submit
+  // looked at busy and the already-attached images only - so sending during a read posted the message
+  // without the image and left it behind for the next one.
+  await withStubDom(async () => {
+    const reader = installDeferredFileReader();
+    const harness = makeComposerHarness();
+    try {
+      harness.addFiles([imageFile("b.png", 2048)]);
+      assertEqual(1, reader.reads.length, "the read started");
+      harness.input.value = "look at this";
+
+      assertEqual(false, harness.composer.submit(), "send has to refuse while an attachment is still being read");
+      assertEqual(0, harness.sent.length, "nothing may be sent without the attachment");
+      assertEqual("toast.imagePending", harness.toasts[harness.toasts.length - 1].key, "the user has to be told why");
+      assertEqual("look at this", harness.input.value, "and the text has to stay in the composer");
+
+      // The read finishes: the image belongs to *this* message, and sending now carries it.
+      reader.reads[0].finish("data:image/png;base64,AAAA");
+      await tick();
+      assert(harness.composer.hasImages(), "the image attaches once its read finishes");
+      assertEqual(true, harness.composer.submit(), "send works once the attachment is ready");
+      assertEqual(1, harness.sent.length, "the message goes out");
+      assertEqual(1, harness.sent[0].images.length, "with the image it was waiting for");
+    } finally {
+      reader.restore();
+      harness.restoreWindow();
+    }
+  });
+});
+
+await testAsync("composer: a failed send does not restore over an attachment still being read (T13)", async () => {
+  // T13: the failure path restored the previous payload whenever no image was attached yet, and an
+  // in-flight read has an empty image list - so the restored payload and the image that finished later
+  // could both be attached, past the request budget the reservation was supposed to protect.
+  await withStubDom(async () => {
+    const reader = installDeferredFileReader();
+    let fail = null;
+    const harness = makeComposerHarness({
+      onSend: function () { return new Promise(function (resolve, reject) { fail = { resolve: resolve, reject: reject }; }); }
+    });
+    try {
+      // Each image has to fit the per-message budget on its own (4 MiB of characters minus a reserve),
+      // while the two together do not: that is the overflow the reservation exists to prevent.
+      harness.addFiles([imageFile("a.png", 2500 * 1024)]);
+      reader.reads[0].finish("data:image/png;base64,AAAA");
+      await tick();
+      assert(harness.composer.hasImages(), "A is attached");
+
+      harness.input.value = "A text";
+      assertEqual(true, harness.composer.submit(), "A is sent");
+      assertEqual(1, harness.sent.length);
+      assert(!harness.composer.hasImages(), "the composer is emptied optimistically");
+
+      // While the send is failing, the user attaches B; its read is still in flight. Both fit the budget
+      // on their own - together they do not, which is what the reservation exists to prevent.
+      harness.addFiles([imageFile("b.png", 2 * 1024 * 1024)]);
+      assertEqual(2, reader.reads.length, "B is being read");
+
+      fail.reject(new Error("the server is gone"));
+      await tick();
+      assert(!harness.composer.hasImages(), "the failed payload must not be restored while B is being read");
+
+      reader.reads[1].finish("data:image/png;base64,BBBB");
+      await tick();
+      assertEqual("A text", harness.input.value, "the text of the failed send is restored");
+      assert(harness.composer.hasImages(), "the image that finished belongs to the composer");
+      assertEqual(true, harness.composer.submit(), "the recovered draft can be sent");
+      assertEqual(2, harness.sent.length, "and it goes out");
+      assertEqual(1, harness.sent[1].images.length, "exactly the attachment that finished travels, not the failed one on top of it");
+      assertEqual("b.png", harness.sent[1].images[0].name, "the image is the one that was still being read");
+      assert(composer.bodyFits(composer.buildChatBody("A text", harness.sent[1].images)), "the recovered draft fits the request budget");
+    } finally {
+      reader.restore();
+      harness.restoreWindow();
+    }
+  });
+});
+
+test("i18n: every key the web code asks for exists in the dictionary", () => {
+  // T10: a de-duplication pass dropped files.title while index.html still referenced it, and nothing
+  // noticed. The keys are collected from the call sites and looked up through the real t().
+  const dynamic = ["tab.", "setting.reasoning.", "adv.group."];
+  const filesInWeb = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".js"); });
+  const missing = [];
+  let checked = 0;
+  filesInWeb.forEach(function (name) {
+    const source = fs.readFileSync(path.join(webDir, name), "utf8");
+    const pattern = /(?:^|[^A-Za-z0-9_.])t\(\s*"([^"]+)"\s*\)/g;
+    let match = pattern.exec(source);
+    while (match) {
+      const key = match[1];
+      if (dynamic.every(function (prefix) { return key.indexOf(prefix) !== 0; })) {
+        checked++;
+        // t() returns the key itself when it is missing, which is exactly the failure being looked for.
+        if (i18n.t(key) === key) { missing.push(name + ": " + key); }
+      }
+      match = pattern.exec(source);
+    }
+  });
+  assert(checked >= 100, "the scan has to find the call sites, found " + checked);
+  assertEqual(0, missing.length, "missing keys: " + missing.join(", "));
+});
+
+test("web modules: every source file parses and imports", () => {
+  // A nested export (or any other syntax error) breaks the whole UI: the browser refuses the module and
+  // nothing renders. messages.js was shipped like that in this round until the suite noticed, so the
+  // check is a permanent one - each file is imported with a stub window/document in place, which is
+  // all app.js and toast.js need to reach their top level.
+  const saved = { window: globalThis.window, document: globalThis.document };
+  globalThis.window = { addEventListener: function () {}, matchMedia: function () { return { matches: false, addEventListener: function () {} }; } };
+  globalThis.document = { createElement: createStubElement, addEventListener: function () {}, querySelector: function () { return null; }, documentElement: { setAttribute: function () {} } };
+  const broken = [];
+  const names = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".js"); });
+  return Promise.all(names.map(function (name) {
+    const url = pathToFileURL(path.join(webDir, name)).href + "?import-check=" + Date.now();
+    return import(url).catch(function (err) { broken.push(name + ": " + err.message.split("\n")[0]); });
+  })).then(function () {
+    globalThis.window = saved.window;
+    globalThis.document = saved.document;
+    assertEqual(0, broken.length, "modules that do not parse: " + broken.join("; "));
+    assert(names.length >= 14, "the scan has to cover the web sources");
+  });
 });
 
 console.log('Final JS tests: '+tests+' Failed: '+failures);

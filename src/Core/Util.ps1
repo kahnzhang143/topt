@@ -493,37 +493,21 @@ function Get-OcStringHash {
 }
 
 function Get-OcFileLockMonitor {
-    # The in-process lock object for $Key, created exactly once. The store lives in AppDomain data
-    # (shared by every runspace of this process; a $script variable would be per runspace and give no
-    # mutual exclusion at all), and the creation of BOTH the store and the per-key object is serialized
-    # by a static gate. Without it, two threads racing the first access could each see "no store" or
-    # "no monitor" and both create one, so they would end up holding *different* monitors and
-    # interleave their read-modify-write - the exact case this fallback exists for, since a named
-    # mutex is not available everywhere (R17).
+    # The in-process lock object for $Key, identical for every caller that asks for the same key.
+    #
+    # The previous version kept a store inside AppDomain data and guarded it with a gate that was
+    # itself created with check-then-act: two threads reaching the first call together could each see
+    # "no gate", each create one, and then hold *different* gates - so the store, and with it the
+    # per-key lock, could still be created twice in exactly the no-mutex case this fallback exists for
+    # (T01). Adding a second gate would just move the same hole.
+    #
+    # Interning is the atomic primitive instead: the CLR's intern table is process-wide and returns the
+    # *same* string instance for equal content, with no initialization step of our own to race over.
+    # A string is a valid monitor target, and the prefix keeps this namespace to ourselves.
     param([string]$Key)
 
-    $gate = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLockGate')
-    if ($null -eq $gate) {
-        $gate = New-Object object
-        [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLockGate', $gate)
-    }
-    [System.Threading.Monitor]::Enter($gate)
-    try {
-        $store = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
-        if ($null -eq $store) {
-            $store = [hashtable]::Synchronized(@{})
-            [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLocks', $store)
-        }
-        $monitor = $store[$Key]
-        if ($null -eq $monitor) {
-            $monitor = New-Object object
-            $store[$Key] = $monitor
-        }
-        return $monitor
-    }
-    finally {
-        [System.Threading.Monitor]::Exit($gate)
-    }
+    if ([string]::IsNullOrEmpty($Key)) { $Key = '' }
+    return [string]::Intern('topt.filelock|' + $Key)
 }
 
 function Invoke-OcFileTransaction {
@@ -540,6 +524,8 @@ function Invoke-OcFileTransaction {
     # Cross-process safety comes from the named mutex below; on a platform where that cannot be
     # created (no named mutexes), only this process's runspaces are serialized - the caller must not
     # promise more than that.
+    # Process-wide (the intern table is CLR-wide), so every runspace of this process locks the same
+    # object, and no initialization step of ours can race.
     $monitor = Get-OcFileLockMonitor -Key $key
 
     $mutex = $null
@@ -677,7 +663,13 @@ function Protect-OcLogText {
 
     $safe = [regex]::Replace($safe, '(?i)\bBearer\s+\S+', 'Bearer [redacted]')
     $safe = [regex]::Replace($safe, '\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)', '[redacted]')
-    $safe = [regex]::Replace($safe, '(?i)((?:api[_-]?key|password|secret|token)\s*[:=]\s*)[^,;\s]+', '$1[redacted]')
+    # JSON-shaped credentials: {"token":"opaque-value"} is not a `name: value` pair in the text sense,
+    # so the assignment pattern below never reached it and an unknown opaque value stayed in the log
+    # (T11).
+    $safe = [regex]::Replace($safe, '(?i)"(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)"\s*:\s*"[^"]*"', '"[redacted]":"[redacted]"')
+    # A quoted value may contain spaces; the old pattern stopped at the first space, so
+    # password="correct horse battery staple" kept everything after the first word (T11).
+    $safe = [regex]::Replace($safe, '(?i)((?:api[_-]?key|apikey|password|secret|token)\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^,;\s]+)', '$1[redacted]')
     # One log line per record, and a huge value (an MCP error body, a stack trace) is capped.
     $safe = $safe -replace '[\r\n]+', ' '
     if ($Limit -gt 0 -and $safe.Length -gt $Limit) { $safe = $safe.Substring(0, $Limit) + '...' }
@@ -696,29 +688,230 @@ function Write-OcLog {
     }
 }
 
+function Start-OcBoundedDrain {
+    # Drains a stream that must be consumed but never accumulated: a redirected pipe fills up and
+    # blocks the writer, while ReadToEnd keeps everything in memory, so this reads fixed chunks in a
+    # small runspace and keeps only the last $MaxChars characters (plus a truncation flag) for
+    # diagnostics. Returns a drain object that Close-OcBoundedDrain disposes.
+    param($Reader, [int]$MaxChars = 8192, [int]$MaxLineChars = 8192)
+
+    $sink = [hashtable]::Synchronized(@{ Text = ''; Truncated = $false })
+    $drain = [powershell]::Create()
+    [void]$drain.AddScript({
+            param($Source, $Target, $KeepChars, $LineChars)
+            $buffer = [char[]]::new(4096)
+            $line = New-Object System.Text.StringBuilder
+            $overlong = $false
+            while ($true) {
+                $count = 0
+                try { $count = $Source.Read($buffer, 0, $buffer.Length) } catch { break }
+                if ($count -le 0) { break }
+                for ($index = 0; $index -lt $count; $index++) {
+                    $character = $buffer[$index]
+                    if ($character -eq "`n") {
+                        $text = $line.ToString()
+                        [void]$line.Clear()
+                        if ($text.EndsWith("`r")) { $text = $text.Substring(0, $text.Length - 1) }
+                        if ($overlong) { $text += ' ...[line truncated]'; $overlong = $false }
+                        $all = [string]$Target.Text + $text + "`n"
+                        if ($all.Length -gt $KeepChars) { $all = $all.Substring($all.Length - $KeepChars); $Target.Truncated = $true }
+                        $Target.Text = $all
+                    }
+                    elseif ($line.Length -ge $LineChars) {
+                        $overlong = $true
+                    }
+                    else {
+                        [void]$line.Append($character)
+                    }
+                }
+            }
+            # The last, unterminated line is flushed after all: an error message that never wrote a
+            # newline is exactly the diagnostic this keeps for, and dropping it made the tail lie.
+            if ($line.Length -gt 0) {
+                $text = $line.ToString()
+                [void]$line.Clear()
+                if ($overlong) { $text += ' ...[line truncated]' }
+                $all = [string]$Target.Text + $text
+                if ($all.Length -gt $KeepChars) { $all = $all.Substring($all.Length - $KeepChars); $Target.Truncated = $true }
+                $Target.Text = $all
+            }
+        }).AddArgument($Reader).AddArgument($sink).AddArgument([Math]::Max(1024, $MaxChars)).AddArgument([Math]::Max(256, $MaxLineChars))
+
+    $handle = $null
+    $started = $false
+    try {
+        $handle = $drain.BeginInvoke()
+        $started = $true
+    }
+    catch { $started = $false }
+    if (-not $started) {
+        # A drain that never started still has to be disposed here, or the runspace leaks (the caller
+        # only ever sees the object it was handed).
+        try { $drain.Dispose() } catch { }
+        return @{ PowerShell = $null; Handle = $null; Sink = $sink; Started = $false }
+    }
+    return @{ PowerShell = $drain; Handle = $handle; Sink = $sink; Started = $true }
+}
+
+function Close-OcBoundedDrain {
+    # Disposes a bounded drain without ever waiting indefinitely: the pipeline is waited for with a
+    # deadline, stopped if it is still blocked (its reader cannot return while the writer still holds
+    # the pipe), and EndInvoke is only called once the handle actually completed - EndInvoke on an
+    # unfinished handle, or Task.Result, would block with no bound at all (T05/T08).
+    param($Drain, [int]$WaitMs = 2000)
+
+    if ($null -eq $Drain) { return }
+    $powerShell = $Drain.PowerShell
+    if (-not $powerShell) { return }
+
+    $completed = $false
+    if ($Drain.Handle) {
+        try { $completed = $Drain.Handle.AsyncWaitHandle.WaitOne([Math]::Max(1, $WaitMs)) } catch { $completed = $false }
+        if (-not $completed) {
+            try { $powerShell.Stop() } catch { }
+            try { $completed = $Drain.Handle.AsyncWaitHandle.WaitOne(1000) } catch { $completed = $false }
+        }
+        if ($completed) { try { [void]$powerShell.EndInvoke($Drain.Handle) } catch { } }
+    }
+    try { $powerShell.Dispose() } catch { }
+    $Drain.PowerShell = $null
+    $Drain.Handle = $null
+}
+
+function Get-OcBoundedDrainText {
+    param($Drain)
+
+    if ($null -eq $Drain -or -not $Drain.Sink) { return '' }
+    $text = ''
+    try { $text = [string]$Drain.Sink.Text } catch { $text = '' }
+    if ($text -and $Drain.Sink.Truncated) { return ('...[truncated] ' + $text) }
+    return $text
+}
+
+function ConvertTo-OcProcessTime {
+    # CIM hands back a DateTime on PS 7 and a DMTF string on 5.1; $null when it cannot be read. The
+    # result is always local wall-clock time, which is the frame every caller compares in.
+    param($Value)
+
+    if ($null -eq $Value) { return $null }
+    $time = $null
+    try {
+        if ($Value -is [datetime]) { $time = $Value }
+        else {
+            try { $time = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$Value) }
+            catch { try { $time = [datetime]$Value } catch { $time = $null } }
+        }
+    }
+    catch { $time = $null }
+    if ($null -eq $time) { return $null }
+    # Normalized to local wall-clock exactly once: a UTC value is converted, and a value with no kind is
+    # taken to be the wall-clock time it looks like. Calling ToLocalTime() on the latter shifted it by the
+    # machine's offset again, because the DMTF converter has already applied the offset the string itself
+    # carries and handed back wall-clock time - so a Windows PowerShell 5.1 machine with a string-shaped
+    # creation time compared times hours apart and could not claim its own descendants (T07).
+    try {
+        if ($time.Kind -eq [System.DateTimeKind]::Utc) { $time = $time.ToLocalTime() }
+        elseif ($time.Kind -eq [System.DateTimeKind]::Unspecified) { $time = [datetime]::SpecifyKind($time, [System.DateTimeKind]::Local) }
+    }
+    catch { }
+    return $time
+}
+
+function Get-OcProcessLifetime {
+    # The window a process actually existed in. Read before the object is disposed, and $null when it
+    # cannot be read: a cleanup that cannot prove ownership must not kill anything (T07).
+    #
+    # A process that is still running has no exit time yet, so its window ends "now" - an exit time
+    # that cannot be read because there is none is not the same as an unreadable identity, and treating
+    # the two alike made a live tree's own descendants unprovable.
+    param($Process)
+
+    $start = $null
+    $end = $null
+    try { $start = ConvertTo-OcProcessTime -Value $Process.StartTime } catch { $start = $null }
+    try { $end = ConvertTo-OcProcessTime -Value $Process.ExitTime } catch { $end = $null }
+    if ($null -eq $end) {
+        $running = $false
+        try { $running = -not $Process.HasExited } catch { $running = $false }
+        if ($running) { $end = (Get-Date) }
+    }
+    return @{ Start = $start; End = $end }
+}
+
+function Select-OcOwnedProcesses {
+    # The ownership rule on its own, as a pure function of the candidate list and the root's lifetime,
+    # so it can be tested with synthetic entries (a recycled pid's children) instead of by killing real
+    # processes. A candidate belongs to the root only when its creation time is *inside* the interval
+    # the root existed; a time that cannot be read is not owned, because unprovable ownership must
+    # never be settled by stopping a process (T07).
+    param($Children, $WindowStart, $WindowEnd)
+
+    $owned = @()
+    $from = $null
+    $to = $null
+    # Both sides of the comparison go through the same normalizer, so a caller that hands in a UTC or
+    # unspecified window still compares like-for-like with the candidates' times (which are localized
+    # here) instead of silently agreeing on nothing.
+    try { if ($WindowStart) { $from = ConvertTo-OcProcessTime -Value $WindowStart } } catch { $from = $null }
+    try { if ($WindowEnd) { $to = ConvertTo-OcProcessTime -Value $WindowEnd } } catch { $to = $null }
+    if (-not $from -or -not $to) { return $owned }
+    # A small grace only around the root's own boundaries (scheduling jitter), never an open-ended
+    # lower bound.
+    $from = $from.AddSeconds(-2)
+    $to = $to.AddSeconds(2)
+
+    foreach ($child in @($Children)) {
+        if (-not $child -or -not $child.ProcessId) { continue }
+        $created = ConvertTo-OcProcessTime -Value $child.CreationDate
+        if (-not $created) { continue }
+        if ($created -lt $from -or $created -gt $to) { continue }
+        $name = ''
+        try { $name = [System.IO.Path]::GetFileNameWithoutExtension([string]$child.Name) } catch { $name = '' }
+        $owned += @{ id = [int]$child.ProcessId; name = $name }
+    }
+    return $owned
+}
+
 function Stop-OcProcessTree {
     # Stops a process and its descendants. MCP servers are usually started through a
     # wrapper (cmd /c npx.cmd ...), so killing only the wrapper would leave the real
     # server (node.exe) running as an orphan.
+    #
+    # The root is validated before its children are touched: the process may already be
+    # gone and Windows may have recycled its id, and in that case the "children" belong
+    # to an unrelated program which must not be killed.
+    #
+    # The same rule has to hold one level down as well, which the walk did not do before (T07):
+    # Windows keeps the recorded parent id of a process whose parent has already exited, so
+    # querying *this* id's children also returns the system's own processes - csrss, winlogon and
+    # dwm all record the (long dead, since recycled) session manager id - and the previous code
+    # then tried to stop them. Only candidates created inside the root's own lifetime are its
+    # children.
     param([int]$ProcessId, [string]$ExpectedName = '')
 
     if ($ProcessId -le 0) { return }
 
-    # The root is validated before its children are touched: the process may already be
-    # gone and Windows may have recycled its id, and in that case the "children" belong
-    # to an unrelated program which must not be killed.
     $process = $null
     try { $process = Get-Process -Id $ProcessId -ErrorAction Stop }
     catch { return }
     if ($ExpectedName -and $process.ProcessName -ne $ExpectedName) { return }
 
-    $children = @()
-    try {
-        $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $ProcessId) -ErrorAction SilentlyContinue)
-    }
-    catch { }
-    foreach ($child in $children) {
-        if ($child -and $child.ProcessId) { Stop-OcProcessTree -ProcessId ([int]$child.ProcessId) }
+    # Read while the object is still usable: a candidate outside this interval belongs to whatever
+    # holds the id now. With no readable window nothing below the root can be proven to belong to it,
+    # so only the root itself is stopped.
+    $lifetime = $null
+    try { $lifetime = Get-OcProcessLifetime -Process $process } catch { $lifetime = $null }
+    if ($lifetime -and $lifetime.Start -and $lifetime.End) {
+        $children = @()
+        try {
+            $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $ProcessId) -ErrorAction SilentlyContinue)
+        }
+        catch { }
+        $owned = @()
+        try { $owned = @(Select-OcOwnedProcesses -Children $children -WindowStart $lifetime.Start -WindowEnd $lifetime.End) } catch { $owned = @() }
+        foreach ($child in $owned) {
+            if ($child -and $child.id) { Stop-OcProcessTree -ProcessId ([int]$child.id) }
+        }
     }
     try { Stop-Process -Id $ProcessId -Force } catch { }
 }
@@ -1352,33 +1545,37 @@ function Get-OcTempPath {
 }
 
 function Get-OcFileLineCount {
-    # Streamed in fixed chunks rather than ReadAllLines or ReadLine: the first built the whole file
-    # as a string[] just to count it, and the second still allocated one string as large as the
-    # longest line, so a single huge line cost as much memory as the whole file (R06). Counting the
-    # terminators in a small buffer costs a constant amount of memory whatever the file looks like.
-    # CR, LF and CRLF each end exactly one line, and a final line without a terminator still counts.
+    # Streamed in fixed chunks and decoded, not counted as raw bytes (R06/T09). The byte scan was
+    # constant-memory but it broke the decoding contract: a UTF-16LE file is mostly NUL bytes, so every
+    # terminator counted twice and the trailing NUL added a phantom line, and a file holding only a
+    # BOM counted as one line instead of zero. A StreamReader detects the BOM and decodes to characters,
+    # and counting characters in a fixed buffer neither allocates a line (which ReadLine would) nor the
+    # whole file (which ReadAllLines would).
     # An unreadable file reports $null - "unknown" - instead of 0, which used to be indistinguishable
     # from a genuinely empty file.
     param([string]$Path)
 
+    $reader = $null
     $stream = $null
     try {
         $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $buffer = New-Object byte[] 8192
+        # Default StreamReader behaviour: UTF-8 unless a BOM says otherwise (UTF-8/UTF-16LE/UTF-16BE).
+        $reader = New-Object System.IO.StreamReader($stream)
+        $buffer = [char[]]::new(8192)
         $count = 0
         $lastWasCr = $false
         $sawAny = $false
         while ($true) {
-            $read = $stream.Read($buffer, 0, $buffer.Length)
+            $read = $reader.Read($buffer, 0, $buffer.Length)
             if ($read -le 0) { break }
             for ($index = 0; $index -lt $read; $index++) {
-                $byte = $buffer[$index]
+                $character = $buffer[$index]
                 $sawAny = $true
-                if ($byte -eq 13) {
+                if ($character -eq "`r") {
                     $count++
                     $lastWasCr = $true
                 }
-                elseif ($byte -eq 10) {
+                elseif ($character -eq "`n") {
                     # LF directly after a CR belongs to that CRLF, which is already counted.
                     if (-not $lastWasCr) { $count++ }
                     $lastWasCr = $false
@@ -1388,23 +1585,16 @@ function Get-OcFileLineCount {
                 }
             }
         }
-        # A non-empty file whose last byte is not a terminator has one more (unterminated) line.
-        if ($sawAny -and -not $lastWasCr) {
-            $tail = 0
-            try {
-                $stream.Seek(-1, [System.IO.SeekOrigin]::End) | Out-Null
-                $tail = $stream.ReadByte()
-            }
-            catch { $tail = -1 }
-            if ($tail -ne 10 -and $tail -ne 13) { $count++ }
-        }
+        # A non-empty file whose last character is not a terminator has one more (unterminated) line.
+        if ($sawAny -and -not $lastWasCr -and $character -ne "`n") { $count++ }
         return $count
     }
     catch {
         return $null
     }
     finally {
-        if ($stream) { try { $stream.Dispose() } catch { } }
+        if ($reader) { try { $reader.Dispose() } catch { } }
+        elseif ($stream) { try { $stream.Dispose() } catch { } }
     }
 }
 
