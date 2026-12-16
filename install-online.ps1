@@ -110,7 +110,7 @@ try {
     }
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
 
-        # Bound what is about to be unpacked, from the archive's own metadata and *before* anything is
+    # Bound what is about to be unpacked, from the archive's own metadata and *before* anything is
     # written to disk: the previous check looked at the downloaded size and then expanded first, so a
     # small 64 MiB archive with a high compression ratio could fill the disk before the entry-count and
     # expanded-byte checks (which ran after the fact) rejected it (R05).
