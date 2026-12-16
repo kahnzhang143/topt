@@ -6,7 +6,7 @@ import { getJson, postJson, connectStream, postSessionChange, setSessionVersion,
 import { createTranscript, cacheHitPercent, formatDuration } from "./messages.js";
 import { createSidebar } from "./sidebar.js";
 import { createFilesPanel } from "./files.js";
-import { createComposer } from "./composer.js";
+import { createComposer, buildChatBody } from "./composer.js";
 import { createSettings } from "./settings.js";
 import { createPalette, createDispatcher, loadCommands, getCommands, createCommandBar } from "./commands.js";
 import { toast, toastError } from "./toast.js";
@@ -752,13 +752,12 @@ function sendMessage(text, images) {
   // The accepted id is not known yet: the new turn's events may already be arriving, so they
   // are held instead of being read as stale (see turngate.js).
   beginRequest(state);
-  const body = { text: text };
-  if (images && images.length) {
-    body.images = images.map(function (image) {
-      return { name: image.name, mediaType: image.mediaType, data: image.data };
-    });
-  }
-  postJson("/api/chat", body).then(function (result) {
+  // Built by the same helper the composer measured, so the checked body is the posted body (R09).
+  const body = buildChatBody(text, images);
+  // The chain has to be returned: the composer awaits it to learn whether the turn was accepted,
+  // and without the return its `.then(accepted)` receives undefined (wrapped into a completed
+  // promise), so a failed send never put the text and attachments back (B23/R01).
+  return postJson("/api/chat", body).then(function (result) {
     if (result && result.error) {
       transcript.showError(result.error);
       endRequest(state);

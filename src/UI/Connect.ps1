@@ -389,7 +389,6 @@ function Connect-OcExistingProvider {
     $builtin = $null
     if ($builtins.ContainsKey($ProviderId)) { $builtin = $builtins[$ProviderId] }
     $newProvider = Normalize-OcProvider -Id $ProviderId -Raw $raw -Builtin $builtin
-    $config.providers[$ProviderId] = $newProvider
 
     $persistProvider = $false
     if ($store -in @('encrypted', 'plain', 'env')) { $persistProvider = $true }
@@ -397,38 +396,51 @@ function Connect-OcExistingProvider {
     elseif ($baseInput) { $persistProvider = $true }
     $persistModel = $persistProvider -or ($store -eq 'keep')
 
+    # The runtime configuration is only replaced once the persistent write has succeeded. It used to
+    # be replaced before the encryption that can fail, so a failure printed "Nothing was saved" while
+    # the current session was already using the unconfirmed provider and key (R16). The 'session'
+    # choice is the one case where the in-memory change IS the product: it is deliberately not
+    # persisted.
+    $commitRuntime = $true
     if ($persistProvider) {
-        $patch = @{
-            type    = $newProvider.type
-            baseURL = $baseURL
-        }
-        if ($newProvider.requiresKey -eq $false) { $patch.requiresKey = $false }
-        if ($keyProvided) {
-            if ($store -eq 'encrypted') {
-                try { $storedKey = Protect-OcSecret -PlainText $key }
-                catch {
-                    Write-OcError $_.Exception.Message
-                    Write-OcInfo 'Nothing was saved. Pick plain-text storage for this provider if you accept an unencrypted key, or set the key through an environment variable.'
-                    return
+        try {
+            $patch = @{
+                type = $newProvider.type
+                baseURL = $baseURL
+            }
+            if ($newProvider.requiresKey -eq $false) { $patch.requiresKey = $false }
+            if ($keyProvided) {
+                if ($store -eq 'encrypted') {
+                    $storedKey = Protect-OcSecret -PlainText $key
+                    $patch.apiKey = $storedKey
                 }
-                $patch.apiKey = $storedKey
+                elseif ($store -eq 'plain') {
+                    $patch.apiKey = $key
+                }
             }
-            elseif ($store -eq 'plain') {
-                $patch.apiKey = $key
+            $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patch } }
+            if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
+                Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
+            }
+            elseif ($keyProvided -and $store -eq 'plain') {
+                Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
+            }
+            else {
+                Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
             }
         }
-        $path = Save-OcUserConfig -Patch @{ providers = @{ $ProviderId = $patch } }
-        if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
-            Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
-        }
-        elseif ($keyProvided -and $store -eq 'plain') {
-            Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
-        }
-        else {
-            Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
+        catch {
+            # Nothing was persisted, so nothing may be activated either: the caller keeps the
+            # provider it had.
+            Write-OcError $_.Exception.Message
+            Write-OcInfo 'Nothing was saved and the current session is unchanged. Pick plain-text storage for this provider if you accept an unencrypted key, or set the key through an environment variable.'
+            $commitRuntime = $false
         }
     }
-    elseif ($store -eq 'session' -and $keyProvided) {
+    if ($commitRuntime) { $config.providers[$ProviderId] = $newProvider }
+    else { return }
+
+    if ($store -eq 'session' -and $keyProvided) {
         Write-OcInfo 'The new key is active for this session only.'
     }
 
@@ -581,18 +593,30 @@ function Connect-OcCustomProvider {
     if ($keyProvided -and -not $memoryPatch.ContainsKey('apiKey')) {
         $memoryPatch.apiKey = $key
     }
-    $config.providers[$id] = Normalize-OcProvider -Id $id -Raw $memoryPatch -Builtin $null
+    $memoryProvider = Normalize-OcProvider -Id $id -Raw $memoryPatch -Builtin $null
 
+    # Same rule as the built-in flow: the session only starts using the provider once the persistent
+    # write has succeeded. A failed save must not leave the current session on a provider the user
+    # was told was not saved (R16). 'Session only' is the deliberate exception - there the in-memory
+    # change is the whole point.
+    $commitRuntime = $true
     if ($saveProvider) {
-        $path = Save-OcUserConfig -Patch @{ providers = @{ $id = $patch } }
-        if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
-            Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
+        try {
+            $path = Save-OcUserConfig -Patch @{ providers = @{ $id = $patch } }
+            if ($keyProvided -and $store -eq 'encrypted' -and $patch.apiKey -and $patch.apiKey.StartsWith('dpapi:')) {
+                Write-OcSuccess (Get-OcText 'Saved provider and DPAPI-encrypted key to {0}' $path)
+            }
+            elseif ($keyProvided -and $store -eq 'plain') {
+                Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
+            }
+            else {
+                Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
+            }
         }
-        elseif ($keyProvided -and $store -eq 'plain') {
-            Write-OcWarning (Get-OcText 'Saved provider and plain-text key to {0}' $path)
-        }
-        else {
-            Write-OcSuccess (Get-OcText 'Saved provider to {0}' $path)
+        catch {
+            Write-OcError $_.Exception.Message
+            Write-OcInfo 'Nothing was saved and the current session is unchanged.'
+            $commitRuntime = $false
         }
     }
     else {
@@ -601,6 +625,8 @@ function Connect-OcCustomProvider {
             Write-OcWarning 'Because the provider is session-only, the key will not be written to config.'
         }
     }
+    if ($commitRuntime) { $config.providers[$id] = $memoryProvider }
+    else { return }
 
     if ($store -eq 'session' -and $keyProvided) {
         Write-OcInfo 'The new key is active for this session only.'

@@ -53,11 +53,20 @@ function Receive-OcPackageDownload {
         if ($target -notmatch '^https://') {
             throw ('The package URL resolved to a non-HTTPS address (' + $target + '); refusing the downgrade.')
         }
+        # The whole-transfer budget covers the hop and the response wait too, not only the body read:
+        # five slow HTTPS hops plus the final header wait could otherwise far exceed MaxDownloadSeconds
+        # before the body budget ever got a chance to object (R04).
+        $remainingMs = Get-OcPackageReadBudgetMs -TimeoutSec $TimeoutSec -ElapsedSeconds $watch.Elapsed.TotalSeconds
+        if ($remainingMs -le 0) {
+            throw ('Package download exceeded the ' + $TimeoutSec + ' second limit while following redirects; the transfer was stopped.')
+        }
         $request = [Net.HttpWebRequest]::Create($target)
         $request.Method = 'GET'
         $request.AllowAutoRedirect = $false
-        $request.Timeout = [Math]::Max(1000, $TimeoutSec * 1000)
-        $request.ReadWriteTimeout = [Math]::Max(1000, $TimeoutSec * 1000)
+        # Never longer than what is left of the budget.
+        $hopTimeoutMs = [Math]::Max(1000, [Math]::Min($remainingMs, $TimeoutSec * 1000))
+        $request.Timeout = $hopTimeoutMs
+        $request.ReadWriteTimeout = $hopTimeoutMs
         $location = $null
         $answer = $null
         try {

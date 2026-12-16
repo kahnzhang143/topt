@@ -572,6 +572,9 @@ function Start-OcMcpServer {
         NextId    = 1
         Timeout   = (Get-OcMcpTimeout -Config $Config)
         Tools     = @()
+        # Recorded at launch: cleanup uses it to recognize this server's own descendants even after
+        # the wrapper process is gone (see Get-OcMcpDescendantProcesses).
+        StartedAt = (Get-Date)
     }
 
     # Keep draining stderr, but bounded. A redirected but unread pipe fills up (4 KB) and
@@ -617,17 +620,21 @@ function Start-OcMcpServer {
             }
         }).AddArgument($process.StandardError).AddArgument($stdErrState).AddArgument(8192)
         $server.StdErrDrain = $drain
-        [void]$drain.BeginInvoke()
+        $server.StdErrHandle = $drain.BeginInvoke()
     }
     catch {
         # Without a drain a chatty server fills the 4 KB stderr pipe and blocks forever, so the
-        # first request would time out with no explanation. Say why instead, and do not leave
-        # the half-built runspace or the process behind. The process is stopped first for the
-        # same reason as in the handshake failure below: disposing a drain that is already
-        # blocked reading stderr would wait for that read to return.
-        try { if (-not $process.HasExited) { $process.Kill() } } catch { }
-        if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
+        # first request would time out with no explanation. Say why instead, and do not leave the
+        # half-built runspace or the process behind. The process is stopped first for the same
+        # reason as in the handshake failure below: disposing a drain that is already blocked reading
+        # stderr would wait for that read to return. The drain this block created is disposed even
+        # when it never made it onto the server object (R07).
+        try { Stop-OcMcpProcessTree -Server $server } catch { }
+        Close-OcMcpDrain -Server $server
+        try { if ($drain) { if ($server.StdErrHandle) { [void]$drain.EndInvoke($server.StdErrHandle) } } } catch { }
+        try { if ($drain) { $drain.Dispose() } } catch { }
         $server.StdErrDrain = $null
+        $server.StdErrHandle = $null
         try { $process.Dispose() } catch { }
         throw "MCP server '$Name' started but its stderr could not be drained: $($_.Exception.Message)"
     }
@@ -654,20 +661,15 @@ function Start-OcMcpServer {
     }
     catch {
         # The server is only registered once initialize and tools/list have succeeded, so
-        # Stop-OcMcpServer cannot clean it up from here: a failed handshake has to stop the
-        # whole process tree and dispose the stderr drain itself, or every retry leaks both
-        # (the configured command is usually a wrapper, so the real server is a child).
-        # The order matters: the drain is blocked reading stderr, so it is disposed only after
-        # the process is gone and its pipe has closed - disposing it first waits forever for a
-        # read that cannot return while the server is still alive.
-        try {
-            if (-not $process.HasExited) {
-                Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName)
-                $process.WaitForExit(2000) | Out-Null
-            }
-        }
-        catch { }
-        if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
+        # Stop-OcMcpServer cannot clean it up from here: a failed handshake has to stop the whole
+        # process tree and dispose the stderr drain itself, or every retry leaks both (the configured
+        # command is usually a wrapper, so the real server is a child). The order matters: the drain
+        # is blocked reading stderr, so it is closed only after the process is gone and its pipe has
+        # closed - closing it first waits forever for a read that cannot return while the server is
+        # still alive. The tree stop no longer depends on the wrapper still running: a wrapper that
+        # exited on its own would otherwise leave the real server behind (R07).
+        try { Stop-OcMcpProcessTree -Server $server } catch { }
+        Close-OcMcpDrain -Server $server
         try { $process.Dispose() } catch { }
         throw
     }
@@ -729,6 +731,92 @@ function Invoke-OcMcpTool {
     return ($prefix + ($parts -join "`n"))
 }
 
+function Get-OcMcpDescendantProcesses {
+    # Descendants of a root pid that may already be gone. Windows keeps ParentProcessId pointing at the
+    # (now dead) root, so a child can still be found after the wrapper exited - which matters because
+    # the configured command is usually a wrapper and the real server is its child: with the root gone,
+    # a cleanup that only stopped "the process" left that server holding the stderr pipe (R07). Only
+    # processes created at or after the recorded start time are taken, so a recycled pid cannot pull
+    # in something unrelated.
+    param([int]$RootId, $StartedAt = $null)
+
+    $result = @()
+    if ($RootId -le 0) { return $result }
+    try {
+        $children = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $RootId) -ErrorAction SilentlyContinue)
+    }
+    catch { return $result }
+
+    $start = $null
+    try { if ($StartedAt) { $start = [datetime]$StartedAt } } catch { $start = $null }
+
+    foreach ($child in $children) {
+        if (-not $child -or -not $child.ProcessId) { continue }
+        if ($start) {
+            # CIM hands back a DateTime on PS 7 and a DMTF string on 5.1; a value that cannot be read
+            # is not filtered on, since dropping the child would be the leak this fixes.
+            $created = $null
+            try {
+                $rawCreated = $child.CreationDate
+                if ($rawCreated -is [datetime]) { $created = $rawCreated }
+                elseif ($rawCreated) {
+                    try { $created = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$rawCreated) }
+                    catch { try { $created = [datetime]$rawCreated } catch { $created = $null } }
+                }
+            }
+            catch { $created = $null }
+            if ($created) {
+                try { $created = $created.ToLocalTime() } catch { }
+                if ($created -lt ($start.AddSeconds(-5))) { continue }
+            }
+        }
+        $name = ''
+        try { $name = [System.IO.Path]::GetFileNameWithoutExtension([string]$child.Name) } catch { $name = '' }
+        $result += @{ id = [int]$child.ProcessId; name = $name }
+    }
+    return $result
+}
+
+function Stop-OcMcpProcessTree {
+    # Stops the server process and its descendants. The root is validated before its children are
+    # touched, and when the root has already exited its recorded descendants are stopped instead of
+    # returning early - otherwise a wrapper that died first would leak the real server.
+    param($Server)
+
+    if ($null -eq $Server -or $null -eq $Server.Process) { return }
+    $process = $Server.Process
+    $rootId = 0
+    $rootName = ''
+    try { $rootId = [int]$process.Id } catch { $rootId = 0 }
+    try { $rootName = [string]$process.ProcessName } catch { $rootName = '' }
+    if ($rootId -le 0) { return }
+
+    $alive = $false
+    try { $alive = -not $process.HasExited } catch { $alive = $false }
+    if ($alive) {
+        Stop-OcProcessTree -ProcessId $rootId -ExpectedName $rootName
+        try { $process.WaitForExit(2000) | Out-Null } catch { }
+        return
+    }
+
+    foreach ($child in @(Get-OcMcpDescendantProcesses -RootId $rootId -StartedAt $Server.StartedAt)) {
+        Stop-OcProcessTree -ProcessId ([int]$child.id) -ExpectedName ([string]$child.name)
+    }
+}
+
+function Close-OcMcpDrain {
+    # Disposes the stderr drain and its async handle. Callers stop the process first: this waits on a
+    # read that cannot return while the server is still alive.
+    param($Server)
+
+    if ($null -eq $Server -or -not $Server.StdErrDrain) { return }
+    $drain = $Server.StdErrDrain
+    try { if ($Server.StdErrHandle) { [void]$drain.EndInvoke($Server.StdErrHandle) } } catch { }
+    try { $drain.Dispose() } catch { }
+    $Server.StdErrDrain = $null
+    $Server.StdErrHandle = $null
+}
+
 function Stop-OcMcpServer {
     param([string]$Name)
 
@@ -743,19 +831,12 @@ function Stop-OcMcpServer {
         if ($existing -and $existing.source -eq 'mcp') { $script:Tools.Remove([string]$toolName) }
     }
     $server.Tools = @()
-    if ($server.Process) {
-        try {
-            if (-not $server.Process.HasExited) {
-                # Kill the tree: the configured command is often a wrapper (cmd /c npx)
-                # and the real server would survive a plain Kill.
-                Stop-OcProcessTree -ProcessId ([int]$server.Process.Id) -ExpectedName ([string]$server.Process.ProcessName)
-                $server.Process.WaitForExit(2000) | Out-Null
-            }
-        }
-        catch { }
-        try { $server.Process.Dispose() } catch { }
-    }
-    if ($server.StdErrDrain) { try { $server.StdErrDrain.Dispose() } catch { } }
+    # The configured command is often a wrapper (cmd /c npx), and the real server would survive a
+    # plain Kill, so the tree is stopped - including descendants left behind by a wrapper that
+    # already exited.
+    try { Stop-OcMcpProcessTree -Server $server } catch { }
+    try { if ($server.Process) { $server.Process.Dispose() } } catch { }
+    Close-OcMcpDrain -Server $server
     $script:McpServers.Remove($Name)
 }
 

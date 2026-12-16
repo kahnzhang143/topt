@@ -251,6 +251,12 @@ function Get-RealDirectoryPath {
             catch { }
             if ($linkType -eq 'Junction' -or $linkType -eq 'SymbolicLink') {
                 if (-not $target) { return '' }
+                # A relative target is relative to the directory holding the link, not to the process's
+                # current directory: without the join, a relative symlink resolved to a different place
+                # than the one the guard then checked (R19).
+                if (-not [System.IO.Path]::IsPathRooted($target)) {
+                    $target = Join-Path ([System.IO.Path]::GetDirectoryName($candidate)) $target
+                }
                 $followed = Get-NormalizedDirectory -Path $target
                 if (-not $followed) { return '' }
                 # Restart the walk from the target, so the target's own ancestors are checked too.

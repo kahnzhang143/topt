@@ -108,6 +108,10 @@ export function createPermissionCard(spec, hooks) {
     const payload = { id: id, decision: decision };
     if (canEdit && input && input.value.trim()) { payload.command = input.value.trim(); }
     postJson("/api/permission", payload).catch(function (err) {
+      // A card that was already resolved (timeout, cancel, another tab) stays resolved: re-enabling
+      // its buttons would offer to submit an answer for a question the server no longer has, and the
+      // displayed state would disagree with it (R21).
+      if (resolved) { return; }
       locked = false;
       setEnabled(true);
       if (events.onError) { events.onError(err); }

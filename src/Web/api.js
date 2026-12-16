@@ -117,18 +117,22 @@ export async function copyText(text) {
       return true;
     } catch (err) { /* fall through to the legacy path */ }
   }
+  // The temporary textarea is removed in a finally: the legacy path can throw at execCommand (a
+  // policy that forbids copying), and leaving the element behind left one hidden node per failure
+  // (R14).
+  let area = null;
   try {
-    const area = document.createElement("textarea");
+    area = document.createElement("textarea");
     area.value = value;
     area.setAttribute("readonly", "readonly");
     area.style.position = "fixed";
     area.style.opacity = "0";
     document.body.appendChild(area);
     area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
+    return document.execCommand("copy");
   } catch (err) {
     return false;
+  } finally {
+    if (area && area.parentNode) { area.parentNode.removeChild(area); }
   }
 }

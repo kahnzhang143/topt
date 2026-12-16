@@ -645,7 +645,13 @@ export function createTranscript(options) {
       for (let i = 0; i < turn.pending.length; i++) {
         if (turn.pending[i].el.getAttribute("data-id") === id) { return turn.pending.splice(i, 1)[0]; }
       }
+      // An explicit id that matches nothing is not a licence to consume a different card. Falling
+      // through to a name or FIFO match would complete somebody else's running card - a duplicate or
+      // late event for one tool would close another, and the queue would drift for every later event
+      // (R12).
+      return null;
     }
+    // Only the legacy protocol, which sends no id at all, falls back to a name or the oldest card.
     for (let i = 0; i < turn.pending.length; i++) {
       if (!name || turn.pending[i].name === name) { return turn.pending.splice(i, 1)[0]; }
     }

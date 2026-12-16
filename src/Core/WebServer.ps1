@@ -1561,6 +1561,13 @@ function Start-OcWebSse {
     }
     finally {
         try { $removed = $null; [void]$State.Clients.TryRemove($clientId, [ref]$removed) } catch { }
+        # Give the stream slot back: the admission control reserved it when this connection was
+        # accepted, and a disconnected page must not keep holding a share of the budget (R15).
+        try {
+            [System.Threading.Monitor]::Enter($State.PendingLock)
+            try { $State.SseCount = [Math]::Max(0, [int]$State.SseCount - 1) } finally { [System.Threading.Monitor]::Exit($State.PendingLock) }
+        }
+        catch { }
         try { $writer.Dispose() } catch { }
         try { $response.Close() } catch { }
     }
@@ -2441,6 +2448,9 @@ function Start-OcWebServer {
         Clients        = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,object]'
         # Actions that must run in the server runspace (MCP restart, workspace switch).
         ServerCommands = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        # Live SSE connections. Counted separately from the general worker list so a long lived
+        # stream cannot occupy the whole request budget (R15).
+        SseCount       = 0
         Busy           = $false
         BusyLock       = New-Object object
         # Bumped by every session change; a client that sends a stale version is refused.
@@ -2556,11 +2566,31 @@ function Start-OcWebServer {
             # holds one for the whole life of a page, so a burst of slow requests - or simply many
             # open tabs - would exhaust threads, memory and handles. Past the ceiling the request is
             # refused instead of queued, which keeps the requests already running responsive.
+            #
+            # Streams are counted against their own smaller ceiling. They live for hours, so while
+            # they shared one budget a handful of open pages could consume every slot and make
+            # /api/chat, /api/cancel or a workspace switch answer 503 for a perfectly healthy
+            # server (R15). With sseMax at 8 the remaining 24 slots always stay available to the
+            # short control requests.
             $maxWorkers = 32
+            $sseMax = 8
+            $isStream = ($path -eq '/api/stream')
+            $refuseBusy = $false
+            $refuseStream = $false
             $inFlight = 0
             [System.Threading.Monitor]::Enter($state.PendingLock)
-            try { $inFlight = $state.Pending.Count } finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
-            if ($inFlight -ge $maxWorkers) {
+            try {
+                $inFlight = $state.Pending.Count
+                if ($inFlight -ge $maxWorkers) { $refuseBusy = $true }
+                elseif ($isStream -and [int]$state.SseCount -ge $sseMax) { $refuseStream = $true }
+                elseif ($isStream) {
+                    # Reserved while the lock is held: the accept loop is serialized, so no second
+                    # stream can slip in between the check and the reservation.
+                    $state.SseCount = [int]$state.SseCount + 1
+                }
+            }
+            finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
+            if ($refuseBusy) {
                 try {
                     $busy = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many concurrent requests"}')
                     $context.Response.StatusCode = 503
@@ -2573,7 +2603,22 @@ function Start-OcWebServer {
                 finally { try { $context.Response.Close() } catch { } }
                 continue
             }
+            if ($refuseStream) {
+                try {
+                    $busyStream = [System.Text.Encoding]::UTF8.GetBytes('{"error":"busy: too many open streams; close a tab and retry"}')
+                    $context.Response.StatusCode = 503
+                    $context.Response.ContentType = 'application/json'
+                    Add-OcWebSecurityHeaders -Response $context.Response
+                    $context.Response.ContentLength64 = $busyStream.Length
+                    $context.Response.OutputStream.Write($busyStream, 0, $busyStream.Length)
+                }
+                catch { }
+                finally { try { $context.Response.Close() } catch { } }
+                continue
+            }
 
+            # Recorded so a worker that cannot even be started can give its SSE reservation back.
+            $workerStream = $isStream
             $powerShell = [powershell]::Create()
             $registered = $false
             try {
@@ -2627,6 +2672,15 @@ function Start-OcWebServer {
                     # the worker is executing a request.
                     try { $powerShell.Stop() } catch { }
                     try { $powerShell.Dispose() } catch { }
+                }
+                if ($workerStream) {
+                    # The reservation taken at admission has to be released, or the refused stream
+                    # would permanently consume one of the eight slots.
+                    try {
+                        [System.Threading.Monitor]::Enter($state.PendingLock)
+                        try { $state.SseCount = [Math]::Max(0, [int]$state.SseCount - 1) } finally { [System.Threading.Monitor]::Exit($state.PendingLock) }
+                    }
+                    catch { }
                 }
                 try { Write-OcLog -Level 'ERROR' -Message ("web: could not start a request worker: " + $_.Exception.Message) } catch { }
                 try { $context.Response.StatusCode = 500 } catch { }

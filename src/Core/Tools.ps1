@@ -1201,32 +1201,128 @@ function Invoke-OcGrepTool {
         if ($include) { $rgArguments += @('-g', $include) }
         $rgArguments += @('--', $pattern, $root)
 
-        $output = @(& $rg.Source @rgArguments 2>$null)
-        $exitCode = $LASTEXITCODE
-        if ($exitCode -le 1) {
-            if ($output.Count -eq 0) { return '(no matches)' }
-            $lines = New-Object System.Collections.Generic.List[string]
-            foreach ($line in $output) {
-                if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
-                    $matchPath = $Matches['path']
-                    if (Test-OcGrepSensitivePath -Path $matchPath -Cache $sensitiveCache -LinkCache $linkCache) {
-                        $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
+        # Collected incrementally with a deadline instead of @(& rg ...). The old form let rg print
+        # every hit in the workspace and materialised all of it before the 100-line limit could
+        # apply, so a common pattern in a large tree spent the whole memory and IO budget first,
+        # and an rg that stopped responding was waited on forever (R11). Lines are read in chunks
+        # (so no single line is allocated unbounded), the process tree is stopped as soon as
+        # `limit` matches are accepted, and raw lines / total time are capped too.
+        $lines = New-Object System.Collections.Generic.List[string]
+        $scanBudget = 20000      # raw rg lines considered
+        $timeBudgetMs = 60000    # wall clock for the whole search
+        $scanLimit = [Math]::Max(1, $limit)
+        $rawLines = 0
+        $stoppedEarly = $false
+        $rgError = ''
+        $seenMatch = $false
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+
+        $process = $null
+        try {
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $rg.Source
+            # Arguments (a command line string), not ArgumentList: the latter does not exist on
+            # Windows PowerShell 5.1, where this would fail outright. rg is a native program, so the
+            # native argv escaping is the right one for it.
+            $startInfo.Arguments = (@($rgArguments | ForEach-Object { ConvertTo-OcArgString -Argument ([string]$_) }) -join ' ')
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $startInfo
+            [void]$process.Start()
+
+            # stderr is drained concurrently: if it were only read after the search, a chatty error
+            # path could fill the 4 KB pipe and block rg before it produced any more output.
+            $errorTask = $null
+            try { $errorTask = $process.StandardError.ReadToEndAsync() } catch { $errorTask = $null }
+
+            $stream = $process.StandardOutput
+            $buffer = [char[]]::new(8192)
+            $builder = New-Object System.Text.StringBuilder
+            $outOfBudget = $false
+            while (-not $stoppedEarly -and -not $outOfBudget) {
+                if ($watch.Elapsed.TotalMilliseconds -gt $timeBudgetMs) { $stoppedEarly = $true; break }
+                $read = 0
+                try { $read = $stream.Read($buffer, 0, $buffer.Length) } catch { break }
+                if ($read -le 0) { break }
+                for ($index = 0; $index -lt $read; $index++) {
+                    $character = $buffer[$index]
+                    if ($character -ne "`n") {
+                        # A very long single line is truncated rather than accumulated.
+                        if ($builder.Length -lt 8192) { [void]$builder.Append($character) }
                         continue
                     }
-                    # A file whose real target leaves the project is not a project file:
-                    # reporting a match in it would hand out content from anywhere.
-                    if (-not (Test-OcFileWithinRoot -Path $matchPath -Root $root -LinkCache $linkCache)) {
-                        $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
-                        continue
+                    $line = $builder.ToString()
+                    [void]$builder.Clear()
+                    $rawLines++
+                    if ($rawLines -gt $scanBudget) { $outOfBudget = $true; $stoppedEarly = $true; break }
+                    if ($line -match '^(?<path>.+?):(?<line>\d+):(?<text>.*)$') {
+                        $seenMatch = $true
+                        $matchPath = $Matches['path']
+                        if (Test-OcGrepSensitivePath -Path $matchPath -Cache $sensitiveCache -LinkCache $linkCache) {
+                            $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
+                            continue
+                        }
+                        # A file whose real target leaves the project is not a project file:
+                        # reporting a match in it would hand out content from anywhere.
+                        if (-not (Test-OcFileWithinRoot -Path $matchPath -Root $root -LinkCache $linkCache)) {
+                            $sensitiveFiles[$matchPath.ToLowerInvariant()] = $true
+                            continue
+                        }
+                        $relative = Format-OcPath -Path $matchPath -Root $projectRoot
+                        [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
+                        if ($lines.Count -ge $scanLimit) { $stoppedEarly = $true; break }
                     }
-                    $relative = Format-OcPath -Path $matchPath -Root $projectRoot
-                    [void]$lines.Add("$relative`:$($Matches['line']): $($Matches['text'])")
-                    if ($lines.Count -ge $limit) { break }
                 }
             }
+
+            # rg only has to be waited for when it was not cut short; a limit hit means the
+            # process is still producing output and is stopped instead.
+            if ($stoppedEarly) {
+                try { Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName) } catch { }
+            }
+            else {
+                try { if (-not $process.HasExited) { $process.WaitForExit(5000) | Out-Null } } catch { }
+            }
+            try {
+                if ($errorTask) {
+                    # Bounded: the task is only awaited after the process is gone, and a task that
+                    # cannot complete is simply not used for the error message.
+                    [void]$errorTask.Wait(3000)
+                    $rgError = [string]$errorTask.Result
+                }
+            }
+            catch { $rgError = '' }
+            $exitCode = 0
+            try { $exitCode = [int]$process.ExitCode } catch { $exitCode = 0 }
+        }
+        finally {
+            if ($process) { try { if (-not $process.HasExited) { Stop-OcProcessTree -ProcessId ([int]$process.Id) -ExpectedName ([string]$process.ProcessName) } } catch { }; try { $process.Dispose() } catch { } }
+        }
+
+        if ($stoppedEarly -and ($lines.Count -lt $scanLimit) -and $rawLines -gt $scanBudget) {
+            # Stopped by the raw-line budget rather than by reaching the limit.
+            $exitCode = 1
+        }
+        if (-not $stoppedEarly -and $exitCode -gt 1) {
+            $message = 'grep failed: rg exited with code ' + $exitCode + '.'
+            if ($rgError) { $message += ' ' + $rgError.Trim() }
+            throw $message
+        }
+        if ($exitCode -le 1 -or $stoppedEarly) {
+            $noteParts = @()
+            if ($stoppedEarly -and $rawLines -gt $scanBudget) { $noteParts += 'search stopped after ' + $scanBudget + ' output lines; narrow the pattern or path' }
+            elseif ($stoppedEarly -and $lines.Count -ge $scanLimit) { $noteParts += 'stopped at the ' + $scanLimit + '-match limit' }
+            if ($sensitiveFiles.Count -gt 0) { $noteParts += "$($sensitiveFiles.Count) sensitive file(s) skipped" }
             $note = ''
-            if ($sensitiveFiles.Count -gt 0) { $note = "`n[$($sensitiveFiles.Count) sensitive file(s) skipped]" }
-            if ($lines.Count -eq 0) { return ('(no matches)' + $note) }
+            if ($noteParts.Count -gt 0) { $note = "`n[" + ($noteParts -join '; ') + ']' }
+            if ($lines.Count -eq 0) {
+                if ($seenMatch -and $stoppedEarly) { return ('(no reportable matches)' + $note) }
+                return ('(no matches)' + $note)
+            }
             return (($lines -join "`n") + $note)
         }
     }

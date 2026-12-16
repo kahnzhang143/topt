@@ -323,6 +323,28 @@ test("composer: base64 inflation is what the budget counts", () => {
   assert(ratio > 1.3 && ratio < 1.4, "base64 adds about a third");
 });
 
+test("composer: the measured body is the posted body", () => {
+  const budget = composer.imageBudget();
+  function fake(bytes) {
+    return { name: "x.png", mediaType: "image/png", data: "A".repeat(composer.imageRequestChars(bytes) - 64), size: bytes };
+  }
+  // One image at the per-image ceiling still fits...
+  assert(composer.bodyFits(composer.buildChatBody("hi", [fake(budget.maxImageBytes)])));
+  // ...but two of them do not, which is the whole point of a shared budget.
+  assert(!composer.bodyFits(composer.buildChatBody("hi", [fake(budget.maxImageBytes), fake(budget.maxImageBytes)])));
+  // R09: a long text plus an image that each fit alone can still exceed the request budget.
+  assert(!composer.bodyFits(composer.buildChatBody("x".repeat(3 * 1024 * 1024), [fake(1 * 1024 * 1024)])));
+  // The measurement is the real JSON, so escaping counts: 500k quotes become 1,000,011 characters.
+  const quotes = composer.buildChatBody('"'.repeat(500000), []);
+  assertEqual(1000011, composer.bodyChars(quotes));
+  // The posted shape is exactly what the server expects.
+  const body = composer.buildChatBody("hello", [{ name: "a.png", mediaType: "image/png", data: "AAA", size: 2 }]);
+  assertEqual("hello", body.text);
+  assertEqual(1, body.images.length);
+  assertEqual("a.png", body.images[0].name);
+  assert(!("size" in body.images[0]), "the size field is local bookkeeping and is not posted");
+});
+
 /* ---------------- i18n ---------------- */
 
 test("i18n: zh and en expose the same keys", () => {
@@ -336,6 +358,29 @@ test("i18n: zh and en expose the same keys", () => {
   const missingZh = [...enKeys].filter((k) => !zhKeys.has(k));
   assertEqual(0, missingEn.length, "missing in en: " + missingEn.join(", "));
   assertEqual(0, missingZh.length, "missing in zh: " + missingZh.join(", "));
+});
+
+test("i18n: no duplicate keys in either language object", () => {
+  // R13: a later definition silently wins, so a duplicated key is either dead text or a wrong one.
+  // "files.empty" was defined twice with different meanings, which made the file palette say the
+  // folder was empty whenever a search simply had no match. This is the CI check the review asked
+  // for: the same key must not appear twice in one language.
+  const source = fs.readFileSync(path.join(webDir, "i18n.js"), "utf8");
+  const blocks = [
+    { name: "zh", text: source.slice(source.indexOf("zh: {"), source.indexOf("en: {") ) },
+    { name: "en", text: source.slice(source.indexOf("en: {")) }
+  ];
+  blocks.forEach(function (block) {
+    const seen = new Map();
+    const dupes = [];
+    const pattern = /\n\s{4}"([^"]+)":/g;
+    let match = pattern.exec(block.text);
+    while (match) {
+      if (seen.has(match[1])) { dupes.push(match[1]); } else { seen.set(match[1], true); }
+      match = pattern.exec(block.text);
+    }
+    assertEqual(0, dupes.length, block.name + " has duplicate keys: " + dupes.join(", "));
+  });
 });
 
 test("i18n: interpolation and language switching", () => {

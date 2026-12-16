@@ -118,7 +118,9 @@ function Remove-OcJsonComments {
         }
 
         if ($character -eq '/' -and $next -eq '/') {
-            while ($index -lt $Text.Length -and $Text[$index] -ne "`n") { $index++ }
+            # A line comment ends at CR or LF: a CR-only file (or a lone CR) would otherwise let the
+            # comment swallow the following fields, making the config parse fail or lose data (R20).
+            while ($index -lt $Text.Length -and $Text[$index] -ne "`n" -and $Text[$index] -ne "`r") { $index++ }
             continue
         }
 
@@ -383,7 +385,17 @@ function Get-OcLinkResolvedPath {
             if (-not [System.IO.Path]::IsPathRooted($targetPath)) {
                 $targetPath = Join-Path ([System.IO.Path]::GetDirectoryName($link)) $targetPath
             }
-            $full = [System.IO.Path]::GetFullPath($targetPath).TrimEnd('\', '/') + $full.Substring($link.Length)
+            # The resolved target and the part of the path after the link are combined root-aware.
+            # Trimming the separator unconditionally turned a link to a drive root into "C:", which
+            # .NET reads as the *current* directory on that drive, so a canonical path could land
+            # somewhere else entirely (R18). With a suffix the separator comes from the suffix itself,
+            # and without one the root keeps its separator.
+            $targetFull = [System.IO.Path]::GetFullPath($targetPath)
+            $suffix = $full.Substring($link.Length)
+            $trimmedTarget = $targetFull.TrimEnd('\', '/')
+            if ($suffix) { $full = $trimmedTarget + $suffix }
+            elseif ($trimmedTarget -match '^[A-Za-z]:$') { $full = $trimmedTarget + '\' }
+            else { $full = $trimmedTarget }
         }
     }
     catch {
@@ -480,6 +492,40 @@ function Get-OcStringHash {
     return $hash.Substring(0, $Length)
 }
 
+function Get-OcFileLockMonitor {
+    # The in-process lock object for $Key, created exactly once. The store lives in AppDomain data
+    # (shared by every runspace of this process; a $script variable would be per runspace and give no
+    # mutual exclusion at all), and the creation of BOTH the store and the per-key object is serialized
+    # by a static gate. Without it, two threads racing the first access could each see "no store" or
+    # "no monitor" and both create one, so they would end up holding *different* monitors and
+    # interleave their read-modify-write - the exact case this fallback exists for, since a named
+    # mutex is not available everywhere (R17).
+    param([string]$Key)
+
+    $gate = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLockGate')
+    if ($null -eq $gate) {
+        $gate = New-Object object
+        [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLockGate', $gate)
+    }
+    [System.Threading.Monitor]::Enter($gate)
+    try {
+        $store = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
+        if ($null -eq $store) {
+            $store = [hashtable]::Synchronized(@{})
+            [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLocks', $store)
+        }
+        $monitor = $store[$Key]
+        if ($null -eq $monitor) {
+            $monitor = New-Object object
+            $store[$Key] = $monitor
+        }
+        return $monitor
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($gate)
+    }
+}
+
 function Invoke-OcFileTransaction {
     # Runs $Action while holding a lock for $Path: an in-process monitor, so two runspaces
     # of the same process cannot interleave a read-modify-write, plus (on Windows) a named
@@ -491,22 +537,10 @@ function Invoke-OcFileTransaction {
     if ([string]::IsNullOrWhiteSpace($Path)) { return (& $Action) }
     $key = [System.IO.Path]::GetFullPath($Path).ToLowerInvariant()
 
-    # The in-process locks live in AppDomain data, not a $script variable: a module instance
-    # is per runspace, so a script-scoped dictionary would hand each runspace its own lock
-    # and give no mutual exclusion at all. AppDomain data is shared by every runspace of
-    # this process. Cross-process safety comes from the named mutex below; on a platform
-    # where that cannot be created (no named mutexes), only this process's runspaces are
-    # serialized - the caller must not promise more than that.
-    $lockStore = [System.AppDomain]::CurrentDomain.GetData('topt.OcFileLocks')
-    if ($null -eq $lockStore) {
-        $lockStore = [hashtable]::Synchronized(@{})
-        [System.AppDomain]::CurrentDomain.SetData('topt.OcFileLocks', $lockStore)
-    }
-    $monitor = $lockStore[$key]
-    if ($null -eq $monitor) {
-        $monitor = New-Object object
-        $lockStore[$key] = $monitor
-    }
+    # Cross-process safety comes from the named mutex below; on a platform where that cannot be
+    # created (no named mutexes), only this process's runspaces are serialized - the caller must not
+    # promise more than that.
+    $monitor = Get-OcFileLockMonitor -Key $key
 
     $mutex = $null
     try {
@@ -618,11 +652,43 @@ function Initialize-OcLogging {
     Write-OcLog -Level 'INFO' -Message ("session start project={0}" -f $ProjectRoot)
 }
 
+function Protect-OcLogText {
+    # Redaction for the log, applied at the single entry point (Write-OcLog) instead of only where a
+    # caller remembered to redact. Tool arguments were covered, but exception messages, MCP output and
+    # HTTP errors were still written verbatim, so a failing call could persist a token (R03).
+    #
+    # Deliberately its own function rather than Protect-OcDiagnosticText: that one also strips
+    # backticks and pipes because it formats markdown tables, which would mangle a logged PowerShell
+    # command. Credential values are collected through a guarded call because Util is loaded before
+    # the configuration layer, and the value list is only needed when a line is actually written.
+    param([string]$Text, [int]$Limit = 600)
+
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $safe = [string]$Text
+
+    try {
+        if (Get-Command Get-OcLogRedactionSecrets -ErrorAction SilentlyContinue) {
+            foreach ($secret in @(Get-OcLogRedactionSecrets)) {
+                if (-not [string]::IsNullOrEmpty([string]$secret)) { $safe = $safe.Replace([string]$secret, '[redacted]') }
+            }
+        }
+    }
+    catch { }
+
+    $safe = [regex]::Replace($safe, '(?i)\bBearer\s+\S+', 'Bearer [redacted]')
+    $safe = [regex]::Replace($safe, '\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)', '[redacted]')
+    $safe = [regex]::Replace($safe, '(?i)((?:api[_-]?key|password|secret|token)\s*[:=]\s*)[^,;\s]+', '$1[redacted]')
+    # One log line per record, and a huge value (an MCP error body, a stack trace) is capped.
+    $safe = $safe -replace '[\r\n]+', ' '
+    if ($Limit -gt 0 -and $safe.Length -gt $Limit) { $safe = $safe.Substring(0, $Limit) + '...' }
+    return $safe
+}
+
 function Write-OcLog {
     param([string]$Level, [string]$Message)
     if (-not $script:OcDebug -or -not $script:OcLogPath) { return }
     try {
-        $line = '{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, $Message, [Environment]::NewLine
+        $line = '{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Level, (Protect-OcLogText -Text $Message), [Environment]::NewLine
         [System.IO.File]::AppendAllText($script:OcLogPath, $line, (New-Object System.Text.UTF8Encoding($false)))
     }
     catch {
@@ -1286,25 +1352,59 @@ function Get-OcTempPath {
 }
 
 function Get-OcFileLineCount {
-    # Streamed rather than ReadAllLines: this exists to count the lines of a possibly large file, and
-    # materialising every line as a string[] just to count them is the cost it was meant to avoid.
+    # Streamed in fixed chunks rather than ReadAllLines or ReadLine: the first built the whole file
+    # as a string[] just to count it, and the second still allocated one string as large as the
+    # longest line, so a single huge line cost as much memory as the whole file (R06). Counting the
+    # terminators in a small buffer costs a constant amount of memory whatever the file looks like.
+    # CR, LF and CRLF each end exactly one line, and a final line without a terminator still counts.
     # An unreadable file reports $null - "unknown" - instead of 0, which used to be indistinguishable
-    # from a genuinely empty file (B15).
+    # from a genuinely empty file.
     param([string]$Path)
 
-    $reader = $null
+    $stream = $null
     try {
         $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $reader = New-Object System.IO.StreamReader($stream)
+        $buffer = New-Object byte[] 8192
         $count = 0
-        while ($null -ne $reader.ReadLine()) { $count++ }
+        $lastWasCr = $false
+        $sawAny = $false
+        while ($true) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            for ($index = 0; $index -lt $read; $index++) {
+                $byte = $buffer[$index]
+                $sawAny = $true
+                if ($byte -eq 13) {
+                    $count++
+                    $lastWasCr = $true
+                }
+                elseif ($byte -eq 10) {
+                    # LF directly after a CR belongs to that CRLF, which is already counted.
+                    if (-not $lastWasCr) { $count++ }
+                    $lastWasCr = $false
+                }
+                else {
+                    $lastWasCr = $false
+                }
+            }
+        }
+        # A non-empty file whose last byte is not a terminator has one more (unterminated) line.
+        if ($sawAny -and -not $lastWasCr) {
+            $tail = 0
+            try {
+                $stream.Seek(-1, [System.IO.SeekOrigin]::End) | Out-Null
+                $tail = $stream.ReadByte()
+            }
+            catch { $tail = -1 }
+            if ($tail -ne 10 -and $tail -ne 13) { $count++ }
+        }
         return $count
     }
     catch {
         return $null
     }
     finally {
-        if ($reader) { try { $reader.Dispose() } catch { } }
+        if ($stream) { try { $stream.Dispose() } catch { } }
     }
 }
 

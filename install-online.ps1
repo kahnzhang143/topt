@@ -78,9 +78,28 @@ try {
     }
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
 
-    # Bound what is about to be unpacked: an unexpected size is a failure, not something to expand.
+    # Bound what is about to be unpacked, from the archive's own metadata and *before* anything is
+    # written to disk: the previous check looked at the downloaded size and then expanded first, so a
+    # small 64 MiB archive with a high compression ratio could fill the disk before the entry-count and
+    # expanded-byte checks (which ran after the fact) rejected it (R05).
     $archive = Get-Item -LiteralPath $zip
     if ($archive.Length -le 0 -or $archive.Length -gt 67108864) { throw ('The archive is ' + $archive.Length + ' bytes, which is outside the expected range.') }
+    $maxEntries = 5000
+    $maxExpandedBytes = 134217728
+    $zipProbe = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entryCount = 0
+        $expandedBytes = 0L
+        foreach ($entry in $zipProbe.Entries) {
+            $entryCount++
+            if ($entryCount -gt $maxEntries) { throw ('The archive has more than ' + $maxEntries + ' entries.') }
+            $expandedBytes += [long]$entry.Length
+            if ($expandedBytes -gt $maxExpandedBytes) {
+                throw ('The archive expands to more than ' + [int]($maxExpandedBytes / 1MB) + ' MiB; refusing to unpack it.')
+            }
+        }
+    }
+    finally { $zipProbe.Dispose() }
     Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
 
     $roots = @(Get-ChildItem -LiteralPath $dir -Directory)

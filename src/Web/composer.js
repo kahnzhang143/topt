@@ -23,6 +23,27 @@ export function imageBudget() {
   return { maxBodyChars: MAX_BODY_CHARS, reserveChars: BODY_RESERVE_CHARS, maxImageBytes: MAX_IMAGE_BYTES };
 }
 
+// The body the client actually posts, built in one place so the budget can be checked against the
+// exact object that gets sent rather than an estimate of it (R09). app.js imports this, so the two
+// cannot drift.
+export function buildChatBody(text, images) {
+  const body = { text: text };
+  if (images && images.length) {
+    body.images = images.map(function (image) {
+      return { name: image.name, mediaType: image.mediaType, data: image.data };
+    });
+  }
+  return body;
+}
+
+export function bodyChars(body) {
+  try { return JSON.stringify(body).length; } catch (err) { return Number.MAX_SAFE_INTEGER; }
+}
+
+export function bodyFits(body) {
+  return bodyChars(body) <= MAX_BODY_CHARS;
+}
+
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 function readAsDataUrl(file) {
@@ -65,7 +86,17 @@ export function createComposer(options) {
   let images = [];
   let fileItems = [];
   let fileTimer = null;
+  // A monotonically increasing request id rather than Date.now(): two requests within the same
+  // millisecond compare equal, so a stale answer could be mistaken for the current one (the review's
+  // boundary case after the blur invalidation above).
+  let fileSeq = 0;
   let busy = false;
+  // Characters reserved by attachments that are still being read. Several entry points (paste,
+  // drop, the file picker) can run at once, and each one would otherwise check the budget against
+  // the same `images` snapshot and all pass, so the total could exceed the request limit even
+  // though each add looked fine (R08). The reservation is taken before the read and released when
+  // the read finishes.
+  let pendingChars = 0;
 
   function autoResize() {
     input.style.height = "auto";
@@ -80,14 +111,18 @@ export function createComposer(options) {
 
   function restoreInput(text, payload) {
     // B23: a send that was not accepted puts the text and attachments back so a retry does not
-    // mean attaching the images again. Only an empty composer is refilled, so this can never
-    // overwrite what the user typed after the failure.
-    if (input.value) { return; }
-    input.value = text;
-    images = payload.slice();
+    // mean attaching the images again. Nothing that arrived after the failure is overwritten: the
+    // text is only refilled into an empty composer, and the attachments only when the user has not
+    // attached new ones (the review's boundary case: a picture added while the failed request was
+    // still in flight must not be discarded by the restore).
+    if (!input.value) { input.value = text; }
+    if (images.length === 0 && payload && payload.length) {
+      // Restoring must not push the composer past the request budget either.
+      if (bodyFits(buildChatBody(input.value, payload))) { images = payload.slice(); }
+    }
     renderAttachments();
     autoResize();
-    input.focus();
+    if (input.value) { input.focus(); }
   }
 
   function renderAttachments() {
@@ -123,17 +158,22 @@ export function createComposer(options) {
       const file = files[i];
       if (IMAGE_TYPES.indexOf(file.type) < 0) { toast(t("toast.imageType"), "error"); continue; }
       if (file.size > MAX_IMAGE_BYTES) { toast(t("toast.imageTooLarge", (MAX_IMAGE_BYTES / (1024 * 1024)).toFixed(1)), "error"); continue; }
-      // The budget is shared across the whole message, so a set of images that only fits one at a
-      // time is refused here rather than at the server (B22).
-      if (attachedChars() + imageRequestChars(file.size) > MAX_BODY_CHARS - BODY_RESERVE_CHARS) {
+      // The budget is shared across the whole message, and includes what other in-flight adds have
+      // already reserved, so two concurrent reads cannot both fit "the" remaining room (R08).
+      const cost = imageRequestChars(file.size);
+      if (attachedChars() + pendingChars + cost > MAX_BODY_CHARS - BODY_RESERVE_CHARS) {
         toast(t("toast.imageBudget"), "error");
         continue;
       }
+      pendingChars += cost;
       try {
         const data = await readAsDataUrl(file);
         images.push({ name: file.name, mediaType: file.type, data: data, size: file.size });
       } catch (err) {
         toast(t("toast.requestFailed"), "error");
+      }
+      finally {
+        pendingChars -= cost;
       }
     }
     renderAttachments();
@@ -165,7 +205,7 @@ export function createComposer(options) {
       items: fileItems.map(function (item) {
         return { icon: "file", title: item.path, subtitle: "", value: item.path };
       }),
-      emptyText: t("files.empty"),
+      emptyText: t("files.searchEmpty"),
       onPick: function (item) {
         palette.close();
         const caret = input.selectionStart;
@@ -207,7 +247,7 @@ export function createComposer(options) {
     const token = currentToken(input.value, input.selectionStart || 0);
     if (!token) { palette.close(); return; }
     if (token.kind === "command") { showCommandPalette(token.query); return; }
-    fileTimer = Date.now();
+    fileTimer = ++fileSeq;
     loadFiles(token.query, fileTimer);
   }
 
@@ -224,6 +264,13 @@ export function createComposer(options) {
     }
     if (busy) { return false; }
     const payload = images.slice();
+    // The budget is checked against the body that will actually be posted, including the text and
+    // the escaping JSON adds, so a message that would be refused by the server is refused here with
+    // the input intact instead of coming back as a 413 after the composer was emptied (R09).
+    if (!bodyFits(buildChatBody(text, payload))) {
+      toast(t("toast.imageBudget"), "error");
+      return false;
+    }
     images = [];
     renderAttachments();
     input.value = "";
@@ -242,7 +289,7 @@ export function createComposer(options) {
   input.addEventListener("blur", function () {
     // Invalidate any in-flight file request so its late answer cannot reopen the palette; the
     // delayed close still lets a click on a palette item land first (B24).
-    fileTimer = Date.now();
+    fileTimer = ++fileSeq;
     setTimeout(function () { palette.close(); }, 120);
   });
 

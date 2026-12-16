@@ -175,6 +175,7 @@ function Switch-OcWorkspace {
         ProjectRoot      = $script:ProjectRoot
         Config           = $script:Config
         Session          = $script:Session
+        SessionPath      = $script:SessionPath
         Agent            = $script:CurrentAgent
         ConfigPath       = $sourcePath
         PermissionAlways = $script:PermissionAlways
@@ -192,11 +193,21 @@ function Switch-OcWorkspace {
         try {
             $script:ProjectRoot = $before.ProjectRoot
             $script:Config = $before.Config
-            $script:Session = $before.Session
             $script:CurrentAgent = $before.Agent
             $script:PermissionAlways = $before.PermissionAlways
             $script:MemoryCache = $before.MemoryCache
             [void](Set-OcConfigSource -Path $before.ConfigPath)
+            # The session object and the file it is written to are one piece of state: the failed
+            # attempt runs Initialize-OcSession, which points SessionPath at the *new* workspace's
+            # session file before its save fails. Restoring only the object left the path pointing
+            # there, so the next Save would write the old session's content into the new workspace's
+            # file (and the old file would never be updated). Set both together.
+            $restored = $before.Session
+            $restoredPath = $before.SessionPath
+            if (-not $restoredPath -and $restored) {
+                $restoredPath = Get-OcSessionPath -ProjectRoot $restored.cwd -Id $restored.id
+            }
+            Set-OcSession -Session $restored -Path $restoredPath
             # Rebuild the old workspace's own registrations, which the failed attempt may have
             # already replaced.
             Initialize-OcTools
@@ -291,3 +302,4 @@ function Invoke-OcWorkspaceCommand {
         }
     }
 }
+

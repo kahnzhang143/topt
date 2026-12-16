@@ -375,6 +375,45 @@ Run-Test 'workspace: a failed switch leaves the previous workspace active' {
     Assert-Equal $beforeHash (Get-OcProjectHash -Path (Get-OcProjectRoot)) 'the previous project has to stay active'
 }
 
+Run-Test 'workspace: a failed switch after the session moved restores the session path' {
+    # R02: the rollback restored the session object but not $script:SessionPath. Initialize-OcSession
+    # points the path at the *new* workspace's session file before its save can fail, so after a
+    # rollback the next Save would have written the old session's content into the new workspace's
+    # file (and the old file would never have been updated).
+    $root = Join-Path $env:OPENCODE_PS_HOME 'switch-path-source'
+    $target = Join-Path $env:OPENCODE_PS_HOME 'switch-path-target'
+    New-Item -ItemType Directory -Force -Path $root, $target | Out-Null
+    # Selecting the workspace sets up a config and a session file, which is the state the rollback
+    # has to bring back.
+    [void](Switch-OcWorkspace -Path $root)
+
+    $beforeProject = [string](Get-OcProjectRoot)
+    $beforePath = [string]$script:SessionPath
+    $beforeId = [string]$script:Session.id
+    Assert-True ([bool]$beforePath) 'the first workspace has a session file'
+
+    # Fault injection: the target's session *store* is a plain file, so the save that
+    # Initialize-OcSession performs after pointing SessionPath there has to fail.
+    $targetSessions = Join-Path (Get-OcProjectDataDir -ProjectRoot $target) 'sessions'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $targetSessions) | Out-Null
+    [IO.File]::WriteAllText($targetSessions, 'not a directory')
+
+    $threw = $false
+    try { Switch-OcWorkspace -Path $target } catch { $threw = $true }
+    Assert-True $threw 'a session that cannot be saved has to fail the switch'
+
+    Remove-Item -LiteralPath $targetSessions -Force -EA SilentlyContinue
+
+    # The path has to be back on the old workspace's file...
+    Assert-Equal $beforePath ([string]$script:SessionPath) 'the session path has to be restored'
+    # ...so that a later save lands on the old file and updates it.
+    [void](Save-OcSession)
+    Assert-True (Test-Path -LiteralPath $beforePath) 'the previous session file is still the one being saved'
+    $saved = Read-OcJsonFile -Path $beforePath
+    Assert-Equal $beforeId ([string]$saved.id) 'the old session must be what gets written'
+    Assert-Equal $beforeProject ([string]$saved.cwd) 'the written session must still belong to the old workspace'
+}
+
 Run-Test 'permission: an equal-specificity overlap resolves to deny either way' {
     # C01: only a strictly longer pattern replaced the current winner, so two patterns of the same
     # length that both matched were decided by hashtable iteration order.
@@ -383,6 +422,21 @@ Run-Test 'permission: an equal-specificity overlap resolves to deny either way' 
     # A strictly longer pattern still wins, and an all-allow overlap still allows.
     Assert-Equal 'allow' (Resolve-OcRuleDecision -Rules @{ 'a*' = 'deny'; 'abc*' = 'allow' } -Resource 'abc')
     Assert-Equal 'allow' (Resolve-OcRuleDecision -Rules @{ 'a*' = 'allow'; 'ab' = 'allow' } -Resource 'ab')
+
+    # R10: the first fix only handled deny, so an equal-length ask/allow pair was still decided by
+    # iteration order - and an allow winning means a confirmation prompt was skipped.
+    Assert-Equal 'ask' (Select-OcMoreRestrictive -Current 'allow' -Candidate 'ask')
+    Assert-Equal 'ask' (Select-OcMoreRestrictive -Current 'ask' -Candidate 'allow')
+    Assert-Equal 'deny' (Select-OcMoreRestrictive -Current 'ask' -Candidate 'deny')
+    Assert-Equal 'deny' (Select-OcMoreRestrictive -Current 'deny' -Candidate 'ask')
+    Assert-Equal (Get-OcDecisionRank -Decision 'ask') (Get-OcDecisionRank -Decision 'weird') 'an unrecognised value ranks with ask, never above deny'
+    Assert-Equal 'deny' (Select-OcMoreRestrictive -Current 'deny' -Candidate 'weird')
+    foreach ($order in @(
+            @{ 'a*' = 'allow'; 'ab' = 'ask' },
+            @{ 'ab' = 'ask'; 'a*' = 'allow' }
+        )) {
+        Assert-Equal 'ask' (Resolve-OcRuleDecision -Rules $order -Resource 'ab') 'the ask has to win in either insertion order'
+    }
 }
 
 Run-Test 'web: every answer carries the browser hardening headers' {
@@ -429,6 +483,124 @@ Run-Test 'install: a junction cannot stand in for a protected install directory'
         if (Test-Path -LiteralPath $link) { try { [System.IO.Directory]::Delete($link, $false) } catch { } }
         Remove-Item -LiteralPath $base -Recurse -Force -EA SilentlyContinue
     }
+}
+
+Run-Test 'util: the in-process file lock is the same object for the same path' {
+    # R17: the store and per-key monitor were created with check-then-act, so two threads racing the
+    # first access could each create one and end up holding different monitors - which is exactly the
+    # no-mutex fallback's job to prevent. The creation is serialized now.
+    $key = [System.IO.Path]::GetFullPath((Join-Path $env:OPENCODE_PS_HOME 'lock-probe.json')).ToLowerInvariant()
+    $first = Get-OcFileLockMonitor -Key $key
+    $second = Get-OcFileLockMonitor -Key $key
+    Assert-True ([object]::ReferenceEquals($first, $second)) 'the same key has to yield the same monitor object'
+    $other = Get-OcFileLockMonitor -Key ($key + '-2')
+    Assert-False ([object]::ReferenceEquals($first, $other)) 'a different key has to yield a different monitor'
+}
+
+Run-Test 'util: a link to a drive root keeps its separator' {
+    # R18: trimming the resolved target unconditionally turned a link to a drive root into "C:",
+    # which .NET reads as the current directory on that drive, so a canonical path could land
+    # somewhere else entirely.
+    $base = Join-Path $env:OPENCODE_PS_HOME ('root-link-probe-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $base | Out-Null
+    $link = Join-Path $base 'toroot'
+    try {
+        [void](New-Item -ItemType Junction -Path $link -Value 'C:\')
+        Assert-Equal 'C:\' (Get-OcLinkResolvedPath -Path $link) 'a link to a drive root resolves to the root with its separator'
+        $child = Join-Path $link 'Windows'
+        Assert-Equal 'C:\Windows' (Get-OcLinkResolvedPath -Path $child) 'a child of that link keeps the root separator'
+    }
+    finally {
+        # Directory.Delete without recursion removes the link itself and cannot walk into C:\.
+        if (Test-Path -LiteralPath $link) { try { [System.IO.Directory]::Delete($link, $false) } catch { } }
+        Remove-Item -LiteralPath $base -Recurse -Force -EA SilentlyContinue
+    }
+}
+
+Run-Test 'grep: rg stops at the match limit instead of collecting everything' {
+    # R11: @(& rg ...) collected every hit in the workspace before the 100-line limit could apply.
+    # rg may be absent on the machine, in which case the fallback path is the one under test
+    # elsewhere and this case is skipped rather than failed.
+    if (-not (Get-Command rg -CommandType Application -ErrorAction SilentlyContinue)) {
+        Assert-True $true 'rg is not installed here; the rg path cannot be exercised'
+        return
+    }
+    $project = Join-Path $env:OPENCODE_PS_HOME 'grep-limit-project'
+    New-Item -ItemType Directory -Force -Path $project | Out-Null
+    try {
+        [IO.File]::WriteAllLines((Join-Path $project 'many.txt'), @(1..2000 | ForEach-Object { "needle line $_" }))
+        [void](Add-OcTrustedProject -ProjectRoot $project)
+        [void](Initialize-OcConfig -Options @{ Project = $project; Config = $null; Model = $null; Agent = $null })
+        Initialize-OcTools
+
+        $limited = [string](Invoke-OcTool -Name 'grep' -Arguments @{ pattern = 'needle'; limit = 5 } -SkipPermission)
+        $matchLines = @([regex]::Matches($limited, 'many\.txt:(\d+):')).Count
+        Assert-True ($matchLines -le 5) ("the limit has to hold, got " + $matchLines + " matches")
+        Assert-Match 'stopped at the 5-match limit' $limited 'the truncation has to be stated, not silent'
+        Assert-True ([bool](Get-OcLastToolStatus).ok) 'a stopped search is still a successful call'
+
+        $missing = [string](Invoke-OcTool -Name 'grep' -Arguments @{ pattern = 'zzz-absent-token' } -SkipPermission)
+        Assert-Match '(no matches)' $missing
+        Assert-True ([bool](Get-OcLastToolStatus).ok) 'no matches is not an error'
+    }
+    finally { Remove-Item -LiteralPath $project -Recurse -Force -EA SilentlyContinue }
+}
+
+Run-Test 'web: streams have their own ceiling so they cannot starve the control endpoints' {
+    # R15: SSE connections counted against the same 32-slot budget as the short API calls, and they
+    # live for hours, so a handful of open pages could make /api/chat and /api/cancel answer 503 on a
+    # healthy server. A live accept loop is not driven by the suite, so the wiring is asserted.
+    $source = Get-Content -LiteralPath (Join-Path $script:ModuleRoot 'Core\WebServer.ps1') -Raw
+    Assert-Match '\[int\]\$state\.SseCount -ge \$sseMax' $source 'streams need their own ceiling'
+    Assert-Match '\$state\.SseCount = \[int\]\$state\.SseCount \+ 1' $source 'the slot has to be reserved at admission'
+    Assert-Match 'too many open streams' $source 'the refusal has to say what is wrong'
+    # The slot is released when the stream ends and when the worker could not start.
+    Assert-True (@([regex]::Matches($source, '\.SseCount = \[Math\]::Max\(0, \[int\]\$[Ss]tate\.SseCount - 1\)')).Count -ge 2) 'both release paths have to exist'
+    Assert-Match 'SseCount       = 0' $source 'the state has to carry the counter'
+    # And the general ceiling is unchanged.
+    Assert-Match '\$maxWorkers = 32' $source
+    Assert-Match '\$sseMax = 8' $source 'the reserve for short requests is explicit'
+}
+
+Run-Test 'install: the archive is bounded before it is unpacked' {
+    # R05: the previous check looked at the downloaded size and then expanded, so a small archive with
+    # a high compression ratio could fill the disk before the entry and byte limits were consulted.
+    $source = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'install-online.ps1') -Raw
+    $probeAt = $source.IndexOf('[IO.Compression.ZipFile]::OpenRead')
+    $expandAt = $source.IndexOf('Expand-Archive')
+    Assert-True ($probeAt -gt 0) 'the metadata probe has to exist'
+    Assert-True ($expandAt -gt 0) 'the extraction has to exist'
+    Assert-True ($probeAt -lt $expandAt) 'the bounds have to be read from the archive before anything is written'
+    Assert-Match 'The archive has more than' $source
+    Assert-Match 'expands to more than' $source
+}
+
+Run-Test 'web and log call sites carry the fixes that need a DOM or a live server' {
+    # These are asserted structurally because driving them needs a browser or the accept loop; each
+    # one is a single line whose absence is the whole defect.
+    $root = $script:ModuleRoot
+    $app = Get-Content -LiteralPath (Join-Path $root 'Web\app.js') -Raw
+    Assert-Match 'return postJson\("/api/chat", body\)' $app 'R01: the send chain has to be returned or the composer never learns the send failed'
+    Assert-Match 'buildChatBody\(text, images\)' $app 'R09: the posted body has to be the measured one'
+
+    $messages = Get-Content -LiteralPath (Join-Path $root 'Web\messages.js') -Raw
+    Assert-Match 'return null;' $messages 'R12: an explicit tool id that matches nothing must not consume another card'
+
+    $permission = Get-Content -LiteralPath (Join-Path $root 'Web\permission.js') -Raw
+    Assert-Match 'if \(resolved\) \{ return; \}' $permission 'R21: a resolved card must not re-enable its buttons'
+
+    $api = Get-Content -LiteralPath (Join-Path $root 'Web\api.js') -Raw
+    Assert-Match 'finally \{' $api 'R14: the clipboard fallback has to remove its textarea in a finally'
+
+    $composer = Get-Content -LiteralPath (Join-Path $root 'Web\composer.js') -Raw
+    Assert-Match 'pendingChars' $composer 'R08: concurrent adds need a reservation'
+    Assert-Match '\+\+fileSeq' $composer 'the file request id has to be a sequence, not a timestamp'
+
+    $connect = Get-Content -LiteralPath (Join-Path $root 'UI\Connect.ps1') -Raw
+    $assignments = @([regex]::Matches($connect, '\$config\.providers\[[^\]]+\] = ')).Count
+    $guarded = @([regex]::Matches($connect, 'if \(\$commitRuntime\) \{ \$config\.providers\[[^\]]+\] = ')).Count
+    Assert-True ($assignments -gt 0) 'the wizard still replaces the runtime provider'
+    Assert-Equal $assignments $guarded 'R16: every runtime provider commit has to be guarded by a successful persist'
 }
 
 Run-Test 'install: only the root release manifest is exempt from the coverage check' {
@@ -484,8 +656,9 @@ Run-Test 'text: a placeholder inside an argument is not substituted again' {
 }
 
 Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
-    # B15: ReadAllLines materialised the whole file just to count it, and a read failure reported 0,
-    # which is indistinguishable from a genuinely empty file.
+    # B15/R06: ReadAllLines materialised the whole file just to count it, ReadLine still built one
+    # string as large as the longest line, and a read failure reported 0, which is indistinguishable
+    # from a genuinely empty file.
     $path = Join-Path $env:OPENCODE_PS_HOME 'line-count.txt'
     [IO.File]::WriteAllLines($path, @(1..5000 | ForEach-Object { "line $_" }))
     try {
@@ -494,6 +667,38 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
         Assert-True ($null -eq (Get-OcFileLineCount -Path (Join-Path $env:OPENCODE_PS_HOME 'no-such-file.txt'))) 'a missing file has to be unknown'
     }
     finally { Remove-Item -LiteralPath $path -Force -EA SilentlyContinue }
+
+    # Every terminator shape counts the same, and a final line without one still counts.
+    $cases = @(
+        @{ name = 'LF'; text = "a`nb`nc"; expected = 3 },
+        @{ name = 'CRLF'; text = "a`r`nb`r`nc"; expected = 3 },
+        @{ name = 'CR only'; text = "a`rb`rc"; expected = 3 },
+        @{ name = 'trailing LF'; text = "a`nb`n"; expected = 2 },
+        @{ name = 'mixed'; text = "a`nb`r`nc`r`nd"; expected = 4 },
+        @{ name = 'empty'; text = ''; expected = 0 },
+        @{ name = 'no terminator'; text = 'a'; expected = 1 }
+    )
+    foreach ($case in $cases) {
+        $list = Join-Path $env:OPENCODE_PS_HOME 'line-count-case.txt'
+        [IO.File]::WriteAllText($list, $case.text)
+        Assert-Equal $case.expected ([int](Get-OcFileLineCount -Path $list)) ("line count for " + $case.name)
+        Remove-Item -LiteralPath $list -Force -EA SilentlyContinue
+    }
+
+    # A single enormous line must not be allocated as one string: the count stays correct while the
+    # process keeps a constant amount of memory (R06). The file is 20 million characters with no
+    # terminator at all.
+    $huge = Join-Path $env:OPENCODE_PS_HOME 'line-count-huge.txt'
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]('x' * 20000000))
+    $writeStream = [System.IO.File]::Create($huge)
+    try { $writeStream.Write($bytes, 0, $bytes.Length) } finally { $writeStream.Dispose() }
+    try {
+        $before = [GC]::GetTotalMemory($true)
+        Assert-Equal 1 ([int](Get-OcFileLineCount -Path $huge)) 'a file with no terminator is one line'
+        $after = [GC]::GetTotalMemory($true)
+        Assert-True (($after - $before) -lt 5MB) ('the count must not allocate the line, grew ' + [Math]::Round(($after - $before) / 1MB, 2) + ' MB')
+    }
+    finally { Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue }
 }
 
 Run-Test 'workspace: a ~ path is expanded instead of taken literally' {
@@ -524,11 +729,22 @@ Run-Test 'the tool debug log redacts credentials and caps the command' {
         [void](Invoke-OcTool -Name 'bash' -Arguments @{ command = ('echo ' + $secret + ' password=hunter2') } -SkipPermission)
         [void](Invoke-OcTool -Name 'bash' -Arguments @{ command = ('echo ' + ('x' * 600)) } -SkipPermission)
 
+        # R03: the successful path was redacted, but the failure path wrote the raw exception text,
+        # so a failing call could still persist a credential. The failing read below carries the
+        # secret in its path, which is what the ERROR line then contains.
+        Initialize-OcTools
+        [void](Invoke-OcTool -Name 'read' -Arguments @{ path = ('no-such-dir/' + $secret) } -SkipPermission)
+        # An MCP-style WARN line with a bearer token goes through the same entry point.
+        Write-OcLog -Level 'WARN' -Message ('MCP non-JSON output: Authorization: Bearer ' + $secret + ' password=hunter2')
+
         $logged = [IO.File]::ReadAllText($logPath)
         Assert-True $logged.Contains('tool bash args=') 'the line itself is still written'
         Assert-False $logged.Contains($secret) 'a token-shaped value must not reach the log'
         Assert-False $logged.Contains('hunter2') 'a password value must not reach the log'
         Assert-False $logged.Contains(('x' * 600)) 'a long command is a preview, not the whole command'
+        Assert-Match '\[redacted\]' $logged 'the mask is actually applied'
+        Assert-Match 'tool read failed' $logged 'the failure path has to be logged too, just redacted'
+        Assert-Match 'MCP non-JSON output' $logged 'a WARN line goes through the same redaction'
     }
     finally {
         [void](Initialize-OcLogging -Enabled $false -ProjectRoot $project)

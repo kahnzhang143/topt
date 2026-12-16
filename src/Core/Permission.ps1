@@ -27,16 +27,30 @@ function Set-OcPermissionOptions {
     $script:PermissionOptions.NonInteractive = [bool]$Options.NonInteractive
 }
 
+function Get-OcDecisionRank {
+    # deny > ask > allow. An unrecognised value ranks with ask: it must not silently outrank deny,
+    # and it should end in a confirmation rather than being treated as a grant.
+    param([string]$Decision)
+
+    switch ([string]$Decision) {
+        'deny' { return 2 }
+        'ask' { return 1 }
+        'allow' { return 0 }
+        default { return 1 }
+    }
+}
+
 function Select-OcMoreRestrictive {
-    # Between two rules that match equally specifically, the more restrictive one decides. Which of two
-    # equal-length patterns a hashtable yields first is an implementation detail, so without this the
-    # outcome of an overlapping allow/deny pair depended on iteration order (C01). Deny wins, which is
-    # the same precedence the rest of the permission layer documents.
+    # Between two rules that match equally specifically, the more restrictive one decides: deny beats
+    # ask beats allow. Which of two equal-length patterns a hashtable yields first is an implementation
+    # detail, so without this the outcome of an overlapping pair depended on iteration order. The first
+    # fix only handled deny, which still left an equal-length ask/allow overlap to iteration order
+    # (C01/R10).
     param([string]$Current, [string]$Candidate)
 
     if ([string]::IsNullOrEmpty($Candidate)) { return $Current }
     if ([string]::IsNullOrEmpty($Current)) { return $Candidate }
-    if ($Candidate -eq 'deny' -and $Current -ne 'deny') { return $Candidate }
+    if ((Get-OcDecisionRank -Decision $Candidate) -gt (Get-OcDecisionRank -Decision $Current)) { return $Candidate }
     return $Current
 }
 
