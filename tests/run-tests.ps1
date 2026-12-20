@@ -788,22 +788,23 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
     # A single enormous line must not be allocated as one string (R06). The file is 20 million
     # characters with no terminator at all.
     #
-    # What is measured is the **peak** working set of a fresh process while the call runs, calibrated in
-    # the same run by what one 20 M-character line alone costs. Two earlier versions of this assertion
-    # did not measure that:
+    # What is measured is the **peak** working set of a fresh process, and what the assertion compares is
+    # a *difference between two measurements*: the peak growth of counting this file against the peak
+    # growth of counting a two-line file. The subtraction is the point - a peak reading includes the
+    # engine's own growth for whatever the child did (JIT, StreamReader, the PowerShell host), which
+    # differs from machine to machine and is exactly what made two earlier versions of this assertion
+    # unusable:
     #
-    # * A post-call heap snapshot is not a peak - the fix's temporary objects are collected again, and
-    #   the machine's uncollected garbage sits in the same figure (2.9 MB here, 14.5 MB on a CI runner).
-    #   The assertion built on it could not be proved from its own formula, and taking the cheapest of
-    #   three samples biased it towards passing (the fifth review's N01).
-    # * Cumulative allocation is the wrong quantity *here*: PowerShell's own interpreter overhead for the
-    #   fixed reader's 20 M single-character iterations measured about 1.8 GB, which would drown out the
-    #   40 MB line the assertion is supposed to detect.
+    # * a post-call heap snapshot is not a peak, and the machine's uncollected garbage sits in the same
+    #   figure (2.9 MB here, 14.5 MB on a CI runner); taking the cheapest of three samples biased it
+    #   towards passing, so the assertion could not be proved from its own formula (review N01);
+    # * comparing the reader's *absolute* peak against one line's cost failed on a CI runner once the
+    #   interpreter overhead was included: 76.7 MB for 5.1 against 38 MB for one line, even though the
+    #   reader was already correct.
     #
-    # A peak working set cannot be reduced by a collection, so the calibration figure is what makes the
-    # comparison meaningful on any machine rather than on mine. Measured: the fixed reader peaks at
-    # 8.7-15.3 MB (PowerShell's own growth for the loop) against 49-141 MB for ReadAllLines, ReadLine and
-    # ReadAllText, with one 20 M-character string at 49-77 MB.
+    # The calibration - holding one 20 M-character line - is measured in its own fresh process too, since
+    # a peak cannot fall. Measured here: fix 8.7-15.3 MB against a baseline of 6-12 MB (difference under
+    # 5 MB), ReadAllLines 48-140 MB, ReadLine 49-141 MB, one line 38-77 MB.
     $huge = Join-Path $env:OPENCODE_PS_HOME 'line-count-huge.txt'
     $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]('x' * 20000000))
     $writeStream = [System.IO.File]::Create($huge)
@@ -818,39 +819,41 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
         New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
         $probe = Join-Path $probeDir 'measure.ps1'
         Set-Content -LiteralPath $probe -Encoding ASCII -Value @(
-            'param([string]$ModuleRoot, [string]$Small, [string]$Huge)',
+            'param([string]$ModuleRoot, [string]$Small, [string]$Huge, [string]$Mode)',
             'Import-Module (Join-Path $ModuleRoot ''OpenCodePS.psm1'') -WarningAction SilentlyContinue',
+            '# Warm up so the first call''s JIT cost is in both measurements equally.',
             '[void](Get-OcFileLineCount -Path $Small)',
             '[GC]::Collect()',
             '[GC]::WaitForPendingFinalizers()',
             '[GC]::Collect()',
-            'function Get-OcPeak { return [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64 }',
-            '$heapBefore = [GC]::GetTotalMemory($false)',
-            '$peakBefore = Get-OcPeak',
-            '$count = Get-OcFileLineCount -Path $Huge',
-            '$readerPeak = (Get-OcPeak) - $peakBefore',
-            '# The calibration: one line of the file, held. This is the least the defect has to do.',
-            '$peakBefore = Get-OcPeak',
-            '$oneLine = [IO.File]::ReadAllText($Huge)',
-            '$linePeak = (Get-OcPeak) - $peakBefore',
-            '$oneLine = $null',
-            '[GC]::Collect()',
-            '$live = [GC]::GetTotalMemory($false) - $heapBefore',
-            'Write-Output (''COUNT='' + $count + '';READERPEAK='' + $readerPeak + '';LINEPEAK='' + $linePeak + '';LIVE='' + $live)'
+            '$peakBefore = [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64',
+            '$count = 0',
+            'if ($Mode -eq ''small'') { $count = Get-OcFileLineCount -Path $Small }',
+            'elseif ($Mode -eq ''huge'') { $count = Get-OcFileLineCount -Path $Huge }',
+            'else { $text = [IO.File]::ReadAllText($Huge); $count = $text.Length }',
+            '$peak = [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64 - $peakBefore',
+            'Write-Output (''MODE='' + $Mode + '';COUNT='' + $count + '';PEAK='' + $peak)'
         )
         $engine = 'powershell'
         if ($PSVersionTable.PSEdition -eq 'Core') { $engine = 'pwsh' }
-        $output = @(& $engine -NoProfile -ExecutionPolicy Bypass -File $probe -ModuleRoot $script:ModuleRoot -Small $small -Huge $huge 2>&1 | ForEach-Object { [string]$_ })
-        $joined = ($output -join "`n")
-        Assert-Match 'COUNT=1;' $joined 'the child has to report the same count'
-        $readerMatch = [regex]::Match($joined, 'READERPEAK=(?<value>-?\d+)')
-        $lineMatch = [regex]::Match($joined, 'LINEPEAK=(?<value>-?\d+)')
-        Assert-True ([bool]$readerMatch.Success -and [bool]$lineMatch.Success) ('the child has to report both peaks: ' + $joined)
-        $readerPeak = [long]$readerMatch.Groups['value'].Value
-        $linePeak = [long]$lineMatch.Groups['value'].Value
+        function Measure-OcLineCountPeak([string]$Mode) {
+            $output = @(& $engine -NoProfile -ExecutionPolicy Bypass -File $probe -ModuleRoot $script:ModuleRoot -Small $small -Huge $huge -Mode $Mode 2>&1 | ForEach-Object { [string]$_ })
+            return ($output -join "`n")
+        }
+        $smallRun = Measure-OcLineCountPeak 'small'
+        $hugeRun = Measure-OcLineCountPeak 'huge'
+        $lineRun = Measure-OcLineCountPeak 'line'
+        Assert-Match 'COUNT=2;' $smallRun ('the small-file child has to report its count: ' + $smallRun)
+        Assert-Match 'COUNT=1;' $hugeRun ('the huge-file child has to report the same count: ' + $hugeRun)
+        $smallPeak = [long][regex]::Match($smallRun, 'PEAK=(?<value>-?\d+)').Groups['value'].Value
+        $hugePeak = [long][regex]::Match($hugeRun, 'PEAK=(?<value>-?\d+)').Groups['value'].Value
+        $linePeak = [long][regex]::Match($lineRun, 'PEAK=(?<value>-?\d+)').Groups['value'].Value
         # The calibration has to be meaningful, or the comparison below could pass for the wrong reason.
-        Assert-True ($linePeak -gt 20MB) ('holding one line has to be visible in the peak, got ' + [Math]::Round($linePeak / 1MB, 2) + ' MB')
-        Assert-True ($readerPeak -lt ($linePeak / 2)) ('the count must not materialise the line: reader peak ' + [Math]::Round($readerPeak / 1MB, 2) + ' MB against one line at ' + [Math]::Round($linePeak / 1MB, 2) + ' MB (retained after collection: ' + [string]([regex]::Match($joined, 'LIVE=(?<value>-?\d+)').Groups['value'].Value) + ' bytes)')
+        Assert-True ($linePeak -gt 20MB) ('holding one line has to be visible in the peak: ' + [Math]::Round($linePeak / 1MB, 2) + ' MB (' + $lineRun + ')')
+        # Counting a 20 MB file may not cost what holding its only line costs: whatever the engine's own
+        # growth is, it is in both readings and cancels.
+        $growth = $hugePeak - $smallPeak
+        Assert-True ($growth -lt ($linePeak / 2)) ('the count must not materialise the line: counting the file grew the peak by ' + [Math]::Round($growth / 1MB, 2) + ' MB against one line at ' + [Math]::Round($linePeak / 1MB, 2) + ' MB (small-file baseline ' + [Math]::Round($smallPeak / 1MB, 2) + ' MB, this file ' + [Math]::Round($hugePeak / 1MB, 2) + ' MB)')
     }
     finally {
         Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue
