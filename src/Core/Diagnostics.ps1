@@ -18,9 +18,7 @@ function Protect-OcDiagnosticText {
     foreach ($secret in @($Secrets)) {
         if (-not [string]::IsNullOrEmpty([string]$secret)) { $safe = $safe.Replace([string]$secret, '[redacted]') }
     }
-    $safe = [regex]::Replace($safe, '(?i)\bBearer\s+\S+', 'Bearer [redacted]')
-    $safe = [regex]::Replace($safe, '\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)', '[redacted]')
-    $safe = [regex]::Replace($safe, '(?i)((?:api[_-]?key|password|secret|token)\s*[:=]\s*)[^,;\s]+', '$1[redacted]')
+    $safe = Protect-OcLogText -Text $safe -Limit 0 -SkipConfiguredSecrets
     $safe = $safe.Replace('`', '').Replace('|', '/')
     if ($Limit -gt 0 -and $safe.Length -gt $Limit) { $safe = $safe.Substring(0, $Limit) + '...' }
     return $safe

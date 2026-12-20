@@ -43,7 +43,9 @@ export async function postJson(url, body) {
 // Session-changing requests carry the version of the session this view was built from, so
 // the server can reject a change built on a stale snapshot instead of letting it overwrite
 // somebody else's (a rename racing a model switch, or a rewind built before the turn that
-// just finished). -1 means "not known yet" and asks the server to skip the check.
+// just finished). -1 means "not known yet": the field is then left out and the server skips
+// the check. An explicit version is a claim the server verifies - it must be a non-negative
+// integer, and anything else is refused before the route runs.
 let sessionVersion = -1;
 let onStaleSession = null;
 

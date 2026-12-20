@@ -45,6 +45,8 @@ Provider 配置与 Databricks CLI 授权（「快速开始」与「交互式 Pro
 - `anthropic`：Anthropic Messages 协议
 - `databricks`：复用 Databricks CLI token，走 `/serving-endpoints/chat/completions`
 
+**baseURL 必须指向最终地址**：带凭据（`apiKey`、provider/模型自定义 `headers`）的请求**不会跟随重定向**，网关返回 301/302 时会直接报错并给出目标地址——把跳转后的最终地址写进 `baseURL` 即可。原因见 [安全](security.md)（`HttpClient` 会清掉 `Authorization`，但其余自定义头会原样转发到别的源）。
+
 内置 provider 模板：
 
 | id | 默认 baseURL | 凭据环境变量 |

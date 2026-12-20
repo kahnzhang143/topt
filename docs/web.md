@@ -63,6 +63,10 @@ POST /api/files/open         用系统默认程序打开一个工作区文件 {"
 
 **请求体约定**：所有 `POST` 的体必须是 **JSON 对象**——非法 JSON、标量、数组一律在进入任何路由之前拒绝（400；超预算 413、读取超时 408），不会再被当成"没有字段"的空对象。带注释与尾逗号的 JSONC 仍然接受（与配置文件同一套解析器），空体等同于 `{}`。下载类响应（`/api/product/download`）以字节写出，不经过文本编码。
 
+**会话版本号**：`/api/command`、`/api/session/new|open|rename|delete|rewind`、`/api/model`、`/api/agent` 可以带 `"version": N`，声明这份改动基于哪个会话版本；与服务端当前版本不一致返回 409，客户端刷新后重试。**给了就必须合法**：`false`、`1.5`、`-1`、`"abc"`、`[]`、`{}`、`2147483648` 这类值在路由执行前就被 400 拒绝（此前 `[int]` 强转会把 `false`/`0.4` 折成 0 并照常执行，非法值还会从路由里抛出去导致没有响应）；**省掉该字段**才表示"不做检查"。
+
+**答复先到先得**：`/api/question` 与 `/api/permission` 对同一个 id 只接受**第一个终态**——晚到的第二次答复（含 `{"cancelled": true}`）返回 409，不会覆盖已经生效的决定或答案；超时过期的条目走同一条终态转换，因此"拒绝授权后又被 `always` 覆盖"这类竞态不再可能。条目过期由持有它的处理器在锁内标记，避免"已完成"和"已过期"互相覆盖。
+
 所有响应都带 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`object-src 'none'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`；模型输出里的 Markdown 图片仍照常加载，但每张图不回传 referrer。信任边界（无同机令牌等）见 [安全](security.md)。
 
 Web 端的权限行为与 `-Yes` 相同（自动批准），需要严格限制时用 `topt -Web -ReadOnly` 启动。

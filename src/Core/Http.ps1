@@ -1,9 +1,12 @@
 # HTTP client, SSE streaming, retries and error classification.
 
 $script:OcHttpClient = $null
+$script:OcHttpDirectClient = $null
 
 function Get-OcHttpClient {
-    if ($script:OcHttpClient) { return $script:OcHttpClient }
+    param([switch]$NoRedirect)
+    if ($NoRedirect -and $script:OcHttpDirectClient) { return $script:OcHttpDirectClient }
+    if (-not $NoRedirect -and $script:OcHttpClient) { return $script:OcHttpClient }
 
     Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
     try {
@@ -16,14 +19,34 @@ function Get-OcHttpClient {
 
     $handler = [System.Net.Http.HttpClientHandler]::new()
     $handler.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
-    $handler.AllowAutoRedirect = $true
+    $handler.AllowAutoRedirect = -not [bool]$NoRedirect
 
     $client = [System.Net.Http.HttpClient]::new($handler)
     $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
     $client.DefaultRequestHeaders.UserAgent.ParseAdd("topt/$script:OcVersion")
 
-    $script:OcHttpClient = $client
+    if ($NoRedirect) { $script:OcHttpDirectClient = $client }
+    else { $script:OcHttpClient = $client }
     return $client
+}
+
+function Get-OcHttpPrivateHeaderNames {
+    # HttpClient clears Authorization on redirects, but not arbitrary credential headers such as
+    # x-api-key or MCP session IDs. Unknown headers are private by default, not guessed by name.
+    param([System.Collections.IDictionary]$Headers)
+    $publicHeaders = @('accept', 'accept-language', 'accept-encoding', 'content-type', 'user-agent')
+    $names = @()
+    if ($null -eq $Headers) { return $names }
+    foreach ($key in $Headers.Keys) {
+        if ([string]::IsNullOrEmpty([string]$Headers[$key])) { continue }
+        if (([string]$key).ToLowerInvariant() -notin $publicHeaders) { $names += [string]$key }
+    }
+    return $names
+}
+
+function Test-OcHttpPrivateHeaders {
+    param([System.Collections.IDictionary]$Headers)
+    return (@(Get-OcHttpPrivateHeaderNames -Headers $Headers).Count -gt 0)
 }
 
 function New-OcHttpError {
@@ -62,7 +85,8 @@ function Invoke-OcHttp {
         [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
     )
 
-    $client = Get-OcHttpClient
+    $privateHeaders = Test-OcHttpPrivateHeaders -Headers $Headers
+    $client = Get-OcHttpClient -NoRedirect:$privateHeaders
     $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Url)
 
     if ($null -ne $Body -and $Body.Length -gt 0) {
@@ -102,6 +126,18 @@ function Invoke-OcHttp {
         }
 
         $statusCode = [int]$response.StatusCode
+        if ($privateHeaders -and $statusCode -ge 300 -and $statusCode -lt 400) {
+            # Naming the header and the target turns a puzzling failure into a one-line fix: the
+            # endpoint is behind a redirect, and what stops the hop is the credential it carries.
+            $target = ''
+            try { if ($response.Headers.Location) { $target = [string]$response.Headers.Location } } catch { }
+            $carried = (@(Get-OcHttpPrivateHeaderNames -Headers $Headers) | Select-Object -First 5) -join ', '
+            $where = $(if ($target) { "'" + $target + "'" } else { 'another URL' })
+            $response.Dispose()
+            $statusText = 'Redirect refused: this request carries ' + $carried + ' and following a ' + $statusCode + ' to ' + $where + ' would hand it to a different origin. Configure the final endpoint URL.'
+            $exception = New-OcHttpError -StatusCode $statusCode -StatusText $statusText -Url $Url
+            throw $exception
+        }
         if ($statusCode -lt 200 -or $statusCode -ge 300) {
             $statusText = [string]$response.ReasonPhrase
             $retryAfter = $null

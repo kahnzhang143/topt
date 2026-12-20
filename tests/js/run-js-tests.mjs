@@ -1204,6 +1204,45 @@ test("i18n: every key the web code asks for exists in the dictionary", () => {
   assertEqual(0, missing.length, "missing keys: " + missing.join(", "));
 });
 
+function collectModuleImportIssues(source, namespaces, name) {
+  const broken = [];
+  // app.js is not imported in Node. Its missing module targets must still fail the check.
+  const pattern = /import\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\*\s+as\s+([A-Za-z_$][\w$]*)|(\{[^}]*\}))?\s*from\s*["'](\.\/[^"']+)["']/g;
+  let match = pattern.exec(source);
+  while (match) {
+    const target = match[4].slice(2);
+    const ns = namespaces.get(target);
+    if (!ns) { broken.push(name + " imports a missing or unloadable module " + target); }
+    else {
+      if (match[1] && !("default" in ns)) { broken.push(name + " imports a default that " + target + " does not export"); }
+      if (match[3]) {
+        const wanted = match[3].replace(/[{}]/g, "").split(",")
+          .map(function (part) { return part.trim().split(/\s+as\s+/)[0].trim(); })
+          .filter(function (part) { return part; });
+        wanted.forEach(function (item) {
+          if (!(item in ns)) { broken.push(name + " imports " + item + " which " + target + " does not export"); }
+        });
+      }
+    }
+    match = pattern.exec(source);
+  }
+  return broken;
+}
+
+test("module guard: app bootstrap cannot import a missing target", () => {
+  const ns = new Map([["known.js", {known: function () {}}]]);
+  assertEqual(1, collectModuleImportIssues('import { absent } from "./missing.js";', ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues("import { absent } from './missing.js';", ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues('import * as missing from "./missing.js";', ns, "app.js").length);
+});
+
+test("module guard: exports, aliases and default imports are checked", () => {
+  const ns = new Map([["known.js", {known: function () {}}]]);
+  assertEqual(0, collectModuleImportIssues('import { known as local } from "./known.js";', ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues('import { absent } from "./known.js";', ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues('import missingDefault from "./known.js";', ns, "app.js").length);
+});
+
 await testAsync("web modules: every source file parses, and every import resolves", async () => {
   // A nested export (or any other syntax error) breaks the whole UI: the browser refuses the module and
   // nothing renders. messages.js was shipped like that in one round and this test is what caught it.
@@ -1237,24 +1276,7 @@ await testAsync("web modules: every source file parses, and every import resolve
 
     names.forEach(function (name) {
       const source = fs.readFileSync(path.join(webDir, name), "utf8");
-      const pattern = /import\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\*\s+as\s+([A-Za-z_$][\w$]*)|(\{[^}]*\}))?\s*from\s*"(\.\/[^"]+)"/g;
-      let match = pattern.exec(source);
-      while (match) {
-        const target = match[4].slice(2);
-        const ns = namespaces.get(target);
-        if (ns) {
-          if (match[1] && !("default" in ns)) { broken.push(name + " imports a default that " + target + " does not export"); }
-          if (match[3]) {
-            const wanted = match[3].replace(/[{}]/g, "").split(",")
-              .map(function (part) { return part.trim().split(/\s+as\s+/)[0].trim(); })
-              .filter(function (part) { return part; });
-            wanted.forEach(function (item) {
-              if (!(item in ns)) { broken.push(name + " imports " + item + " which " + target + " does not export"); }
-            });
-          }
-        }
-        match = pattern.exec(source);
-      }
+      broken.push(...collectModuleImportIssues(source, namespaces, name));
     });
 
     assertEqual(0, broken.length, "modules that do not parse, import or resolve: " + broken.join("; "));

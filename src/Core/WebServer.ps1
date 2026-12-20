@@ -1191,7 +1191,8 @@ function New-OcWebQuestionHandler {
         $deadline = (Get-Date).AddSeconds($timeout)
 
         while ($true) {
-            $entry = $State.Questions[$id]
+            $liveEntry = $State.Questions[$id]
+            $entry = Get-OcWebPendingSnapshot -Entry $liveEntry
             if ($null -eq $entry) { return $null }
             if ($entry.status -eq 'answered') {
                 $State.Questions.Remove($id)
@@ -1206,7 +1207,7 @@ function New-OcWebQuestionHandler {
                 return $null
             }
             if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
-                $State.Questions.Remove($id)
+                if (-not (Remove-OcWebExpiredEntry -Entries $State.Questions -Id $id -Entry $liveEntry)) { continue }
                 $State.Question = $null
                 Publish-OcWebEvent -State $State -Event @{ type = 'question_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) }
                 return $null
@@ -1285,7 +1286,8 @@ function New-OcWebPermissionHandler {
         $deadline = (Get-Date).AddSeconds($timeout)
 
         while ($true) {
-            $entry = $State.Permissions[$id]
+            $liveEntry = $State.Permissions[$id]
+            $entry = Get-OcWebPendingSnapshot -Entry $liveEntry
             if ($null -eq $entry) { return @{ allowed = $false } }
             if ($entry.status -eq 'answered') {
                 $State.Permissions.Remove($id)
@@ -1302,7 +1304,7 @@ function New-OcWebPermissionHandler {
                 return $entry.decision
             }
             if ($timeout -gt 0 -and (Get-Date) -gt $deadline) {
-                $State.Permissions.Remove($id)
+                if (-not (Remove-OcWebExpiredEntry -Entries $State.Permissions -Id $id -Entry $liveEntry)) { continue }
                 $State.Permission = $null
                 Publish-OcWebEvent -State $State -Event @{ type = 'permission_done'; id = $id; timedOut = $true; at = (Get-OcNowIso) }
                 return @{ allowed = $false }
@@ -1414,10 +1416,7 @@ function Invoke-OcWebCancelTurn {
     foreach ($key in $questionIds) {
         if (-not $State.Questions.ContainsKey($key)) { continue }
         $entry = $State.Questions[$key]
-        if ($entry) {
-            $entry.answers = $null
-            $entry.status = 'cancelled'
-        }
+        if ($entry) { [void](Complete-OcWebPendingEntry -Entry $entry -Field answers -Value $null -Status cancelled) }
     }
     # Only the captured prompts: an empty captured set clears *nothing* (the helper treats a
     # bound -Ids as a snapshot), so a prompt the newer turn already shows is preserved.
@@ -1474,8 +1473,7 @@ function Clear-OcWebWaitingPermissions {
         if ($restricted -and ([string]$key -notin $scope)) { continue }
         $entry = $State.Permissions[$key]
         if ($null -eq $entry -or [string]$entry.status -eq 'answered') { continue }
-        $entry.decision = @{ allowed = $false; always = $false; editedCommand = $null }
-        $entry.status = 'answered'
+        if (-not (Complete-OcWebPendingEntry -Entry $entry -Field decision -Value @{ allowed = $false; always = $false; editedCommand = $null } -Status answered)) { continue }
         $cleared[[string]$key] = $true
         Publish-OcWebEvent -State $State -Event @{
             type      = 'permission_done'
@@ -1667,6 +1665,61 @@ function Start-OcWebSse {
     }
 }
 
+function ConvertTo-OcWebNonNegativeInt {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [System.Collections.IDictionary] -or $Value -is [array]) { return $null }
+    if ($Value -is [decimal]) {
+        if ($Value -lt 0 -or $Value -gt [int]::MaxValue -or [decimal]::Truncate($Value) -ne $Value) { return $null }
+        return [int]$Value
+    }
+    if ($Value -is [double] -or $Value -is [single]) {
+        $number = [double]$Value
+        if ([double]::IsNaN($number) -or [double]::IsInfinity($number) -or $number -lt 0 -or $number -gt [int]::MaxValue -or [Math]::Floor($number) -ne $number) { return $null }
+        return [int]$number
+    }
+    if ($Value -isnot [string] -and $Value -isnot [byte] -and $Value -isnot [sbyte] -and $Value -isnot [int16] -and $Value -isnot [uint16] -and $Value -isnot [int32] -and $Value -isnot [uint32] -and $Value -isnot [int64] -and $Value -isnot [uint64]) { return $null }
+    $digits = ([string]$Value).Trim()
+    if ($digits -notmatch '^[0-9]+$') { return $null }
+    $parsed = 0
+    if (-not [int]::TryParse($digits, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) { return $null }
+    return $parsed
+}
+
+function Complete-OcWebPendingEntry {
+    # Every writer shares the entry's CLR SyncRoot. The first completed answer/decision is final.
+    param($Entry, [ValidateSet('answers','decision')][string]$Field, $Value, [ValidateSet('answered','cancelled')][string]$Status)
+    if ($null -eq $Entry) { return $false }
+    [Threading.Monitor]::Enter($Entry.SyncRoot)
+    try {
+        if ([string]$Entry.status -ne 'pending') { return $false }
+        $Entry[$Field] = $Value
+        $Entry.status = $Status
+        return $true
+    }
+    finally { [Threading.Monitor]::Exit($Entry.SyncRoot) }
+}
+
+function Get-OcWebPendingSnapshot {
+    param($Entry)
+    if ($null -eq $Entry) { return $null }
+    [Threading.Monitor]::Enter($Entry.SyncRoot)
+    try { return @{ status = $Entry.status; answers = $Entry.answers; decision = $Entry.decision } }
+    finally { [Threading.Monitor]::Exit($Entry.SyncRoot) }
+}
+
+function Remove-OcWebExpiredEntry {
+    param($Entries, [string]$Id, $Entry)
+    if ($null -eq $Entry) { return $false }
+    [Threading.Monitor]::Enter($Entry.SyncRoot)
+    try {
+        if ([string]$Entry.status -ne 'pending') { return $false }
+        $Entry.status = 'expired'
+        [void]$Entries.Remove($Id)
+        return $true
+    }
+    finally { [Threading.Monitor]::Exit($Entry.SyncRoot) }
+}
+
 function Invoke-OcWebRequest {
     param($Context, $State)
 
@@ -1701,6 +1754,15 @@ function Invoke-OcWebRequest {
             }
             Send-OcWebJson -Context $Context -StatusCode $status -Object @{ error = $errorText }
             return
+        }
+        $versionedPaths = @('/api/command', '/api/session/new', '/api/session/open', '/api/session/rename', '/api/session/delete', '/api/session/rewind', '/api/model', '/api/agent')
+        if ($path -in $versionedPaths -and $parsedRequestBody.Contains('version')) {
+            $validVersion = ConvertTo-OcWebNonNegativeInt -Value $parsedRequestBody['version']
+            if ($null -eq $validVersion) {
+                Send-OcWebJson -Context $Context -StatusCode 400 -Object @{ error = 'version must be a non-negative integer when supplied.' }
+                return
+            }
+            $parsedRequestBody['version'] = $validVersion
         }
     }
 
@@ -1918,8 +1980,10 @@ function Invoke-OcWebRequest {
 
         $entry = $State.Questions[$id]
         if ($body.cancelled) {
-            $entry.answers = $null
-            $entry.status = 'cancelled'
+            if (-not (Complete-OcWebPendingEntry -Entry $entry -Field answers -Value $null -Status cancelled)) {
+                Send-OcWebJson -Context $Context -StatusCode 409 -Object @{ error = 'Question is already resolved.' }
+                return
+            }
             Send-OcWebJson -Context $Context -Object @{ ok = $true; cancelled = $true }
             return
         }
@@ -1940,8 +2004,10 @@ function Invoke-OcWebRequest {
         }
 
         # Answers first, then the status flip, so the waiting turn never reads a half answer.
-        $entry.answers = $answers
-        $entry.status = 'answered'
+        if (-not (Complete-OcWebPendingEntry -Entry $entry -Field answers -Value $answers -Status answered)) {
+            Send-OcWebJson -Context $Context -StatusCode 409 -Object @{ error = 'Question is already resolved.' }
+            return
+        }
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return
     }
@@ -1962,12 +2028,15 @@ function Invoke-OcWebRequest {
         $entry = $State.Permissions[$id]
         # Write the decision before flipping the status, so the waiting turn never
         # reads a half filled entry.
-        $entry.decision = @{
+        $decision = @{
             allowed       = ($decisionText -ne 'deny')
             always        = ($decisionText -eq 'always')
             editedCommand = $(if ($body.command) { [string]$body.command } else { $null })
         }
-        $entry.status = 'answered'
+        if (-not (Complete-OcWebPendingEntry -Entry $entry -Field decision -Value $decision -Status answered)) {
+            Send-OcWebJson -Context $Context -StatusCode 409 -Object @{ error = 'Permission request is already resolved.' }
+            return
+        }
         Send-OcWebJson -Context $Context -Object @{ ok = $true }
         return
     }
@@ -2137,12 +2206,8 @@ function Invoke-OcWebRequest {
         # answered 200 {"remaining":0,"removed":"u1","ok":true} and discarded the whole conversation.
         # A value that is not an integer used to throw straight out of this function, which leaves the
         # response unwritten.
-        $rawKeep = $body.keepUserTurns
-        $keep = -1
-        if ($null -ne $rawKeep) {
-            try { $keep = [int]$rawKeep } catch { $keep = -1 }
-        }
-        if ($keep -lt 0) {
+        $keep = ConvertTo-OcWebNonNegativeInt -Value $body.keepUserTurns
+        if ($null -eq $keep) {
             Send-OcWebJson -Context $Context -StatusCode 400 -Object @{ error = 'keepUserTurns is required and must be a non-negative integer.' }
             return
         }

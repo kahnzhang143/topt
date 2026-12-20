@@ -638,6 +638,68 @@ function Initialize-OcLogging {
     Write-OcLog -Level 'INFO' -Message ("session start project={0}" -f $ProjectRoot)
 }
 
+function Protect-OcJsonLogFields {
+    # Redact the whole value of a credential key even when it contains nested arrays/objects or an
+    # escaped key name. Work on JSON fragments inside an error line, not just a complete JSON document.
+    # Either quote style counts as a key: a JavaScript-flavoured dump in a tool error uses the same
+    # credential names, and treating only the double-quoted form as a key left those values in the log.
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $keyPattern = '["''](?<key>(?:[^"''\\]|\\.)*)["'']\s*:\s*'
+    $secretPattern = '^(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)$'
+    $builder = New-Object System.Text.StringBuilder
+    $cursor = 0
+    foreach ($match in [regex]::Matches($Text, $keyPattern)) {
+        if ($match.Index -lt $cursor) { continue }
+        $key = $match.Groups['key'].Value
+        if ($key.IndexOf('\') -ge 0) {
+            try { $key = ('"' + $key + '"') | ConvertFrom-Json -ErrorAction Stop }
+            catch { continue }
+        }
+        if ([string]$key -notmatch $secretPattern) { continue }
+        $start = $match.Index + $match.Length
+        $end = $start
+        if ($start -lt $Text.Length -and $Text[$start] -eq '"') {
+            $end++; $escaped = $false
+            while ($end -lt $Text.Length) {
+                $character = $Text[$end]; $end++
+                if ($escaped) { $escaped = $false; continue }
+                if ($character -eq '\') { $escaped = $true; continue }
+                if ($character -eq '"') { break }
+            }
+        }
+        elseif ($start -lt $Text.Length -and ($Text[$start] -eq '[' -or $Text[$start] -eq '{')) {
+            $stack = New-Object 'System.Collections.Generic.List[char]'
+            $inString = $false; $escaped = $false
+            while ($end -lt $Text.Length) {
+                $character = $Text[$end]; $end++
+                if ($inString) {
+                    if ($escaped) { $escaped = $false; continue }
+                    if ($character -eq '\') { $escaped = $true; continue }
+                    if ($character -eq '"') { $inString = $false }
+                    continue
+                }
+                if ($character -eq '"') { $inString = $true; continue }
+                if ($character -eq '[' -or $character -eq '{') { [void]$stack.Add($character); continue }
+                if ($character -eq ']' -or $character -eq '}') {
+                    $expected = $(if ($character -eq ']') { '[' } else { '{' })
+                    if ($stack.Count -eq 0 -or $stack[$stack.Count - 1] -ne $expected) { $end = $Text.Length; break }
+                    $stack.RemoveAt($stack.Count - 1)
+                    if ($stack.Count -eq 0) { break }
+                }
+            }
+        }
+        else {
+            while ($end -lt $Text.Length -and $Text[$end] -notmatch '[,;}\]\s]') { $end++ }
+        }
+        [void]$builder.Append($Text, $cursor, $match.Index - $cursor)
+        [void]$builder.Append('"[redacted]":"[redacted]"')
+        $cursor = $end
+    }
+    [void]$builder.Append($Text, $cursor, $Text.Length - $cursor)
+    return $builder.ToString()
+}
+
 function Protect-OcLogText {
     # Redaction for the log, applied at the single entry point (Write-OcLog) instead of only where a
     # caller remembered to redact. Tool arguments were covered, but exception messages, MCP output and
@@ -647,13 +709,13 @@ function Protect-OcLogText {
     # backticks and pipes because it formats markdown tables, which would mangle a logged PowerShell
     # command. Credential values are collected through a guarded call because Util is loaded before
     # the configuration layer, and the value list is only needed when a line is actually written.
-    param([string]$Text, [int]$Limit = 600)
+    param([string]$Text, [int]$Limit = 600, [switch]$SkipConfiguredSecrets)
 
     if ([string]::IsNullOrEmpty($Text)) { return '' }
     $safe = [string]$Text
 
     try {
-        if (Get-Command Get-OcLogRedactionSecrets -ErrorAction SilentlyContinue) {
+        if (-not $SkipConfiguredSecrets -and (Get-Command Get-OcLogRedactionSecrets -ErrorAction SilentlyContinue)) {
             foreach ($secret in @(Get-OcLogRedactionSecrets)) {
                 if (-not [string]::IsNullOrEmpty([string]$secret)) { $safe = $safe.Replace([string]$secret, '[redacted]') }
             }
@@ -672,7 +734,7 @@ function Protect-OcLogText {
     # so the assignment pattern below never reached it and an unknown opaque value stayed in the log
     # (T11). The value may also be a number, a literal, an array or a flat object - an array of secrets
     # used to be left completely untouched (D02), and over-redacting a log value costs nothing.
-    $safe = [regex]::Replace($safe, ('(?i)("' + $secretKey + '")\s*:\s*(?:' + $quoted + '|\[[^\[\]]*\]|\{[^{}]*\}|[-+0-9.eE]+|true|false|null)'), '"[redacted]":"[redacted]"')
+    $safe = Protect-OcJsonLogFields -Text $safe
     # A quoted value may contain spaces, and may contain escaped quotes; the old pattern stopped at the
     # first space or escaped quote, so password="correct horse battery staple" - and any value with a
     # \" in it - kept everything after that point (T11/D02).
