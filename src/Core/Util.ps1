@@ -663,13 +663,20 @@ function Protect-OcLogText {
 
     $safe = [regex]::Replace($safe, '(?i)\bBearer\s+\S+', 'Bearer [redacted]')
     $safe = [regex]::Replace($safe, '\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)', '[redacted]')
+    # The value patterns below are escape aware: `[^"]*` stopped at a backslash-escaped quote, so
+    # {"token":"prefix\"SECRET_TAIL"} kept everything after the escaped quote in the log (D02).
+    # `(?:[^"\\]|\\.)*` is a whole JSON string, escapes included.
+    $quoted = '"(?:[^"\\]|\\.)*"'
+    $secretKey = '(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)'
     # JSON-shaped credentials: {"token":"opaque-value"} is not a `name: value` pair in the text sense,
     # so the assignment pattern below never reached it and an unknown opaque value stayed in the log
-    # (T11).
-    $safe = [regex]::Replace($safe, '(?i)"(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)"\s*:\s*"[^"]*"', '"[redacted]":"[redacted]"')
-    # A quoted value may contain spaces; the old pattern stopped at the first space, so
-    # password="correct horse battery staple" kept everything after the first word (T11).
-    $safe = [regex]::Replace($safe, '(?i)((?:api[_-]?key|apikey|password|secret|token)\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^,;\s]+)', '$1[redacted]')
+    # (T11). The value may also be a number, a literal, an array or a flat object - an array of secrets
+    # used to be left completely untouched (D02), and over-redacting a log value costs nothing.
+    $safe = [regex]::Replace($safe, ('(?i)("' + $secretKey + '")\s*:\s*(?:' + $quoted + '|\[[^\[\]]*\]|\{[^{}]*\}|[-+0-9.eE]+|true|false|null)'), '"[redacted]":"[redacted]"')
+    # A quoted value may contain spaces, and may contain escaped quotes; the old pattern stopped at the
+    # first space or escaped quote, so password="correct horse battery staple" - and any value with a
+    # \" in it - kept everything after that point (T11/D02).
+    $safe = [regex]::Replace($safe, ('(?i)((?:api[_-]?key|apikey|password|passwd|secret|token)\s*[:=]\s*)(?:' + $quoted + '|''[^'']*''|[^,;\s]+)'), '$1[redacted]')
     # One log line per record, and a huge value (an MCP error body, a stack trace) is capped.
     $safe = $safe -replace '[\r\n]+', ' '
     if ($Limit -gt 0 -and $safe.Length -gt $Limit) { $safe = $safe.Substring(0, $Limit) + '...' }
@@ -748,9 +755,11 @@ function Start-OcBoundedDrain {
         # A drain that never started still has to be disposed here, or the runspace leaks (the caller
         # only ever sees the object it was handed).
         try { $drain.Dispose() } catch { }
-        return @{ PowerShell = $null; Handle = $null; Sink = $sink; Started = $false }
+        return @{ PowerShell = $null; Handle = $null; Sink = $sink; Started = $false; Reader = $Reader }
     }
-    return @{ PowerShell = $drain; Handle = $handle; Sink = $sink; Started = $true }
+    # The reader is kept so Close can dispose it: that is what actually unblocks a read that is waiting
+    # on a pipe whose writer is still holding it open (D01).
+    return @{ PowerShell = $drain; Handle = $handle; Sink = $sink; Started = $true; Reader = $Reader }
 }
 
 function Close-OcBoundedDrain {
@@ -768,14 +777,26 @@ function Close-OcBoundedDrain {
     if ($Drain.Handle) {
         try { $completed = $Drain.Handle.AsyncWaitHandle.WaitOne([Math]::Max(1, $WaitMs)) } catch { $completed = $false }
         if (-not $completed) {
+            # Disposing the reader is what ends a read that is blocked on a pipe the writer still holds
+            # open: the read throws instead of waiting for data that never comes, the drain script's own
+            # catch ends it, and the handle completes. Waiting on Stop() alone was not a bound - Stop
+            # runs inside PowerShell and can itself wait without a deadline (D01).
+            try { if ($Drain.Reader) { $Drain.Reader.Dispose() } } catch { }
+            try { $completed = $Drain.Handle.AsyncWaitHandle.WaitOne(2000) } catch { $completed = $false }
+        }
+        if (-not $completed) {
+            # Last resort: ask the pipeline to stop, then give it a bounded moment to unwind. Nothing
+            # here waits without a deadline.
             try { $powerShell.Stop() } catch { }
             try { $completed = $Drain.Handle.AsyncWaitHandle.WaitOne(1000) } catch { $completed = $false }
         }
         if ($completed) { try { [void]$powerShell.EndInvoke($Drain.Handle) } catch { } }
     }
+    try { if ($Drain.Reader) { $Drain.Reader.Dispose() } } catch { }
     try { $powerShell.Dispose() } catch { }
     $Drain.PowerShell = $null
     $Drain.Handle = $null
+    $Drain.Reader = $null
 }
 
 function Get-OcBoundedDrainText {

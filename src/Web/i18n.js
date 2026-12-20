@@ -556,6 +556,11 @@ const STRINGS = {
 
 let current = "zh";
 
+// The aria-label applyI18n derives from data-i18n-title. It is remembered per node so a language
+// switch can refresh its own label while a label the caller set itself is left alone: the old check
+// only asked whether *any* aria-label existed, so the generated one was never translated again.
+const generatedAriaLabels = new WeakMap();
+
 export function setLang(lang) {
   current = STRINGS[lang] ? lang : "zh";
   if (typeof document !== "undefined" && document.documentElement) {
@@ -590,6 +595,15 @@ export function applyI18n(root) {
   });
   scope.querySelectorAll("[data-i18n-title]").forEach(function (node) {
     node.setAttribute("title", t(node.getAttribute("data-i18n-title")));
-    if (!node.hasAttribute("aria-label")) { node.setAttribute("aria-label", t(node.getAttribute("data-i18n-title"))); }
+    const previous = generatedAriaLabels.get(node);
+    if (!node.hasAttribute("aria-label") || (previous !== undefined && node.getAttribute("aria-label") === previous)) {
+      const label = t(node.getAttribute("data-i18n-title"));
+      node.setAttribute("aria-label", label);
+      generatedAriaLabels.set(node, label);
+    }
+    else {
+      // Somebody else owns this label; forget ours so a later switch does not adopt it.
+      generatedAriaLabels.delete(node);
+    }
   });
 }

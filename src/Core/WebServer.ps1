@@ -97,6 +97,26 @@ function Send-OcWebResponse {
     }
 }
 
+function Send-OcWebBytes {
+    # A byte[] response that is written as bytes. Send-OcWebResponse takes [string]$Body and UTF-8
+    # encodes it, so handing it a byte[] silently replaced the file with the decimal text of its bytes
+    # ("0 255 128 ..."): every artifact download was corrupted, not just the non-ASCII ones.
+    param($Context, [int]$StatusCode, [string]$ContentType, [byte[]]$Bytes)
+
+    $response = $Context.Response
+    $response.StatusCode = $StatusCode
+    $response.ContentType = $ContentType
+    $response.ContentLength64 = $Bytes.Length
+    # Headers have to be set before the body starts: HttpListener refuses them afterwards.
+    Add-OcWebSecurityHeaders -Response $response
+    try {
+        $response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+    }
+    finally {
+        $response.Close()
+    }
+}
+
 function Send-OcWebJson {
     param($Context, $Object, [int]$StatusCode = 200)
 
@@ -138,14 +158,24 @@ function Read-OcWebJsonBody {
     }
 
     if ([string]::IsNullOrWhiteSpace($body)) { return @{} }
+    # Everything that is not a JSON *object* is refused instead of being quietly turned into @{}: an
+    # invalid or non-object body used to read as "no fields", which is a meaningful request to routes
+    # that act on missing fields. POST /api/session/rewind with a body of `{` answered 200 and
+    # {"remaining":0,"removed":"u1","ok":true} - it silently discarded the whole session history
+    # because keepUserTurns defaulted to 0. Comments are stripped first so the documented JSONC form
+    # still parses, and a body that is only comments counts as empty.
+    $clean = (Remove-OcJsonComments -Text $body).Trim()
+    if (-not $clean) { return @{} }
+    if ($clean[0] -ne '{') { return @{ __error = 'request body must be a JSON object' } }
+    $parsed = $null
     try {
         $parsed = ConvertFrom-OcJsonc -Text $body
-        if ($null -eq $parsed) { return @{} }
-        return $parsed
     }
     catch {
-        return @{}
+        return @{ __error = 'invalid JSON request body' }
     }
+    if ($parsed -isnot [System.Collections.IDictionary]) { return @{ __error = 'request body must be a JSON object' } }
+    return $parsed
 }
 
 function Send-OcWebStatic {
@@ -319,7 +349,12 @@ function Test-OcWebLocalRequest {
         if (-not $contentType) { try { $contentType = [string]$request.Headers['Content-Type'] } catch { } }
         # application/json is required even when the header is missing: a form-like
         # request is exactly the shape a cross site attempt takes.
-        if (-not $contentType -or $contentType.ToLowerInvariant().IndexOf('application/json') -lt 0) {
+        $mediaType = (([string]$contentType -split ';', 2)[0]).Trim()
+        # The media type has to *be* application/json, not merely contain it. Substring matching also
+        # accepted text/plain; application/json - and text/plain is a CORS-safelisted type, so a
+        # cross-site page can send that without a preflight, which is the shape this check exists to
+        # refuse (R-5).
+        if (-not $contentType -or $mediaType -ine 'application/json') {
             $got = $contentType
             if (-not $got) { $got = '(none)' }
             return ("POST needs application/json, got '" + $got + "'")
@@ -1645,6 +1680,30 @@ function Invoke-OcWebRequest {
     $path = $Context.Request.Url.AbsolutePath
     $method = $Context.Request.HttpMethod
 
+    # The body is read and validated once, here, before any route runs: every POST route used to call
+    # Read-OcWebJsonBody itself and had to remember to check $body.__error, so a malformed or non-object
+    # body reached the routes that never checked (see Read-OcWebJsonBody). This runs after the local
+    # origin/content-type gate above, so a cross-site request is still refused before anything is read.
+    $parsedRequestBody = $null
+    if ($method -eq 'POST') {
+        try { $parsedRequestBody = Read-OcWebJsonBody -Context $Context }
+        catch {
+            Send-OcWebJson -Context $Context -StatusCode 400 -Object @{ error = 'Could not read request body.' }
+            return
+        }
+        if ($parsedRequestBody -isnot [System.Collections.IDictionary] -or $parsedRequestBody.Contains('__error')) {
+            $status = 400
+            $errorText = 'Request body must be a JSON object.'
+            if ($parsedRequestBody -is [System.Collections.IDictionary] -and $parsedRequestBody.Contains('__error')) {
+                $errorText = [string]$parsedRequestBody['__error']
+                if ($errorText -eq 'request body too large') { $status = 413 }
+                elseif ($errorText -eq 'request body read timed out') { $status = 408 }
+            }
+            Send-OcWebJson -Context $Context -StatusCode $status -Object @{ error = $errorText }
+            return
+        }
+    }
+
     if ($method -eq 'GET' -and $path -eq '/api/stream') {
         Start-OcWebSse -Context $Context -State $State
         return
@@ -1681,8 +1740,8 @@ function Invoke-OcWebRequest {
 
     if ($method -eq 'GET' -and $path -eq '/api/product/download') {
         try {
-            $id = [string]$request.QueryString['id']
-            $format = [string]$request.QueryString['format']
+            $id = [string]$Context.Request.QueryString['id']
+            $format = [string]$Context.Request.QueryString['format']
             if ($format -notin @('json','md')) { throw 'Only JSON/Markdown downloads are supported.' }
             [void](Read-OcProductObject -Kind 'deliveries' -Id $id)
             $file = Get-OcProductFile -Kind 'deliveries' -Id $id
@@ -1690,7 +1749,7 @@ function Invoke-OcWebRequest {
             if (-not (Test-OcPathWithin -Path $file -Root (Get-OcDataDir))) { throw 'Artifact escaped its data root.' }
             if ((Get-Item -LiteralPath $file).Length -gt 8MB) { throw 'Artifact is too large.' }
             $Context.Response.Headers['Content-Disposition'] = 'attachment; filename="topt-' + $id + '.' + $format + '"'
-            Send-OcWebResponse -Context $Context -StatusCode 200 -ContentType 'application/octet-stream' -Body ([IO.File]::ReadAllBytes($file))
+            Send-OcWebBytes -Context $Context -StatusCode 200 -ContentType 'application/octet-stream' -Bytes ([IO.File]::ReadAllBytes($file))
         } catch { Send-OcWebJson -Context $Context -StatusCode 400 -Object @{error='Artifact unavailable or not allowed.'} }
         return
     }
@@ -1701,7 +1760,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/command') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $name = [string]$body.name
         $arguments = [string]$body.args
         if (-not $name) {
@@ -1770,7 +1829,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/files/open') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $rel = [string]$body.path
         try {
             $root = Get-OcProjectRoot
@@ -1805,11 +1864,7 @@ function Invoke-OcWebRequest {
                 return
             }
 
-            $body = Read-OcWebJsonBody -Context $Context
-            if ($body.__error) {
-                Send-OcWebJson -Context $Context -Object @{ error = [string]$body.__error } -StatusCode 413
-                return
-            }
+            $body = $parsedRequestBody
             $text = [string]$body.text
 
             $attachments = @()
@@ -1850,7 +1905,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/question') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         if (-not $id) {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
@@ -1892,7 +1947,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/permission') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         if (-not $id -or -not $State.Permissions.ContainsKey($id)) {
             Send-OcWebJson -Context $Context -Object @{ error = 'unknown or expired permission request' } -StatusCode 404
@@ -1918,7 +1973,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/cancel') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $requestedTurn = ''
         if ($body) { $requestedTurn = [string]$body.turnId }
         # A cancel that names a different turn is a stale request (the browser may have a
@@ -1933,7 +1988,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/new') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $version = -1
         if ($null -ne $body.version) { $version = [int]$body.version }
         $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
@@ -1951,7 +2006,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/open') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         if (-not $id) {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
@@ -2011,7 +2066,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/rename') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         $title = [string]$body.title
         if (-not $id) {
@@ -2043,7 +2098,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/delete') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         if (-not $id) {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
@@ -2076,15 +2131,29 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/session/rewind') {
-        $body = Read-OcWebJsonBody -Context $Context
-        $keep = [int]$body.keepUserTurns
-        if ($keep -lt 0) { $keep = 0 }
+        $body = $parsedRequestBody
+        # keepUserTurns has to be present and be a non-negative integer. It used to default to 0, and 0
+        # means "keep no turn at all" - so a body of `{}`, or one whose field name was mistyped,
+        # answered 200 {"remaining":0,"removed":"u1","ok":true} and discarded the whole conversation.
+        # A value that is not an integer used to throw straight out of this function, which leaves the
+        # response unwritten.
+        $rawKeep = $body.keepUserTurns
+        $keep = -1
+        if ($null -ne $rawKeep) {
+            try { $keep = [int]$rawKeep } catch { $keep = -1 }
+        }
+        if ($keep -lt 0) {
+            Send-OcWebJson -Context $Context -StatusCode 400 -Object @{ error = 'keepUserTurns is required and must be a non-negative integer.' }
+            return
+        }
         if (-not $script:Session) {
             Send-OcWebJson -Context $Context -Object @{ error = 'no session' } -StatusCode 400
             return
         }
         $version = -1
-        if ($null -ne $body.version) { $version = [int]$body.version }
+        if ($null -ne $body.version) {
+            try { $version = [int]$body.version } catch { $version = -1 }
+        }
         $change = Invoke-OcWebSessionChange -State $State -Version $version -Action {
             # Re-read the session under the lock (Remove-OcSessionTurns does): this runspace's
             # $script:Session is a snapshot, and saving it whole after a rewind would drop a
@@ -2187,7 +2256,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/model') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $reference = [string]$body.model
         if (-not $reference) {
             Send-OcWebJson -Context $Context -Object @{ error = 'model is required' } -StatusCode 400
@@ -2226,7 +2295,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/agent') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $agent = [string]$body.agent
         $config = Get-OcConfig
         if (-not $agent -or -not $config.agents.ContainsKey($agent)) {
@@ -2245,7 +2314,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/language') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         try {
             $language = ConvertTo-OcLanguageCode -Language ([string]$body.language)
             $script:Config.ui.language = $language
@@ -2259,7 +2328,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/theme') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $theme = [string]$body.theme
         if ($theme -ne 'dark' -and $theme -ne 'light') {
             Send-OcWebJson -Context $Context -Object @{ error = 'theme must be dark or light' } -StatusCode 400
@@ -2283,7 +2352,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/options') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
 
         # Accept either {"values": {...}} or a flat {"maxSteps": 10, ...} body.
         $incoming = @{}
@@ -2358,7 +2427,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/memory') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $title = [string]$body.title
         $content = [string]$body.content
         if ([string]::IsNullOrWhiteSpace($content) -and [string]::IsNullOrWhiteSpace($title)) {
@@ -2376,7 +2445,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/memory/forget') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $id = [string]$body.id
         if (-not $id) {
             Send-OcWebJson -Context $Context -Object @{ error = 'id is required' } -StatusCode 400
@@ -2432,7 +2501,7 @@ function Invoke-OcWebRequest {
             Send-OcWebJson -Context $Context -Object @{ error = 'busy' } -StatusCode 409
             return
         }
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $reference = [string]$body.path
         $reference = $reference.Trim().Trim('"', "'")
         if (-not $reference) {
@@ -2460,7 +2529,7 @@ function Invoke-OcWebRequest {
     }
 
     if ($method -eq 'POST' -and $path -eq '/api/mcp/restart') {
-        $body = Read-OcWebJsonBody -Context $Context
+        $body = $parsedRequestBody
         $name = [string]$body.name
         $config = Get-OcConfig
         if (-not $name -or -not $config.mcp -or -not $config.mcp.ContainsKey($name)) {

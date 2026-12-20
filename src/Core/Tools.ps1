@@ -1250,7 +1250,17 @@ function Invoke-OcGrepTool {
             $builder = New-Object System.Text.StringBuilder
             $outOfBudget = $false
             while (-not $stoppedEarly -and -not $outOfBudget) {
-                if ($watch.Elapsed.TotalMilliseconds -gt $timeBudgetMs) { $stoppedEarly = $true; break }
+                if ($watch.Elapsed.TotalMilliseconds -gt $timeBudgetMs) {
+                    # The deadline, reached between reads instead of while waiting for one - the per-line
+                    # work (the sensitive-path and link checks) is what usually uses the budget up. This
+                    # exit used to set only $stoppedEarly, so the partial result below was reported as a
+                    # complete successful search with no timeout notice at all: a burst of output that
+                    # ran the clock out answered "(no matches)" while the fixture was full of matches
+                    # (D03). Every deadline exit now means the same thing.
+                    $stoppedEarly = $true
+                    $timedOut = $true
+                    break
+                }
                 # A synchronous Read cannot be interrupted, so the deadline could never end a search
                 # whose stdout simply never arrives (T04): the read is started asynchronously and
                 # waited for only up to what is left of the budget. The read task cannot be

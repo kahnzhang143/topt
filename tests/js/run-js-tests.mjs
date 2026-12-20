@@ -2,6 +2,7 @@
 // Usage: node tests/js/run-js-tests.mjs
 import path from "path";
 import fs from "fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -442,6 +443,16 @@ function createStubElement(tag) {
     insertBefore: function (child) { return el.appendChild(child); },
     setAttribute: function (name, value) { el.attributes[name] = value; },
     getAttribute: function (name) { return Object.prototype.hasOwnProperty.call(el.attributes, name) ? el.attributes[name] : null; },
+    hasAttribute: function (name) { return Object.prototype.hasOwnProperty.call(el.attributes, name); },
+    removeAttribute: function (name) { delete el.attributes[name]; },
+    // Needed to import app.js at all: it wires the real index.html at module load, so a stub that only
+    // builds elements is not enough. Everything it asks for is answered with "nothing here".
+    querySelector: function () { return null; },
+    querySelectorAll: function () { return []; },
+    remove: function () { },
+    focus: function () { },
+    blur: function () { },
+    click: function () { },
     addEventListener: function (name, handler) {
       // Every listener is recorded, not just click: a test has to be able to fire the change of a file
       // input or a keydown, and __click stays for the older cases.
@@ -1153,48 +1164,115 @@ await testAsync("composer: a failed send does not restore over an attachment sti
 
 test("i18n: every key the web code asks for exists in the dictionary", () => {
   // T10: a de-duplication pass dropped files.title while index.html still referenced it, and nothing
-  // noticed. The keys are collected from the call sites and looked up through the real t().
-  const dynamic = ["tab.", "setting.reasoning.", "adv.group."];
-  const filesInWeb = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".js"); });
+  // noticed. Q02: this test used to read only the .js files, so it could not have noticed either -
+  // files.title is referenced *only* from index.html (52 of the 61 keys used by the page are), which
+  // means the original regression was outside the scan. The keys now come from the HTML attributes and
+  // from the JS literals alike.
   const missing = [];
   let checked = 0;
-  filesInWeb.forEach(function (name) {
+  function check(key, where) {
+    checked++;
+    // t() returns the key itself when it is missing, which is exactly the failure being looked for.
+    if (i18n.t(key) === key) { missing.push(where + ": " + key); }
+  }
+
+  const htmlFiles = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".html"); });
+  htmlFiles.forEach(function (name) {
     const source = fs.readFileSync(path.join(webDir, name), "utf8");
-    const pattern = /(?:^|[^A-Za-z0-9_.])t\(\s*"([^"]+)"\s*\)/g;
+    ["data-i18n", "data-i18n-title", "data-i18n-ph"].forEach(function (attribute) {
+      const pattern = new RegExp(attribute + '="([^"]+)"', "g");
+      let match = pattern.exec(source);
+      while (match) { check(match[1], name + " " + attribute); match = pattern.exec(source); }
+    });
+  });
+  assert(htmlFiles.length >= 1 && checked >= 40, "the scan has to cover the page markup, found " + checked);
+
+  const jsFiles = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".js"); });
+  jsFiles.forEach(function (name) {
+    const source = fs.readFileSync(path.join(webDir, name), "utf8");
+    // A key that is immediately concatenated ("tab." + name) is a prefix, not a key; everything else
+    // is a literal and has to resolve, arguments or not.
+    const pattern = /(?:^|[^A-Za-z0-9_.])t\(\s*"([^"]+)"\s*(\)|,)/g;
     let match = pattern.exec(source);
     while (match) {
-      const key = match[1];
-      if (dynamic.every(function (prefix) { return key.indexOf(prefix) !== 0; })) {
-        checked++;
-        // t() returns the key itself when it is missing, which is exactly the failure being looked for.
-        if (i18n.t(key) === key) { missing.push(name + ": " + key); }
-      }
+      check(match[1], name);
       match = pattern.exec(source);
     }
   });
-  assert(checked >= 100, "the scan has to find the call sites, found " + checked);
+
+  assert(checked >= 140, "the scan has to find the call sites, found " + checked);
   assertEqual(0, missing.length, "missing keys: " + missing.join(", "));
 });
 
-test("web modules: every source file parses and imports", () => {
+await testAsync("web modules: every source file parses, and every import resolves", async () => {
   // A nested export (or any other syntax error) breaks the whole UI: the browser refuses the module and
-  // nothing renders. messages.js was shipped like that in this round until the suite noticed, so the
-  // check is a permanent one - each file is imported with a stub window/document in place, which is
-  // all app.js and toast.js need to reach their top level.
+  // nothing renders. messages.js was shipped like that in one round and this test is what caught it.
+  //
+  // It has to be testAsync, not test: the synchronous helper calls the body and prints PASS without
+  // waiting, so the promise below settled only after the run had already been declared green - the case
+  // could not fail, only crash the process with an unhandled rejection.
   const saved = { window: globalThis.window, document: globalThis.document };
   globalThis.window = { addEventListener: function () {}, matchMedia: function () { return { matches: false, addEventListener: function () {} }; } };
-  globalThis.document = { createElement: createStubElement, addEventListener: function () {}, querySelector: function () { return null; }, documentElement: { setAttribute: function () {} } };
+  globalThis.document = { createElement: createStubElement, addEventListener: function () {}, getElementById: function () { return createStubElement("div"); }, querySelector: function () { return null; }, querySelectorAll: function () { return []; }, documentElement: { setAttribute: function () {} } };
   const broken = [];
   const names = fs.readdirSync(webDir).filter(function (name) { return name.endsWith(".js"); });
-  return Promise.all(names.map(function (name) {
-    const url = pathToFileURL(path.join(webDir, name)).href + "?import-check=" + Date.now();
-    return import(url).catch(function (err) { broken.push(name + ": " + err.message.split("\n")[0]); });
-  })).then(function () {
+  try {
+    // A parse check first, so a syntax error is reported as one instead of as whatever the import of a
+    // module that needs a real DOM happens to say.
+    names.forEach(function (name) {
+      try { execFileSync(process.execPath, ["--check", path.join(webDir, name)], { stdio: "pipe" }); }
+      catch (err) { broken.push(name + ": syntax check failed"); }
+    });
+
+    // app.js is the UI bootstrap: importing it connects the SSE stream, so it needs a browser and is
+    // not imported here - its imports are resolved below instead, which is the part that actually
+    // breaks when a module's exports are renamed.
+    const namespaces = new Map();
+    await Promise.all(names.map(function (name) {
+      if (name === "app.js") { return Promise.resolve(); }
+      const url = pathToFileURL(path.join(webDir, name)).href + "?import-check=" + Date.now();
+      return import(url).then(function (ns) { namespaces.set(name, ns); },
+        function (err) { broken.push(name + ": " + String(err.message).split("\n")[0]); });
+    }));
+
+    names.forEach(function (name) {
+      const source = fs.readFileSync(path.join(webDir, name), "utf8");
+      const pattern = /import\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\*\s+as\s+([A-Za-z_$][\w$]*)|(\{[^}]*\}))?\s*from\s*"(\.\/[^"]+)"/g;
+      let match = pattern.exec(source);
+      while (match) {
+        const target = match[4].slice(2);
+        const ns = namespaces.get(target);
+        if (ns) {
+          if (match[1] && !("default" in ns)) { broken.push(name + " imports a default that " + target + " does not export"); }
+          if (match[3]) {
+            const wanted = match[3].replace(/[{}]/g, "").split(",")
+              .map(function (part) { return part.trim().split(/\s+as\s+/)[0].trim(); })
+              .filter(function (part) { return part; });
+            wanted.forEach(function (item) {
+              if (!(item in ns)) { broken.push(name + " imports " + item + " which " + target + " does not export"); }
+            });
+          }
+        }
+        match = pattern.exec(source);
+      }
+    });
+
+    assertEqual(0, broken.length, "modules that do not parse, import or resolve: " + broken.join("; "));
+    assert(names.length >= 14, "the scan has to cover the web sources");
+    assert(namespaces.size >= 14, "every module but app.js has to be imported, got " + namespaces.size);
+  }
+  finally {
     globalThis.window = saved.window;
     globalThis.document = saved.document;
-    assertEqual(0, broken.length, "modules that do not parse: " + broken.join("; "));
-    assert(names.length >= 14, "the scan has to cover the web sources");
-  });
+  }
+});
+
+const auditRegression = await import(pathToFileURL(path.join(here, "audit-regression.mjs")).href);
+const auditRows = await auditRegression.runAuditTests();
+auditRows.forEach(function (row) {
+  tests++;
+  if (!row.ok) { failures++; }
+  console.log((row.ok ? "PASS  " : "FAIL  ") + row.name + (row.error ? ": " + row.error : ""));
 });
 
 console.log('Final JS tests: '+tests+' Failed: '+failures);

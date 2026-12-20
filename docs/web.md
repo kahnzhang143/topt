@@ -49,7 +49,7 @@ POST /api/session/new        新建会话
 POST /api/session/open       打开会话 {"id": "..."}
 POST /api/session/rename     重命名 {"id", "title"}
 POST /api/session/delete     删除 {"id"}
-POST /api/session/rewind     回退到第 N 个用户回合 {"keepUserTurns": N}
+POST /api/session/rewind     回退到第 N 个用户回合 {"keepUserTurns": N}（**必填**，非负整数；缺失或非法返回 400）
 POST /api/model|/agent|/language|/theme   切换模型 / Agent / 语言 / 主题
 GET  /api/memory|/skills|/mcp   记忆 / Skill / MCP
 POST /api/mcp/restart        重启 MCP 服务 {"name": "..."}（未知名字返回 400）
@@ -60,6 +60,8 @@ POST /api/models/refresh     重新发现所有可达服务商的模型并返回
 GET  /api/files/list         列出一个工作区目录（name/dir/ext/size/mtime，文件夹优先，限 2000 项）
 POST /api/files/open         用系统默认程序打开一个工作区文件 {"path"}（路径限制在工作区内）
 ```
+
+**请求体约定**：所有 `POST` 的体必须是 **JSON 对象**——非法 JSON、标量、数组一律在进入任何路由之前拒绝（400；超预算 413、读取超时 408），不会再被当成"没有字段"的空对象。带注释与尾逗号的 JSONC 仍然接受（与配置文件同一套解析器），空体等同于 `{}`。下载类响应（`/api/product/download`）以字节写出，不经过文本编码。
 
 所有响应都带 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`object-src 'none'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`；模型输出里的 Markdown 图片仍照常加载，但每张图不回传 referrer。信任边界（无同机令牌等）见 [安全](security.md)。
 

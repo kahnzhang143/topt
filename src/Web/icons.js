@@ -47,8 +47,14 @@ const TOOL_ICONS = {
 };
 
 export function iconMarkup(name, size) {
-  const paths = PATHS[name] || PATHS.wrench;
-  const dim = size || 16;
+  // hasOwnProperty, not a truthy lookup: PATHS inherits from Object.prototype, so name="constructor"
+  // returned the Object constructor, and `paths.map` then threw - which broke whatever markup was
+  // being built (applyIcons reads the name out of a data-icon attribute, so any markup can reach it).
+  const paths = Object.prototype.hasOwnProperty.call(PATHS, name) ? PATHS[name] : PATHS.wrench;
+  // Only a finite positive number may be interpolated into an SVG attribute: the size lands inside
+  // width="..." unescaped, so a non-numeric value could add attributes of its own.
+  const candidate = Number(size);
+  const dim = Number.isFinite(candidate) && candidate > 0 && candidate <= 1024 ? candidate : 16;
   const body = paths.map(function (d) { return '<path d="' + d + '"/>'; }).join("");
   return '<svg class="icon" width="' + dim + '" height="' + dim + '" viewBox="0 0 24 24" fill="none" ' +
     'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -56,7 +62,10 @@ export function iconMarkup(name, size) {
 }
 
 export function toolIconName(toolName) {
-  return TOOL_ICONS[String(toolName || "").toLowerCase()] || "wrench";
+  // Same inherited-property hazard: TOOL_ICONS["constructor"] is a function, which was returned as if
+  // it were an icon name.
+  const key = String(toolName || "").toLowerCase();
+  return Object.prototype.hasOwnProperty.call(TOOL_ICONS, key) ? TOOL_ICONS[key] : "wrench";
 }
 
 export function toolIconMarkup(toolName, size) {

@@ -788,18 +788,22 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
     # A single enormous line must not be allocated as one string (R06). The file is 20 million
     # characters with no terminator at all.
     #
-    # Q03: "net memory after an explicit collection" cannot see a peak allocation - a
-    # ReadAllLines()-style implementation builds one 20M-character string (about 40 MB, on the large
-    # object heap) and drops it again before the collection, so the net figure was small either way.
+    # What is measured is the **peak** working set of a fresh process while the call runs, calibrated in
+    # the same run by what one 20 M-character line alone costs. Two earlier versions of this assertion
+    # did not measure that:
     #
-    # The child below therefore measures the managed heap *without* forcing a collection, right after
-    # the call, and measures a **control** in the same process: the same file counted by ReadAllLines,
-    # which has to hold the whole thing. The assertion is the *difference* between the two, so it does
-    # not depend on how much garbage this machine happens to be sitting on - that difference is what a
-    # whole-file materialisation costs (the first version of this test compared the reader's figure
-    # against a fixed 8 MB ceiling, which held on a two-core development machine at 2.9 MB and failed
-    # on a CI runner at 14.5 MB, where the ephemeral budget is larger). The live figure is asserted
-    # separately, after a forced collection: that half is the "low live memory" claim.
+    # * A post-call heap snapshot is not a peak - the fix's temporary objects are collected again, and
+    #   the machine's uncollected garbage sits in the same figure (2.9 MB here, 14.5 MB on a CI runner).
+    #   The assertion built on it could not be proved from its own formula, and taking the cheapest of
+    #   three samples biased it towards passing (the fifth review's N01).
+    # * Cumulative allocation is the wrong quantity *here*: PowerShell's own interpreter overhead for the
+    #   fixed reader's 20 M single-character iterations measured about 1.8 GB, which would drown out the
+    #   40 MB line the assertion is supposed to detect.
+    #
+    # A peak working set cannot be reduced by a collection, so the calibration figure is what makes the
+    # comparison meaningful on any machine rather than on mine. Measured: the fixed reader peaks at
+    # 8.7-15.3 MB (PowerShell's own growth for the loop) against 49-141 MB for ReadAllLines, ReadLine and
+    # ReadAllText, with one 20 M-character string at 49-77 MB.
     $huge = Join-Path $env:OPENCODE_PS_HOME 'line-count-huge.txt'
     $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]('x' * 20000000))
     $writeStream = [System.IO.File]::Create($huge)
@@ -817,61 +821,36 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
             'param([string]$ModuleRoot, [string]$Small, [string]$Huge)',
             'Import-Module (Join-Path $ModuleRoot ''OpenCodePS.psm1'') -WarningAction SilentlyContinue',
             '[void](Get-OcFileLineCount -Path $Small)',
-            '# One settled reading of the managed heap: collect first so each measurement starts from the',
-            '# same baseline instead of carrying the previous round''s garbage.',
-            'function Get-OcHeap {',
-            '    [GC]::Collect()',
-            '    [GC]::WaitForPendingFinalizers()',
-            '    [GC]::Collect()',
-            '    return [GC]::GetTotalMemory($false)',
-            '}',
-            '$liveBase = Get-OcHeap',
-            '$count = 0',
-            '$readerBest = [long]::MaxValue',
-            'for ($round = 1; $round -le 3; $round++) {',
-            '    $before = Get-OcHeap',
-            '    $count = Get-OcFileLineCount -Path $Huge',
-            '    $reader = [GC]::GetTotalMemory($false) - $before',
-            '    # The reader is taken as the *cheapest* of three readings: what it allocates and drops is',
-            '    # garbage, and how much of it is still pending when it is read depends on this machine''s',
-            '    # ephemeral budget (2.9 MB here, 14.5 MB on a CI runner).',
-            '    if ($reader -lt $readerBest) { $readerBest = $reader }',
-            '}',
-            '# The live figure is read here, before the control below ever allocates anything on the large',
-            '# object heap: up to this point this process has only ever moved kilobytes, so the reading is',
-            '# about the objects that are actually reachable - and the large-object segments the control',
-            '# churns do not sit in it on one engine and do on another.',
-            '$live = Get-OcHeap',
-            '$controlWorst = [long]::MinValue',
-            'for ($round = 1; $round -le 3; $round++) {',
-            '    # The control is the same file counted the way the defect did it. Its reading is taken as the',
-            '    # *worst* of three, because the string it builds can itself be collected again before the',
-            '    # heap is read.',
-            '    $before = Get-OcHeap',
-            '    [void]([IO.File]::ReadAllLines($Huge))',
-            '    $control = [GC]::GetTotalMemory($false) - $before',
-            '    if ($control -gt $controlWorst) { $controlWorst = $control }',
-            '}',
-            'Write-Output (''COUNT='' + $count + '';HEAP='' + $readerBest + '';CONTROLHEAP='' + $controlWorst + '';LIVE='' + ($live - $liveBase))'
+            '[GC]::Collect()',
+            '[GC]::WaitForPendingFinalizers()',
+            '[GC]::Collect()',
+            'function Get-OcPeak { return [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64 }',
+            '$heapBefore = [GC]::GetTotalMemory($false)',
+            '$peakBefore = Get-OcPeak',
+            '$count = Get-OcFileLineCount -Path $Huge',
+            '$readerPeak = (Get-OcPeak) - $peakBefore',
+            '# The calibration: one line of the file, held. This is the least the defect has to do.',
+            '$peakBefore = Get-OcPeak',
+            '$oneLine = [IO.File]::ReadAllText($Huge)',
+            '$linePeak = (Get-OcPeak) - $peakBefore',
+            '$oneLine = $null',
+            '[GC]::Collect()',
+            '$live = [GC]::GetTotalMemory($false) - $heapBefore',
+            'Write-Output (''COUNT='' + $count + '';READERPEAK='' + $readerPeak + '';LINEPEAK='' + $linePeak + '';LIVE='' + $live)'
         )
         $engine = 'powershell'
         if ($PSVersionTable.PSEdition -eq 'Core') { $engine = 'pwsh' }
         $output = @(& $engine -NoProfile -ExecutionPolicy Bypass -File $probe -ModuleRoot $script:ModuleRoot -Small $small -Huge $huge 2>&1 | ForEach-Object { [string]$_ })
         $joined = ($output -join "`n")
         Assert-Match 'COUNT=1;' $joined 'the child has to report the same count'
-        $heapMatch = [regex]::Match($joined, 'HEAP=(?<value>-?\d+)')
-        $liveMatch = [regex]::Match($joined, 'LIVE=(?<value>-?\d+)')
-        $controlMatch = [regex]::Match($joined, 'CONTROLHEAP=(?<value>-?\d+)')
-        Assert-True ([bool]$heapMatch.Success -and [bool]$controlMatch.Success -and [bool]$liveMatch.Success) ('the child has to report all three figures: ' + $joined)
-        $heapDelta = [long]$heapMatch.Groups['value'].Value
-        $controlDelta = [long]$controlMatch.Groups['value'].Value
-        $liveDelta = [long]$liveMatch.Groups['value'].Value
-        Assert-True ($liveDelta -lt 8MB) ('the block has to be released, the live heap grew ' + [Math]::Round($liveDelta / 1MB, 2) + ' MB')
-        # Measured on a 12-core machine: reader 0.3-3.4 MB against the control's 80-171 MB, live growth
-        # 0.00-0.06 MB. The reader's own figure is the machine-dependent one (its pending garbage, 14.5 MB
-        # on the CI runner) and the control can lose its own figure to a collection, which is exactly why
-        # both are sampled three times - cheapest for the reader, worst for the control.
-        Assert-True (($controlDelta - $heapDelta) -gt 20MB) ('the reader must cost far less than holding the whole file: reader ' + [Math]::Round($heapDelta / 1MB, 2) + ' MB, ReadAllLines ' + [Math]::Round($controlDelta / 1MB, 2) + ' MB, live ' + [Math]::Round($liveDelta / 1MB, 2) + ' MB')
+        $readerMatch = [regex]::Match($joined, 'READERPEAK=(?<value>-?\d+)')
+        $lineMatch = [regex]::Match($joined, 'LINEPEAK=(?<value>-?\d+)')
+        Assert-True ([bool]$readerMatch.Success -and [bool]$lineMatch.Success) ('the child has to report both peaks: ' + $joined)
+        $readerPeak = [long]$readerMatch.Groups['value'].Value
+        $linePeak = [long]$lineMatch.Groups['value'].Value
+        # The calibration has to be meaningful, or the comparison below could pass for the wrong reason.
+        Assert-True ($linePeak -gt 20MB) ('holding one line has to be visible in the peak, got ' + [Math]::Round($linePeak / 1MB, 2) + ' MB')
+        Assert-True ($readerPeak -lt ($linePeak / 2)) ('the count must not materialise the line: reader peak ' + [Math]::Round($readerPeak / 1MB, 2) + ' MB against one line at ' + [Math]::Round($linePeak / 1MB, 2) + ' MB (retained after collection: ' + [string]([regex]::Match($joined, 'LIVE=(?<value>-?\d+)').Groups['value'].Value) + ' bytes)')
     }
     finally {
         Remove-Item -LiteralPath $huge -Force -EA SilentlyContinue
@@ -7857,6 +7836,7 @@ Run-Test 'grep: a tool that hangs silently is stopped at the deadline' {
 
 . (Join-Path $PSScriptRoot 'first-batch-tests.ps1')
 . (Join-Path $PSScriptRoot 'product-tests.ps1')
+. (Join-Path $PSScriptRoot 'static-review-tests.ps1')
 
 Write-Host ''
 Write-Host ("Tests: {0}  Failed: {1}" -f $script:Tests, $script:Failures)

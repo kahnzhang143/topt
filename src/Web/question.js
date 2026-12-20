@@ -7,11 +7,17 @@ import { trackComposition, composingNow } from "./composition.js";
 
 export function createQuestionCard(spec, hooks) {
   const events = hooks || {};
+  // The network call is injectable so the pending/answered interaction can be driven with a deferred
+  // fake instead of only asserted from the source.
+  const post = events.postJson || postJson;
   const id = String(spec.id || "");
   const questions = Array.isArray(spec.questions) ? spec.questions : [];
   const answers = questions.map(function () { return { selected: [], text: "" }; });
   const sections = [];
   let locked = false;
+  // An answer is in flight. Without this, `locked` only became true once the server answered, so
+  // Enter (or the submit button) pressed again during the round trip sent the answer twice.
+  let pending = false;
 
   const el = document.createElement("div");
   el.className = "question-card";
@@ -89,7 +95,7 @@ export function createQuestionCard(spec, hooks) {
         }
 
         button.addEventListener("click", function () {
-          if (locked) { return; }
+          if (locked || pending) { return; }
           toggle(index, optionIndex);
         });
         list.appendChild(button);
@@ -165,6 +171,7 @@ export function createQuestionCard(spec, hooks) {
 
   function freeze(text, state) {
     locked = true;
+    pending = false;
     el.classList.add("resolved");
     if (state) { el.classList.add(state); }
     sections.forEach(function (section) {
@@ -182,46 +189,63 @@ export function createQuestionCard(spec, hooks) {
     }
   }
 
-  function summaryText() {
+  // The summary is built from the answers that were actually *submitted*, not from the live editing
+  // state: the card stays mounted while the answer travels, so a later edit (or a programmatic one)
+  // used to change the note after the fact and the transcript disagreed with what the server got.
+  function summaryText(snapshot) {
     const parts = questions.map(function (question, index) {
-      const chosen = answers[index].selected.map(function (optionIndex) {
+      const chosen = snapshot[index].selected.map(function (optionIndex) {
         const option = (question.options || [])[optionIndex];
         return option && option.label ? String(option.label) : "";
       }).filter(function (value) { return value; });
-      if (answers[index].text) { chosen.push(answers[index].text); }
+      if (snapshot[index].text) { chosen.push(snapshot[index].text); }
       return chosen.length ? chosen.join(" / ") : t("question.skipped");
     });
     return t("question.answered") + "  " + parts.join(" · ");
   }
 
+  function setPending(value) {
+    pending = value;
+    sections.forEach(function (section) {
+      section.buttons.forEach(function (button) { button.disabled = value; });
+      if (section.input) { section.input.disabled = value; }
+    });
+    submit.disabled = value;
+    skip.disabled = value;
+  }
+
   function send() {
-    if (locked) { return; }
+    if (locked || pending) { return; }
     const payload = {
       id: id,
       answers: answers.map(function (answer) {
         return { selected: answer.selected.slice(), text: answer.text };
       })
     };
-    submit.disabled = true;
-    skip.disabled = true;
-    postJson("/api/question", payload).then(function () {
-      freeze(summaryText(), "answered");
+    const summary = summaryText(payload.answers);
+    setPending(true);
+    // The call itself is deferred into a promise: if the transport threw synchronously the exception
+    // used to escape send() and left every control disabled with no way back.
+    Promise.resolve().then(function () { return post("/api/question", payload); }).then(function () {
+      // A card the server already resolved (turn stopped or timed out) keeps its own note.
+      if (locked) { return; }
+      freeze(summary, "answered");
     }).catch(function (err) {
-      submit.disabled = false;
-      skip.disabled = false;
+      if (locked) { return; }
+      setPending(false);
       if (events.onError) { events.onError(err); }
     });
   }
 
   function cancel() {
-    if (locked) { return; }
-    submit.disabled = true;
-    skip.disabled = true;
-    postJson("/api/question", { id: id, cancelled: true }).then(function () {
+    if (locked || pending) { return; }
+    setPending(true);
+    Promise.resolve().then(function () { return post("/api/question", { id: id, cancelled: true }); }).then(function () {
+      if (locked) { return; }
       freeze(t("question.skipped"), "skipped");
     }).catch(function (err) {
-      submit.disabled = false;
-      skip.disabled = false;
+      if (locked) { return; }
+      setPending(false);
       if (events.onError) { events.onError(err); }
     });
   }
