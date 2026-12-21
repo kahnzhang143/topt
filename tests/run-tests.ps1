@@ -853,6 +853,12 @@ Run-Test 'util: a line count is streamed and an unreadable file is unknown' {
         # Counting a 20 MB file may not cost what holding its only line costs: whatever the engine's own
         # growth is, it is in both readings and cancels.
         $growth = $hugePeak - $smallPeak
+        # A thin margin is not a failure, but the figures are what a red run needs: this assertion was
+        # redesigned three times (runs 80, 81, 82, 84) and every time the only numbers available were the
+        # ones printed by the failure itself. A passing run now says so when the margin is under 3x.
+        if ($growth -gt 0 -and ($linePeak / $growth) -lt 3) {
+            Write-Host ('  line-count probe: counting this file grew the peak by {0:N2} MB against {1:N2} MB for one line (small-file baseline {2:N2} MB, this file {3:N2} MB)' -f ($growth / 1MB), ($linePeak / 1MB), ($smallPeak / 1MB), ($hugePeak / 1MB)) -ForegroundColor DarkYellow
+        }
         Assert-True ($growth -lt ($linePeak / 2)) ('the count must not materialise the line: counting the file grew the peak by ' + [Math]::Round($growth / 1MB, 2) + ' MB against one line at ' + [Math]::Round($linePeak / 1MB, 2) + ' MB (small-file baseline ' + [Math]::Round($smallPeak / 1MB, 2) + ' MB, this file ' + [Math]::Round($hugePeak / 1MB, 2) + ' MB)')
     }
     finally {
