@@ -86,7 +86,7 @@ function Get-OcWhyRuleOrigin {
     if($agent.permission){$candidate=$agent.permission[$key];if(Resolve-OcRuleDecision -Rules $candidate -Resource $Resource){$source='agent:'+$script:CurrentAgent;$rules=$candidate;$selected=$true}}
     if(-not $selected){$candidate=(Get-OcConfig).permissions[$key];if(Resolve-OcRuleDecision -Rules $candidate -Resource $Resource){$source='effective-configuration';$rules=$candidate}}
     $patterns=@()
-    if($rules -is [Collections.IDictionary]){foreach($pattern in $rules.Keys){$one=@{};$one[$pattern]=$rules[$pattern];if(Resolve-OcRuleDecision -Rules $one -Resource $Resource){$patterns+=Protect-OcDiagnosticText -Text ([string]$pattern)}}}
+    if($rules -is [Collections.IDictionary]){foreach($pattern in (Get-OcDictionaryKeys -Dictionary $rules)){$one=@{};$one[$pattern]=$rules[$pattern];if(Resolve-OcRuleDecision -Rules $one -Resource $Resource){$patterns+=Protect-OcDiagnosticText -Text ([string]$pattern)}}}
     elseif($null -ne $rules){$patterns=@('<scalar>')}
     $base=Resolve-OcRuleDecision -Rules $rules -Resource $Resource
     if($base -ne 'deny' -and $script:PermissionAlways.ContainsKey($key+'|'+$Resource)){$source+=' + session-always'}
@@ -302,7 +302,11 @@ function Invoke-OcProjectVerification {
                         [void][Management.Automation.Language.Parser]::ParseInput($state.text,[ref]$tokens,[ref]$errors)
                         $results += @{ path = $name; check = 'PowerShell syntax'; status = $(if (@($errors).Count) { 'fail' } else { 'pass' }); detail = (@($errors | ForEach-Object { 'line ' + $_.Extent.StartLineNumber + ': ' + $_.Message }) -join '; ') }
                     }
-                    { $_ -in @('.json','.jsonc') } { ConvertFrom-OcJsonc -Text $state.text | Out-Null; $results += @{ path = $name; check = 'JSON syntax'; status = 'pass'; detail = '' } }
+                    { $_ -in @('.json','.jsonc') } {
+                        if ([string]::IsNullOrWhiteSpace((Remove-OcJsonComments -Text $state.text))) { throw 'JSON document is empty or contains comments only.' }
+                        ConvertFrom-OcJsonc -Text $state.text | Out-Null
+                        $results += @{ path = $name; check = 'JSON syntax'; status = 'pass'; detail = '' }
+                    }
                     '.xml' {
                         $settings = New-Object Xml.XmlReaderSettings; $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit; $settings.XmlResolver = $null
                         $reader = [Xml.XmlReader]::Create(([IO.StringReader]::new($state.text)), $settings)
@@ -326,7 +330,7 @@ function Invoke-OcProjectVerification {
 function New-OcDeliveryReport {
     $session = Get-OcSession
     $secrets = @()
-    foreach ($provider in (Get-OcConfig).providers.Values) { $key = Get-OcProviderApiKey -Provider $provider; if ($key) { $secrets += [string]$key } }
+    foreach ($provider in (Get-OcDictionaryValues -Dictionary ((Get-OcConfig).providers))) { $key = Get-OcProviderApiKey -Provider $provider; if ($key) { $secrets += [string]$key } }
     $turn = @($session.messages | Where-Object { $_.role -eq 'user' }).Count
     $user = @($session.messages | Where-Object { $_.role -eq 'user' } | Select-Object -Last 1)
     $files = @($session.snapshots | ForEach-Object { Format-OcPath -Path $_.path -Root (Get-OcProjectRoot) } | Sort-Object -Unique)
@@ -407,7 +411,7 @@ function New-OcCheckpoint {
         if(-not $byPath.ContainsKey($snap.path)){$byPath[$snap.path]=@{first=$snap;last=$snap}}
         else{$byPath[$snap.path].last=$snap}
     }
-    foreach($pair in $byPath.Values){
+    foreach($pair in (Get-OcDictionaryValues -Dictionary $byPath)){
         $snap=$pair.first;$last=$pair.last
         try{
             $state=Get-OcProductFileState -Path $snap.path
@@ -461,14 +465,14 @@ function Initialize-OcProductBudget {
     if (-not $Session.budget) { $script:OcProductBudget = $null; return }
     if ($script:OcProductBudget -and $script:OcProductBudget.ownerId -eq $Session.id) { return }
     $stats = @{ requests = 0; tools = 0; reportedTokens = 0; unmeteredResponses = 0 }
-    if ($Session.budget.stats) { foreach ($key in @($stats.Keys)) { $stats[$key] = [int]$Session.budget.stats[$key] } }
+    if ($Session.budget.stats) { foreach ($key in @((Get-OcDictionaryKeys -Dictionary $stats))) { $stats[$key] = [int]$Session.budget.stats[$key] } }
     $script:OcProductBudget = [hashtable]::Synchronized(@{ ownerId = $Session.id; owner = $Session; limits = $Session.budget.limits; stats = $stats })
 }
 function Set-OcProductBudgetLedger { param($Ledger = $null) $script:OcProductBudget = $Ledger }
 function Get-OcProductBudgetLedger { return $script:OcProductBudget }
 function Update-OcProductBudgetStats {
     $ledger = $script:OcProductBudget; if (-not $ledger) { return }
-    $copy = @{}; foreach ($key in $ledger.stats.Keys) { $copy[$key] = $ledger.stats[$key] }
+    $copy = @{}; foreach ($key in (Get-OcDictionaryKeys -Dictionary $ledger.stats)) { $copy[$key] = $ledger.stats[$key] }
     $ledger.owner.budget.stats = $copy
 }
 function Enter-OcProductBudget {
@@ -516,7 +520,7 @@ function Get-OcTaskBudget {
     if($Ledger -and $Ledger.ownerId -ne $session.id){$Ledger=$null}
     if($Ledger){
         [Threading.Monitor]::Enter($Ledger.SyncRoot)
-        try{$limits=@{};$stats=@{};foreach($key in $Ledger.limits.Keys){$limits[$key]=$Ledger.limits[$key]};foreach($key in $Ledger.stats.Keys){$stats[$key]=$Ledger.stats[$key]}}
+        try{$limits=@{};$stats=@{};foreach($key in (Get-OcDictionaryKeys -Dictionary $Ledger.limits)){$limits[$key]=$Ledger.limits[$key]};foreach($key in (Get-OcDictionaryKeys -Dictionary $Ledger.stats)){$stats[$key]=$Ledger.stats[$key]}}
         finally{[Threading.Monitor]::Exit($Ledger.SyncRoot)}
         return @{kind='budget';enabled=$true;limits=$limits;stats=$stats;note='Shared logical chat/tool invocation counts including attached subagents. Reported tokens only; no exact dollar/native process/provider internal retry guarantee.'}
     }
@@ -550,7 +554,7 @@ function ConvertTo-OcTeamPreset {
     }
     if ($Raw.providers) {
         $providers = @{}
-        foreach ($id in $Raw.providers.Keys) {
+        foreach ($id in (Get-OcDictionaryKeys -Dictionary $Raw.providers)) {
             $p = $Raw.providers[$id]; if ($p -isnot [Collections.IDictionary]) { throw 'Provider preset definitions must be objects.' }; $out = @{}
             foreach ($key in @('type','baseURL','models','apiKeyEnv')) { if ($p.Contains($key)) { $out[$key] = $p[$key] } }
             if ($out.baseURL) {
@@ -564,14 +568,14 @@ function ConvertTo-OcTeamPreset {
                 # model back into its nickname on import, so a coding alias reached the
                 # provider as a non-existent model. Both aliases are kept: the map key is the
                 # local id and 'modelID' stays the real request id.
-                $models = @{}; foreach ($name in $out.models.Keys) { $def = $out.models[$name]; $m = @{}; if ($def -is [Collections.IDictionary]) { foreach ($key in @('id','modelID','name','context','output','tools','vision','reasoning')) { if ($def.Contains($key)) { $m[$key] = $def[$key] } } }; $models[$name] = $m }; $out.models = $models
+                $models = @{}; foreach ($name in (Get-OcDictionaryKeys -Dictionary $out.models)) { $def = $out.models[$name]; $m = @{}; if ($def -is [Collections.IDictionary]) { foreach ($key in @('id','modelID','name','context','output','tools','vision','reasoning')) { if ($def.Contains($key)) { $m[$key] = $def[$key] } } }; $models[$name] = $m }; $out.models = $models
             }
             $providers[$id] = $out
         }
         $clean.providers = $providers
     }
     $serialized = ConvertTo-OcJson -InputObject $clean
-    if ($Raw.providers) { foreach ($provider in $Raw.providers.Values) {
+    if ($Raw.providers) { foreach ($provider in (Get-OcDictionaryValues -Dictionary $Raw.providers)) {
         $key = Get-OcProviderApiKey -Provider $provider
         if ($key -and $serialized.Contains([string]$key)) { throw 'A credential appears in a selected preset value; remove it before exporting/importing.' }
     } }
@@ -591,7 +595,7 @@ function Import-OcTeamPreset {
     param([string]$Path,[switch]$Apply)
     $file = Get-OcProductFileState -Path $Path -Content
     $preset = ConvertTo-OcTeamPreset -Raw (ConvertFrom-OcJsonc -Text $file.text)
-    if ($preset.providers) { foreach ($p in $preset.providers.Values) { if ($p.baseURL -and [string]$p.baseURL -notmatch '^https?://') { throw 'Preset endpoints must be HTTP(S).' } } }
+    if ($preset.providers) { foreach ($p in (Get-OcDictionaryValues -Dictionary $preset.providers)) { if ($p.baseURL -and [string]$p.baseURL -notmatch '^https?://') { throw 'Preset endpoints must be HTTP(S).' } } }
     if (-not $Apply) { return @{ kind = 'preset-preview'; configuration = $preset; note = 'No configuration changed. Review the endpoints/model names and repeat /preset import <path> --apply only if you trust the source.' } }
     Save-OcUserConfig -Patch $preset | Out-Null
     return @{ kind = 'preset'; action = 'import'; note = 'Only no-secret model/UI fields were imported. No executable extensions or project trust were granted. Restart/reload config to use it.' }
@@ -695,7 +699,7 @@ function Invoke-OcProductCommand {
         'deliver' { return New-OcDeliveryReport }
         'checkpoint' { if($value -match '^restore\s+(.+)$'){return Restore-OcCheckpoint -Id $Matches[1] -ReadOnly $ReadOnly}; return New-OcCheckpoint -Name $(if($value){$value}else{'Checkpoint'}) }
         'budget' { if(-not $value){return Get-OcTaskBudget -Ledger $BudgetLedger};if($value -eq 'reset'){return Set-OcTaskBudget -Reset};if($value -match '^(\d+)\s+(\d+)\s+(\d+)$'){return Set-OcTaskBudget -Requests ([int]$Matches[1]) -Tools ([int]$Matches[2]) -Tokens ([int]$Matches[3])};throw 'Usage: /budget [requests tools reportedTokens | reset]' }
-        'preset' { $parts=$value -split '\s+',2;if($parts.Count -ne 2){throw 'Usage: /preset import|export <project-file.json>'};if($parts[0]-eq'export'){Assert-OcWritesAllowed -ReadOnly $ReadOnly | Out-Null;return Export-OcTeamPreset -Path $parts[1]};if($parts[0]-eq'import'){$apply=$parts[1] -match '\s+--apply$';$file=$parts[1] -replace '\s+--apply$','';return Import-OcTeamPreset -Path $file.Trim().Trim([char]34) -Apply:$apply};throw 'Unknown preset action.' }
+        'preset' { $parts=$value -split '\s+',2;if($parts.Count -ne 2){throw 'Usage: /preset import|export <project-file.json>'};if($parts[0]-eq'export'){Assert-OcWritesAllowed -ReadOnly $ReadOnly | Out-Null;return Export-OcTeamPreset -Path $parts[1].Trim().Trim([char]34)};if($parts[0]-eq'import'){$apply=$parts[1] -match '\s+--apply$';$file=$parts[1] -replace '\s+--apply$','';return Import-OcTeamPreset -Path $file.Trim().Trim([char]34) -Apply:$apply};throw 'Unknown preset action.' }
         'compat' { return Get-OcCompatibilityReport -Path $value }
         'index' { return Build-OcDocumentIndex -Path $(if($value){$value}else{'.'}) }
         'finddoc' { return Search-OcDocumentIndex -Query $value }

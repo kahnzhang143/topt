@@ -37,7 +37,7 @@ function Get-OcHttpPrivateHeaderNames {
     $publicHeaders = @('accept', 'accept-language', 'accept-encoding', 'content-type', 'user-agent')
     $names = @()
     if ($null -eq $Headers) { return $names }
-    foreach ($key in $Headers.Keys) {
+    foreach ($key in (Get-OcDictionaryKeys -Dictionary $Headers)) {
         if ([string]::IsNullOrEmpty([string]$Headers[$key])) { continue }
         if (([string]$key).ToLowerInvariant() -notin $publicHeaders) { $names += [string]$key }
     }
@@ -112,7 +112,7 @@ function Invoke-OcHttp {
         $request.Content = [System.Net.Http.StringContent]::new($Body, [System.Text.Encoding]::UTF8, 'application/json')
     }
 
-    foreach ($key in $Headers.Keys) {
+    foreach ($key in (Get-OcDictionaryKeys -Dictionary $Headers)) {
         $value = $Headers[$key]
         if ($null -eq $value) { continue }
         $null = $request.Headers.TryAddWithoutValidation([string]$key, [string]$value)
@@ -410,18 +410,27 @@ function Read-OcSseStream {
 
 function Get-OcHttpRetryDelay {
     param($ErrorRecord, [int]$Attempt)
-
     try {
-        $retryAfter = $ErrorRecord.Exception.Data['RetryAfter']
-        if ($retryAfter) {
-            if ($retryAfter -match '^\d+$') { return [Math]::Min(15, [int]$retryAfter) }
-            $date = [datetime]::Parse($retryAfter)
-            $seconds = ($date.ToUniversalTime() - [datetime]::UtcNow).TotalSeconds
-            if ($seconds -gt 0) { return [Math]::Min(15, [int][Math]::Ceiling($seconds)) }
+        $retryAfter = ([string]$ErrorRecord.Exception.Data['RetryAfter']).Trim()
+        if ($retryAfter -match '^[0-9]+$') {
+            $digits = $retryAfter.TrimStart('0')
+            if (-not $digits) { return 0 }
+            if ($digits.Length -gt 2) { return 15 }
+            return [Math]::Min(15, [int]$digits)
         }
-    }
-    catch { }
-
+        if ($retryAfter) {
+            $date = [datetime]::MinValue
+            $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+            if ([datetime]::TryParse($retryAfter, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$date)) {
+                $seconds = ($date - [datetime]::UtcNow).TotalSeconds
+                # 15.0, not 15: PowerShell's overload resolution binds Min to its Int32 signature when
+                # the first argument is an int, and a far-future date overflows that cast - the throw
+                # then landed in this function's own catch and quietly returned the short backoff,
+                # which is the defect, not the fix. The double overload cannot overflow.
+                if ($seconds -gt 0) { return [int][Math]::Min(15.0, [Math]::Ceiling($seconds)) }
+            }
+        }
+    } catch { }
     return [Math]::Min(10, [int][Math]::Pow(2, $Attempt))
 }
 
@@ -516,7 +525,7 @@ function New-OcProviderError {
     $wrapped = New-Object System.Exception($message, $original)
     if ($data) {
         try {
-            foreach ($key in @($data.Keys)) {
+            foreach ($key in @((Get-OcDictionaryKeys -Dictionary $data))) {
                 try { $wrapped.Data[$key] = $data[$key] } catch { }
             }
         }

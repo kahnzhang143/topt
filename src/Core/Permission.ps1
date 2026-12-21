@@ -27,6 +27,22 @@ function Set-OcPermissionOptions {
     $script:PermissionOptions.NonInteractive = [bool]$Options.NonInteractive
 }
 
+function Set-OcPermissionAlways {
+    # The session's "always" grants live in this module's script scope, which is what
+    # Get-OcPermissionDecision reads. A parallel worker starts from the parent's snapshot so an
+    # already approved read is not re-asked (or refused) inside the worker, and the assignment has
+    # to go through a module function: the same statement written in a worker's own scope leaves
+    # the module's copy empty, which is why the worker's plan still answered 'ask'.
+    param($Always = $null)
+    if ($Always -is [System.Collections.IDictionary]) {
+        $script:PermissionAlways = ConvertTo-OcHashtable -InputObject $Always
+    }
+    else {
+        $script:PermissionAlways = @{}
+    }
+    return $script:PermissionAlways
+}
+
 function ConvertTo-OcPermissionDecision {
     # The single normalizer. Every decision that leaves the permission layer is one of deny, ask or
     # allow, so an unrecognised configured value cannot travel on as itself and be interpreted as a
@@ -82,7 +98,7 @@ function Resolve-OcRuleDecision {
     if ($Rules -is [System.Collections.IDictionary]) {
         $bestValue = $null
         $bestLength = -1
-        foreach ($pattern in $Rules.Keys) {
+        foreach ($pattern in (Get-OcDictionaryKeys -Dictionary $Rules)) {
             if ([string]::IsNullOrEmpty([string]$pattern)) { continue }
             if (Test-OcWildcard -Text $Resource -Pattern ([string]$pattern)) {
                 $value = $Rules[$pattern]
@@ -396,7 +412,8 @@ function Request-OcToolPermission {
     $displayAction = $Action
     if ($decidingCheck.Action -and $decidingCheck.Action -ne $Action) { $displayAction = [string]$decidingCheck.Action }
 
-    if (-not $ForceAsk) {
+    # ForceAsk only upgrades allow to a prompt; it can never upgrade an explicit deny.
+    if (-not $ForceAsk -or $decision -eq 'deny') {
         if ($decision -eq 'allow') {
             return @{ Allowed = $true; Resource = $Resource; EditedCommand = $null }
         }
@@ -426,6 +443,11 @@ function Request-OcToolPermission {
         $answer = & $script:PermissionHandler $request
         if ($null -eq $answer -or -not $answer.allowed) {
             return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null }
+        }
+        if ($answer.editedCommand) {
+            if ($ToolName -ne 'bash') { return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null } }
+            $editedPlan = Get-OcToolPermissionPlan -ToolName $ToolName -Arguments @{ command = [string]$answer.editedCommand }
+            if ([string]$editedPlan.decision -eq 'deny') { return @{ Allowed = $false; Resource = $displayResource; EditedCommand = $null } }
         }
         if ($answer.always) {
             if ($answer.editedCommand) {

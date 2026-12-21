@@ -178,7 +178,7 @@ function Get-OcDatabricksHeaders {
         'Accept'        = 'application/json'
     }
     if ($Provider -and $Provider.headers -is [System.Collections.IDictionary]) {
-        foreach ($name in $Provider.headers.Keys) { $headers[$name] = $Provider.headers[$name] }
+        foreach ($name in (Get-OcDictionaryKeys -Dictionary $Provider.headers)) { $headers[$name] = $Provider.headers[$name] }
     }
     return $headers
 }
@@ -332,7 +332,7 @@ function Get-OcOpenAiModels {
     $headers = @{}
     $key = Get-OcProviderApiKey -Provider $Provider
     if ($key) { $headers['Authorization'] = "Bearer $key" }
-    foreach ($name in @($Provider.headers).Keys) { $headers[$name] = $Provider.headers[$name] }
+    foreach ($name in (Get-OcDictionaryKeys -Dictionary $Provider.headers)) { $headers[$name] = $Provider.headers[$name] }
 
     $response = Invoke-OcRestJson -Method 'GET' -Url $url -Headers $headers -HeaderTimeout 30
     $items = @()

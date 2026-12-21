@@ -147,7 +147,7 @@ function Get-OcSkills {
         }
     }
 
-    $script:SkillsCache = @($skills.Values | Sort-Object name)
+    $script:SkillsCache = @((Get-OcDictionaryValues -Dictionary $skills) | Sort-Object name)
     return $script:SkillsCache
 }
 

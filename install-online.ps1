@@ -36,6 +36,25 @@ try {
 }
 catch { $previousVersion = '' }
 
+function Read-OcArchiveEntryBudget {
+    # Read and validate before unpacking. Declared ZIP lengths are not themselves a byte budget.
+    # The caller owns Stream and disposes it even when this check fails.
+    param($Stream, [long]$ExpectedBytes, [long]$RemainingBytes, [byte[]]$Buffer = $null)
+    if ($ExpectedBytes -lt 0 -or $RemainingBytes -lt 0 -or $ExpectedBytes -gt $RemainingBytes) { throw 'Archive entry exceeds the expanded byte budget.' }
+    if ($null -eq $Buffer -or $Buffer.Length -lt 1) { $Buffer = New-Object byte[] 81920 }
+    $actual = 0L
+    while ($true) {
+        $remaining = [Math]::Min($ExpectedBytes - $actual, $RemainingBytes - $actual)
+        $wanted = [int][Math]::Min($Buffer.Length, $remaining + 1)
+        $read = $Stream.Read($Buffer, 0, $wanted)
+        if ($read -le 0) { break }
+        $actual += $read
+        if ($actual -gt $ExpectedBytes -or $actual -gt $RemainingBytes) { throw 'Archive entry actual bytes exceed its declared length or the expanded byte budget.' }
+    }
+    if ($actual -ne $ExpectedBytes) { throw 'Archive entry actual bytes do not match its declared length.' }
+    return $actual
+}
+
 function Test-OcPackageArchiveBounds {
     # Bounds read from the archive's own metadata, before anything is extracted: a small archive with a
     # high compression ratio must not be able to fill the disk before its entry count and expanded size
@@ -51,6 +70,8 @@ function Test-OcPackageArchiveBounds {
     try {
         $entries = 0
         $expanded = 0L
+        $actualExpanded = 0L
+        $scanBuffer = New-Object byte[] 81920
         foreach ($entry in $zip.Entries) {
             $entries++
             if ($entries -gt $MaxEntries) { throw ('The archive has more than ' + $MaxEntries + ' entries.') }
@@ -58,8 +79,11 @@ function Test-OcPackageArchiveBounds {
             if ($expanded -gt $MaxExpandedBytes) {
                 throw ('The archive expands to more than ' + [int]($MaxExpandedBytes / 1MB) + ' MiB; refusing to unpack it.')
             }
+            $entryStream = $entry.Open()
+            try { $actualExpanded += Read-OcArchiveEntryBudget -Stream $entryStream -ExpectedBytes $entry.Length -RemainingBytes ($MaxExpandedBytes - $actualExpanded) -Buffer $scanBuffer }
+            finally { $entryStream.Dispose() }
         }
-        return @{ entries = $entries; expandedBytes = $expanded }
+        return @{ entries = $entries; expandedBytes = $expanded; actualExpandedBytes = $actualExpanded }
     }
     finally { $zip.Dispose() }
 }

@@ -87,9 +87,8 @@ Run-Test 'web: a binary response keeps every byte, including NUL and non-ASCII' 
 
 Run-Test 'web: only a JSON object is a request body' {
     # Each of these used to read as "no fields" (@{}), so a route acting on missing fields did
-    # something with a body it never understood. (A body of `{,}` is *not* in this list: the JSONC
-    # parser tolerates a lone trailing comma, so it yields an empty object - see the note below.)
-    foreach ($body in @('{', 'null', '123', 'true', '[{"keepUserTurns":0}]', '[]', '"text"', '{"a":}', '{"a":1 "b":2}', '{ ]', '{"a":1')) {
+    # A body of `{,}` is now rejected: a trailing comma must have a preceding value.
+    foreach ($body in @('{', '{,}', 'null', '123', 'true', '[{"keepUserTurns":0}]', '[]', '"text"', '{"a":}', '{"a":1 "b":2}', '{ ]', '{"a":1')) {
         $ctx = New-OcTestWebContext -Body $body
         try {
             $parsed = Read-OcWebJsonBody -Context $ctx

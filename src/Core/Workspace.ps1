@@ -214,7 +214,7 @@ function Switch-OcWorkspace {
             Reset-OcSkills
             Reset-OcCustomCommands
             Initialize-OcPlugins
-            if ($script:Config -and $script:Config.mcp -and $script:Config.mcp.Count -gt 0) { Initialize-OcMcpServers }
+            if ($script:Config -and $script:Config.mcp -and (Get-OcDictionaryCount -Dictionary $script:Config.mcp) -gt 0) { Initialize-OcMcpServers }
         }
         catch { }
         throw ("Could not switch to '$target': $failure The previous workspace is still active.")
@@ -240,7 +240,7 @@ function Switch-OcWorkspace {
         Initialize-OcTheme -Theme $script:Config.ui.theme -NoColor:(-not (Test-OcAnsiEnabled))
     }
 
-    if ($script:Config.mcp -and $script:Config.mcp.Count -gt 0) {
+    if ($script:Config.mcp -and (Get-OcDictionaryCount -Dictionary $script:Config.mcp) -gt 0) {
         Initialize-OcMcpServers
     }
 

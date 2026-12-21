@@ -109,7 +109,8 @@ function Find-OcSessionFile {
     param([string]$ProjectRoot, [string]$IdPrefix)
 
     $dir = Get-OcSessionRoot -ProjectRoot $ProjectRoot
-    $files = @(Get-ChildItem -LiteralPath $dir -Filter "$IdPrefix*.json" -File -ErrorAction SilentlyContinue)
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+        Where-Object { ([string]$_.BaseName).StartsWith([string]$IdPrefix, [StringComparison]::OrdinalIgnoreCase) })
     if ($files.Count -eq 0) {
         throw "Session '$IdPrefix' was not found for this project."
     }

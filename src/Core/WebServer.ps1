@@ -164,11 +164,11 @@ function Read-OcWebJsonBody {
     # {"remaining":0,"removed":"u1","ok":true} - it silently discarded the whole session history
     # because keepUserTurns defaulted to 0. Comments are stripped first so the documented JSONC form
     # still parses, and a body that is only comments counts as empty.
-    $clean = (Remove-OcJsonComments -Text $body).Trim()
-    if (-not $clean) { return @{} }
-    if ($clean[0] -ne '{') { return @{ __error = 'request body must be a JSON object' } }
     $parsed = $null
     try {
+        $clean = (Remove-OcJsonComments -Text $body).Trim()
+        if (-not $clean) { return @{ __error = 'invalid JSON request body' } }
+        if ($clean[0] -ne '{') { return @{ __error = 'request body must be a JSON object' } }
         $parsed = ConvertFrom-OcJsonc -Text $body
     }
     catch {
@@ -302,6 +302,23 @@ function Test-OcWebLocalRequest {
     if ($Context) { $request = $Context.Request }
     if ($null -eq $request) { return '' }
 
+    # Host/Origin are browser metadata, not the identity of the TCP peer. Enforce the
+    # advertised local-only boundary on every real HttpListener request. Legacy synthetic
+    # host-test objects without an endpoint retain their test seam; network requests cannot
+    # manufacture those objects. A supplied synthetic endpoint is checked as well.
+    $remote = $null
+    try { $remote = $request.RemoteEndPoint } catch {
+        if ($request -is [Net.HttpListenerRequest]) { return 'the client endpoint could not be verified' }
+    }
+    if ($request -is [Net.HttpListenerRequest] -and $null -eq $remote) { return 'the client endpoint could not be verified' }
+    if ($null -ne $remote) {
+        try {
+            $address = [Net.IPAddress]$remote.Address
+            if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+            if (-not [Net.IPAddress]::IsLoopback($address)) { return 'only loopback clients are allowed' }
+        } catch { return 'the client endpoint could not be verified' }
+    }
+
     $hosts = @(Get-OcWebAllowedHosts -State $State)
 
     $hostHeader = ''
@@ -371,7 +388,7 @@ function Publish-OcWebEvent {
 
     $clients = $State.Clients
     if ($null -eq $clients) { return }
-    foreach ($clientId in @($clients.Keys)) {
+    foreach ($clientId in @((Get-OcDictionaryKeys -Dictionary $clients))) {
         $queue = $null
         if ($clients.TryGetValue($clientId, [ref]$queue) -and $null -ne $queue) {
             # A slow client must not make the queue grow without bound: drop the event once
@@ -793,6 +810,7 @@ function Get-OcWebFileListing {
     if (-not (Test-OcPathWithin -Path $target -Root $root)) { throw 'That path is outside the workspace.' }
     if (-not (Test-Path -LiteralPath $target)) { throw 'Folder not found.' }
     if (-not (Test-Path -LiteralPath $target -PathType Container)) { throw 'That is not a folder.' }
+    if (-not (Test-OcFileWithinRoot -Path $target -Root $root)) { throw 'That folder resolves outside the workspace or its links could not be verified.' }
 
     $relative = (Get-OcRelativePath -BasePath $root -TargetPath $target) -replace '\\', '/'
     if ($relative -eq '.') { $relative = '' }
@@ -817,6 +835,7 @@ function Get-OcWebFileListing {
         foreach ($entry in $directory.EnumerateFileSystemInfos()) {
             $total++
             if ($total -gt 2000) { $truncated = $true; break }
+            if (-not (Test-OcFileWithinRoot -Path $entry.FullName -Root $root)) { continue }
             $childRelative = (Get-OcRelativePath -BasePath $root -TargetPath $entry.FullName) -replace '\\', '/'
             $isDir = $entry -is [System.IO.DirectoryInfo]
             $ext = ''
@@ -1400,8 +1419,8 @@ function Invoke-OcWebCancelTurn {
             return @{ ok = $false; statusCode = 409; turnId = $turnId; error = 'that turn is not running' }
         }
         $powerShell = $State.TurnPowerShell
-        $questionIds = @($State.Questions.Keys)
-        $permissionIds = @($State.Permissions.Keys)
+        $questionIds = @((Get-OcDictionaryKeys -Dictionary $State.Questions))
+        $permissionIds = @((Get-OcDictionaryKeys -Dictionary $State.Permissions))
         if ($State.Permission -and $State.Permission.id) { $permissionId = [string]$State.Permission.id }
     }
     finally {
@@ -1469,7 +1488,7 @@ function Clear-OcWebWaitingPermissions {
     $cleared = @{}
     $scope = @($Ids)
 
-    foreach ($key in @($State.Permissions.Keys)) {
+    foreach ($key in @((Get-OcDictionaryKeys -Dictionary $State.Permissions))) {
         if ($restricted -and ([string]$key -notin $scope)) { continue }
         $entry = $State.Permissions[$key]
         if ($null -eq $entry -or [string]$entry.status -eq 'answered') { continue }
@@ -1873,6 +1892,7 @@ function Invoke-OcWebRequest {
         try {
             $projectRoot = Get-OcProjectRoot
             foreach ($file in @(Get-OcProjectFiles -Root $projectRoot)) {
+                if (-not (Test-OcFileWithinRoot -Path $file.FullName -Root $projectRoot)) { continue }
                 $relative = (ConvertTo-OcRelativePath -Path $file.FullName) -replace '\\', '/'
                 if ($needle -and -not ($relative.ToLowerInvariant().Contains($needle))) { continue }
                 $items += @{ path = $relative; size = [long]$file.Length }
@@ -1900,6 +1920,7 @@ function Invoke-OcWebRequest {
             if (-not (Test-OcPathWithin -Path $full -Root $root)) { throw 'That path is outside the workspace.' }
             if (-not (Test-Path -LiteralPath $full)) { throw 'File not found.' }
             if (Test-Path -LiteralPath $full -PathType Container) { throw 'That is a folder, not a file.' }
+            if (-not (Test-OcFileWithinRoot -Path $full -Root $root)) { throw 'That file resolves outside the workspace or its links could not be verified.' }
             if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
                 throw 'Opening files with the desktop default is supported on Windows only.'
             }
@@ -2027,6 +2048,10 @@ function Invoke-OcWebRequest {
         }
 
         $entry = $State.Permissions[$id]
+        if ($body.command -and [string]$entry.request.tool -ne 'bash') {
+            Send-OcWebJson -Context $Context -StatusCode 400 -Object @{ error = 'Only the builtin bash tool supports command editing.' }
+            return
+        }
         # Write the decision before flipping the status, so the waiting turn never
         # reads a half filled entry.
         $decision = @{
@@ -2252,7 +2277,7 @@ function Invoke-OcWebRequest {
         }
 
         $agents = @()
-        if ($config.agents) { $agents = @($config.agents.Keys | Sort-Object) }
+        if ($config.agents) { $agents = @((Get-OcDictionaryKeys -Dictionary $config.agents) | Sort-Object) }
 
         $currentModel = $null
         try { $currentModel = (Get-OcCurrentModel -AgentName $State.AgentName).display } catch { }
@@ -2292,7 +2317,7 @@ function Invoke-OcWebRequest {
         # A provider that cannot be reached is logged and skipped; the others still answer.
         $config = Get-OcConfig
         $partialIds = @()
-        foreach ($id in @($config.providers.Keys)) {
+        foreach ($id in @((Get-OcDictionaryKeys -Dictionary $config.providers))) {
             $provider = $config.providers[$id]
             if (-not (Test-OcProviderAvailable -Provider $provider)) { continue }
             try {
@@ -2423,10 +2448,10 @@ function Invoke-OcWebRequest {
         # Accept either {"values": {...}} or a flat {"maxSteps": 10, ...} body.
         $incoming = @{}
         if ($body.values -is [System.Collections.IDictionary]) {
-            foreach ($key in $body.values.Keys) { $incoming[[string]$key] = $body.values[$key] }
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $body.values)) { $incoming[[string]$key] = $body.values[$key] }
         }
         else {
-            foreach ($key in $body.Keys) { $incoming[[string]$key] = $body[$key] }
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $body)) { $incoming[[string]$key] = $body[$key] }
         }
 
         $applied = @{}
@@ -2435,7 +2460,7 @@ function Invoke-OcWebRequest {
         foreach ($entry in @(Get-OcTunableOptionSchema)) {
             if ($entry.type -eq 'secret') { $secretKeys[$entry.key] = $true }
         }
-        foreach ($key in $incoming.Keys) {
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $incoming)) {
             $name = [string]$key
             # An empty secret field means "leave it unchanged", not "clear it".
             if ($secretKeys.ContainsKey($name) -and [string]::IsNullOrWhiteSpace([string]$incoming[$key])) { continue }
@@ -2470,7 +2495,7 @@ function Invoke-OcWebRequest {
             foreach ($scopeName in @('project', 'global')) {
                 foreach ($memory in @(Read-OcMemoryStore -Scope $scopeName)) {
                     $copy = @{}
-                    foreach ($key in $memory.Keys) { $copy[$key] = $memory[$key] }
+                    foreach ($key in (Get-OcDictionaryKeys -Dictionary $memory)) { $copy[$key] = $memory[$key] }
                     $copy.scope = $scopeName
                     $items += $copy
                 }

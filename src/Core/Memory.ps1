@@ -158,7 +158,7 @@ function Search-OcMemory {
     foreach ($scopeName in $scopes) {
         foreach ($item in @(Read-OcMemoryStore -Scope $scopeName)) {
             $copy = @{}
-            foreach ($key in $item.Keys) { $copy[$key] = $item[$key] }
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $item)) { $copy[$key] = $item[$key] }
             $copy.scope = $scopeName
             $copy.Score = Get-OcMemoryScore -Item $copy -Query $Query
             if (-not [string]::IsNullOrWhiteSpace($Query) -and $copy.Score -le 0) { continue }

@@ -550,3 +550,51 @@ README 只保留简短指向；这里按轮次保存历次代码审查、复审�
 因此修复是**双管齐下**（`5989f60`）：实现改为按 8 KB 分块的编译正则（.NET 内运算），断言改为**三个新进程的差分**（小文件基线 / 本文件 / 持有一行），并要求"增量 < 一行代价的一半"。此后 85、86、87 两引擎均绿。
 
 本轮补上余量可观测性：**成功时也在余量不足 3× 时打印实测数字**。此前四次红运行只能靠失败信息本身拿数字，而成功运行什么都不打印——这正是它被反复重设计却始终看不到趋势的原因（本机当前余量：`pwsh` 8.6-15.6×，5.1 增量低于峰值分辨率）。
+
+## 第二十四轮迭代（2026-12-21）
+
+来源：`topt_23d6d1491dfe_review.html`（针对 `23d6d14` 的**扩大范围**复审，19 项问题 + 2 项防御性加固，附 `audit/review.patch` 与两个新测试文件）。交付仍是 **LF 包**（本仓库 CRLF），按内容规范化后差异正好是它声称的 28 个修改文件 + 2 个新增文件（其余 71 个逐字节相同），因此只按内容采纳。
+
+**采纳的 19 项（本机逐条复现后再改）**
+
+| ID | 缺陷 | 我的复现证据（修复前） |
+|---|---|---|
+| S01 | 文件列表/搜索/桌面打开只查字面路径 | 根目录列表**包含**指向项目外的 junction 条目（`Test-OcFileWithinRoot` 判 False）；`Test-OcPathWithin` 本身已解析链接，故"目录级"场景修复前就已拒绝——真实缺口在**条目/搜索结果级**（只泄名称与大小，不含内容） |
+| S02 | 只读并行预检与工作线程的实际权限脱节 | 见下文"交付修复自身的两个缺陷"：worker 用 `-SkipPermission`，且父会话授权**到不了**模块作用域 |
+| S03 | 标准/自定义头的凭据不在脱敏范围 | `Cookie:`、`Set-Cookie:`、`Ocp-Apim-Subscription-Key:`、`Proxy-Authorization:`、`Mcp-Session-Id:` 全部原样留存；结构化 `{"headers":{"X-Custom…"}}` 内的未知值也留存（`x-api-key`/`X-Auth-Token` 原本已覆盖） |
+| S04 | ForceAsk 可越过显式 deny | `ReadOnly` 下 `Get-OcPermissionDecision bash` = **deny**，而 `Request-OcToolPermission -ForceAsk` 返回 **Allowed=True** |
+| S05 | 手动 `!command` 绕过 ReadOnly 与 deny | 修复前 REPL 直接调 `Invoke-OcPowerShellCommand`，没有任何 ReadOnly/deny 检查（代码级 + 其新增测试覆盖） |
+| B01 | JSON 错误依赖调用者的 ErrorActionPreference | `ConvertFrom-Json` 在两引擎、`Continue`/`SilentlyContinue` 下**仍是终止性错误**，未复现出"非终止错误漏过 catch"；按显式硬化采纳（`-ErrorAction Stop`），并同步两个 SSE 解析点与三个搜索后端 |
+| B02 | 畸形逗号/未闭合注释被"修"成另一个文档 | `{,}` → **`{}`**（畸形文档被当成空对象）；`{"a":1} /* unterminated` → 静默解析为 `{"a":1}`；合法尾逗号 `{"a":1,}` 仍须接受 |
+| B03 | 空/仅注释 JSON 验证被判 pass | `empty.json=pass`、`comments.json=pass`（`bad.json=fail`，`null.json` 合法保留） ✓ |
+| B04 | 配置净化器在类型检查前调 ContainsKey | `-Mapped $null` → "不能对 Null 调用方法"；`OrderedDictionary` → "不包含名为 ContainsKey 的方法" ✓ |
+| B05 | 重复/空调用 ID 导致并行结果错配 | 采纳（唯一非空校验 + 退回串行） |
+| B06 | 补全把 `[`/`*` 当通配符 | `@[` **抛** "指定的通配符模式无效: [*" ✓ |
+| B07 | 会话前缀被当 glob | 前缀 `abc?`（字面应无匹配）解析到 **abc1.json**；前缀 `*` 报"matches multiple sessions: abc1, zzz1" ✓ |
+| B08 | Retry-After 解析/截断顺序 | 巨额数字 `99999999999` 与远期日期都退回**短退避 1**（应为 15）✓；修复后另有残留，见下 |
+| B09 | 无摘要的搜索结果偷下一条的摘要 | 夹具第一条标题 "First has no snippet" 却拿到 `SECOND_RESULT_SNIPPET` ✓ 两引擎一致 |
+| B11 | preset 导出路径未去外围引号 | 命令路径未稳定复现（直调函数本身就容错引号）；采纳其一行的 `.Trim().Trim([char]34)` 与导入分支对齐 |
+| B12 | 无命令映射的编辑批准 | 三层一起收紧（API/审批/工具核心只允许 builtin bash；deny 的编辑在记授权前拒绝） |
+| B13 | 并行实例在启动成功前不受 finally 管理 | 采纳（创建后立即登记 job，再 AddScript/BeginInvoke） |
+| B14 | `Keys`/`Values`/`Count` 数据键遮蔽集合属性 | `ConvertTo-OcHashtable` 遇到 `Keys` 数据键时**丢字段**（`{"other":1}` 消失，反而把数据当键）；`Format-OcToolArgs` 用数据当键名 ✓ |
+| H01 | ZIP 只信声明长度 | 采纳：解包前按**实际读取字节**校验（两处安装路径 + 独立安装器各自的读取器） |
+| H02 | 真实 TCP 对端须为 loopback | 采纳（IPv4-mapped IPv6 归一化；合成测试对象保留测试缝） |
+
+**交付修复自身的两个缺陷（我的原生运行才发现，其作者环境无 PowerShell/Node）**
+
+1. **Retry-After 的 `Math.Min` 重载溢出**：交付写法 `[Math]::Min(15, [Math]::Ceiling($seconds))` 在 PowerShell 里会把 `Min` 绑到 **Int32 重载**，远期日期的 `3155673600` 转 int 溢出抛异常 → 被函数自身的 `catch` 吞掉 → 仍然退回短退避。**这正是它想修的缺陷**，而它自己的新测试就断言 15。改为 `[Math]::Min(15.0, …)`（double 重载不可能溢出）。
+2. **worker 的父会话授权写错了作用域**：`$script:PermissionAlways = …` 写在 worker 的**调用方作用域**，而 worker 的工具内部走**模块作用域**（worker 先 `Import-Module`），模块的那份仍是空的。本机作用域探针：同样授权下"调用方作用域赋值"后 plan 仍为 **ask**，"模块作用域赋值"后才变 **allow**。新增 `Set-OcPermissionAlways`（模块作用域 setter）供 worker 调用。
+
+**交付的两个新测试文件在真套件里根本跑不起来（同样因其环境无 PowerShell）**
+
+- 24 条 PS 用例里 **23 处**用 `& (Get-Module OpenCodePS) { … }` 进入模块作用域，但套件是 **dot-source 架构**：主 runspace 从未导入该模块（唯一的 `Import-Module` 在某个测试的**子 runspace** 里），所以这些用例在断言前就崩（"& 后面的表达式生成了无效对象"）。改为在当前（即模块状态所在的）脚本作用域执行，并在文件头注明原因。
+- 1 条用例把局部变量命名为 `$home`——PowerShell 变量名**不区分大小写**，这就是只读自动变量 `$HOME`，赋值直接失败。改为 `$homeDir`。
+
+**这轮改动打破的两条既有测试（已一并修好）**
+
+- `security: a parallel batch authorizes the same resources as a serial call`：父进程预检要求**每个调用都是 allow** 才走并行，而 worker 用自己的（新加载）配置复核时看不到父进程**内存中**的策略改动（本例 `permissions.sensitive`），把本应允许的读取判成拒绝。改为 worker **只在 fresh deny 时拒绝**（父进程的预检就是授权决策），并按上面第 2 点把父会话授权真正送进模块作用域；`Invoke-OcTool` 仍走 `-SkipPermission`，所以"新 deny 优先"的防护保留（其新增用例正是断言 deny 被拒 + 数据不外泄，仍然通过）。
+- `log: secrets are redacted by structure, quoted values included`：交付新增的"整行头脱敏"把 `authorization: Bearer <secret>` 里的 **scheme 词**也吃了（既有测试与 `docs/security.md` 都要求 `Bearer [redacted]`）。拆成两条规则：`authorization`/`proxy-authorization` 保留 scheme 词，其余凭据头整值遮盖。
+
+**验证**：PS 7 **338/0**、PS 5.1 **338/0**、前端 **80/0**（新增 5 条真跑 `app.js` 刷新函数的用例）；24 条新 PS 用例全部原生执行。作者自述"24 项确定性源码检查通过"不能替代原生运行——本轮就是在原生运行里发现上述 4 个问题（2 实现 + 2 测试）。
+
+**保留的范围限制（如实记录）**：脱敏仍是按名称/结构的扫描（自由文本任意秘密、非凭据键下的不透明字符串不在覆盖内，可能过度遮盖）；`headers` 映射中的未知值按私有处理；文件边界不承诺关闭所有 TOCTOU/硬链接；ZIP 加固是"解包前读实际字节"，未证实存在 ZIP bomb，也不含硬 IO 超时；loopback 检查不替代反向代理自身的鉴权；`Exception.Data` 仍是真实值。

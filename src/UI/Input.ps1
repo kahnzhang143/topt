@@ -503,7 +503,7 @@ function Get-OcTabCompletion {
 
     if ($before -match '^\s*/model\s+(?<value>\S*)$') {
         $prefix = $Matches['value']
-        return @(Get-OcAvailableModels | Where-Object { $_.display -like "$prefix*" } | Select-Object -First 100 | ForEach-Object {
+        return @(Get-OcAvailableModels | Where-Object { ([string]$_.display).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 100 | ForEach-Object {
                 New-OcCompletionResult -Text ($_.display + ' ') -Display $_.display -Type 'ParameterValue' -ToolTip $_.name
             })
     }
@@ -511,7 +511,7 @@ function Get-OcTabCompletion {
     if ($before -match '^\s*/connect\s+(?<value>\S*)$') {
         $prefix = $Matches['value']
         $config = Get-OcConfig
-        return @($config.providers.Keys | Where-Object { $_ -like "$prefix*" } | ForEach-Object {
+        return @((Get-OcDictionaryKeys -Dictionary $config.providers) | Where-Object { ([string]$_).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
                 New-OcCompletionResult -Text ($_ + ' ') -Display $_ -Type 'ParameterValue'
             })
     }
@@ -519,7 +519,7 @@ function Get-OcTabCompletion {
     if ($before -match '^\s*/agent\s+(?<value>\S*)$') {
         $prefix = $Matches['value']
         $config = Get-OcConfig
-        return @($config.agents.Keys | Where-Object { $_ -like "$prefix*" } | ForEach-Object {
+        return @((Get-OcDictionaryKeys -Dictionary $config.agents) | Where-Object { ([string]$_).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
                 New-OcCompletionResult -Text ($_ + ' ') -Display $_ -Type 'ParameterValue'
             })
     }
@@ -527,7 +527,7 @@ function Get-OcTabCompletion {
     if ($before -match '^\s*/skill\s+(?<value>\S*)$') {
         $prefix = $Matches['value']
         try {
-            return @(Get-OcSkills | Where-Object { $_.name -like "$prefix*" } | ForEach-Object {
+            return @(Get-OcSkills | Where-Object { ([string]$_.name).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
                     New-OcCompletionResult -Text ($_.name + ' ') -Display $_.name -Type 'ParameterValue' -ToolTip $_.description
                 })
         }
@@ -539,13 +539,13 @@ function Get-OcTabCompletion {
 
     if ($before -match '^\s*/theme\s+(?<value>\S*)$') {
         $prefix = $Matches['value']
-        return @(@('dark', 'light') | Where-Object { $_ -like "$prefix*" } | ForEach-Object {
+        return @(@('dark', 'light') | Where-Object { ([string]$_).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
                 New-OcCompletionResult -Text ($_ + ' ') -Display $_ -Type 'ParameterValue'
             })
     }
 
     if ($token.StartsWith('/') -and $before.Trim() -eq $token) {
-        return @(Get-OcSlashCommandList | Where-Object { $_.name -like "$token*" } | ForEach-Object {
+        return @(Get-OcSlashCommandList | Where-Object { ([string]$_.name).StartsWith($token, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
                 New-OcCompletionResult -Text ($_.name + ' ') -Display $_.name -Type 'Command' -ToolTip $_.description
             })
     }
@@ -571,7 +571,7 @@ function Get-OcTabCompletion {
         if (-not (Test-Path -LiteralPath $searchDir)) { return @() }
 
         $results = @()
-        foreach ($entry in @(Get-ChildItem -LiteralPath $searchDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$leaf*" } | Select-Object -First 100)) {
+        foreach ($entry in @(Get-ChildItem -LiteralPath $searchDir -Force -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Name).StartsWith($leaf, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 100)) {
             $relative = (Get-OcRelativePath -BasePath $root -TargetPath $entry.FullName).Replace('\', '/')
             $suffix = ''
             if ($entry.PSIsContainer) { $suffix = '/' }

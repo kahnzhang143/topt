@@ -102,12 +102,12 @@ function Get-OcDoctorReport {
         if ($config) {
             if ($config.ui.language) { $report.language = Get-OcLanguage }
             $readyProviders = 0
-            foreach ($id in @($config.providers.Keys)) {
+            foreach ($id in @((Get-OcDictionaryKeys -Dictionary $config.providers))) {
                 $provider = $config.providers[$id]
                 $key = Get-OcProviderApiKey -Provider $provider
                 if ($key) { [void]$secrets.Add([string]$key) }
                 if ($key) { $readyProviders++ }
-                elseif ($provider.models.Count -gt 0 -and (Test-OcProviderAvailable -Provider $provider)) { $readyProviders++ }
+                elseif ((Get-OcDictionaryCount -Dictionary $provider.models) -gt 0 -and (Test-OcProviderAvailable -Provider $provider)) { $readyProviders++ }
             }
             & $add 'credentials' $(if ($readyProviders -gt 0) { 'ok' } else { 'warning' }) $(if ($readyProviders -gt 0) { 'At least one provider has credentials or an explicitly configured local/CLI auth mode.' } else { 'No usable credentials detected. Run /connect; key values are never printed.' })
             $reference = [string]$config.model

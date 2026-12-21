@@ -114,7 +114,7 @@ function Write-OcJsonEvent {
         at   = Get-OcNowIso
     }
     if ($Data -is [System.Collections.IDictionary]) {
-        foreach ($key in $Data.Keys) { $payload[$key] = $Data[$key] }
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $Data)) { $payload[$key] = $Data[$key] }
     }
     elseif ($null -ne $Data) {
         $payload.data = $Data
@@ -183,7 +183,7 @@ function Start-OpenCode {
 
     $exitCode = 1
     try {
-        if ($script:Config.mcp -and $script:Config.mcp.Count -gt 0) {
+        if ($script:Config.mcp -and (Get-OcDictionaryCount -Dictionary $script:Config.mcp) -gt 0) {
             Initialize-OcMcpServers
         }
 
@@ -262,6 +262,17 @@ function Invoke-OcRun {
     }
 }
 
+function Invoke-OcManualShellCommand {
+    # A user typed !command is direct consent, not a model request, so ask is not prompted again.
+    # It is still bound by the explicit ReadOnly flag and deny rules, just like /commit and /undo.
+    param([string]$Command)
+    Assert-OcWritesAllowed -Action 'run a manual shell command' -ReadOnly ([bool]$script:PermissionOptions.ReadOnly) | Out-Null
+    if ((Get-OcPermissionDecision -Action bash -Resource $Command) -eq 'deny') { throw 'Manual shell command is denied by policy.' }
+    $timeoutMs = Get-OcOptionLimit -Key bashTimeout -Default 120000
+    if ($timeoutMs -le 0) { $timeoutMs = 120000 }
+    return Invoke-OcPowerShellCommand -Command $Command -Cwd (Get-OcProjectRoot) -TimeoutMs $timeoutMs
+}
+
 function Invoke-OcRepl {
     $modelDisplay = ''
     try { $modelDisplay = (Get-OcCurrentModel -AgentName $script:CurrentAgent).display } catch { }
@@ -283,9 +294,7 @@ function Invoke-OcRepl {
                 $command = $line.Substring(1).Trim()
                 if ($command) {
                     Write-OcInfo (Get-OcText 'Running: {0}' $command)
-                    $timeoutMs = Get-OcOptionLimit -Key 'bashTimeout' -Default 120000
-                    if ($timeoutMs -le 0) { $timeoutMs = 120000 }
-                    $output = Invoke-OcPowerShellCommand -Command $command -Cwd (Get-OcProjectRoot) -TimeoutMs $timeoutMs
+                    $output = Invoke-OcManualShellCommand -Command $command
                     Write-OcColorLine -Text $output -Color 'assistant'
                 }
                 continue
@@ -907,7 +916,7 @@ function Invoke-OcCompaction {
         $content = [string]$message.content
         if ($content.Length -gt 2000) {
             $copy = @{}
-            foreach ($key in $message.Keys) { $copy[$key] = $message[$key] }
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $message)) { $copy[$key] = $message[$key] }
             $copy.content = $content.Substring(0, 2000) + "`n[earlier tool output compacted]"
             $working[$target] = $copy
         }
@@ -1070,6 +1079,12 @@ function Get-OcParallelToolResults {
     # text so existing callers are unchanged.
     $script:OcParallelToolStatus = @{}
     if ($Calls.Count -lt 2 -or $Calls.Count -gt 4) { return $results }
+    $seenCallIds = @{}
+    foreach ($call in $Calls) {
+        $callId = [string]$call.id
+        if ([string]::IsNullOrWhiteSpace($callId) -or $seenCallIds.ContainsKey($callId)) { return $results }
+        $seenCallIds[$callId] = $true
+    }
 
     # Plugin hooks are script blocks and cannot cross runspace boundaries safely.
     if (@(Get-OcPluginList).Count -gt 0) { return $results }
@@ -1119,11 +1134,20 @@ function Get-OcParallelToolResults {
         $nonInteractive = [bool]$parentOptions.NonInteractive
     }
     $configPath = Get-OcConfigSourcePath
+    # A valid parent-session grant is part of its policy state; carry a snapshot rather than
+    # silently turn an already approved read into a background prompt/refusal. Fresh denies win.
+    $parentAlways = @{}
+    if ($script:PermissionAlways -is [Collections.IDictionary]) {
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $script:PermissionAlways)) { $parentAlways[[string]$key] = $script:PermissionAlways[$key] }
+    }
     try {
         foreach ($item in $items) {
             $powerShell = [powershell]::Create()
+            # Register ownership before AddScript/AddArgument/BeginInvoke can fail.
+            $job = @{ powerShell = $powerShell; handle = $null; item = $item }
+            $jobs += $job
             [void]$powerShell.AddScript({
-                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive, $ConfigPath, $ProductBudget)
+                    param($ModuleRoot, $ProjectRoot, $AgentName, $ToolName, $ToolArguments, $ReadOnly, $Yes, $NonInteractive, $ConfigPath, $ProductBudget, $PermissionAlways)
                     Import-Module (Join-Path $ModuleRoot 'OpenCodePS.psm1') -Force -WarningAction SilentlyContinue
                     # The parent's -Config file is carried over: re-discovering the
                     # configuration would drop a gateway or policy file that is not in
@@ -1132,19 +1156,35 @@ function Get-OcParallelToolResults {
                     [void](Set-OcConfigSource -Path $ConfigPath)
                     # Keep the parent's real permission state: forcing Yes/ReadOnly=$false
                     # here used to turn an unattended batch into an unfiltered one.
-                    Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $NonInteractive }
+                    # A read-only batch may never ask for console input mid-worker.
+                    Set-OcPermissionOptions -Options @{ Yes = $Yes; ReadOnly = $ReadOnly; NonInteractive = $true }
+                    # Through the module function: the parent's grants live in this module's script
+                    # scope, so assigning $script:PermissionAlways from this runspace would leave the
+                    # module's copy empty and the worker's plan would still answer 'ask'.
+                    Set-OcPermissionAlways -Always $PermissionAlways | Out-Null
                     $script:CurrentAgent = $AgentName
                     Initialize-OcHostTools
                     Set-OcProductBudgetLedger -Ledger $ProductBudget
                     # Return the tool text *and* the reported status. A budget refusal or a
                     # deny is a real failure; returning only the text let the parent guess
                     # from the message and record a refused call as ok.
+                    #
+                    # The parent authorized every call before it spawned this worker, and that
+                    # authorization is the decision: its policy can be more permissive than what
+                    # this runspace can reconstruct (a rule applied in memory, or a session grant).
+                    # So only a *fresh deny* stops the call - a policy that turned stricter after
+                    # the pre-check still wins, while a fresh 'ask' does not re-refuse a call the
+                    # parent already allowed (this session cannot ask anyone anyway).
+                    $workerPlan = Get-OcToolPermissionPlan -ToolName $ToolName -Arguments $ToolArguments
+                    if ([string]$workerPlan.decision -eq 'deny') {
+                        return @{ text = 'Policy denied this call after the parallel batch was authorized.'; ok = $false; errorCode = 'PERMISSION_DENIED' }
+                    }
                     $text = [string](Invoke-OcTool -Name $ToolName -Arguments $ToolArguments -SkipPermission)
                     $status = Get-OcLastToolStatus
                     return @{ text = $text; ok = [bool]$status.ok; errorCode = [string]$status.errorCode }
-                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath).AddArgument((Get-OcProductBudgetLedger))
+                }).AddArgument($moduleRoot).AddArgument($projectRoot).AddArgument($AgentName).AddArgument($item.name).AddArgument($item.arguments).AddArgument($readOnly).AddArgument($autoYes).AddArgument($nonInteractive).AddArgument($configPath).AddArgument((Get-OcProductBudgetLedger)).AddArgument($parentAlways)
             $handle = $powerShell.BeginInvoke()
-            $jobs += @{ powerShell = $powerShell; handle = $handle; item = $item }
+            $job.handle = $handle
         }
 
         foreach ($job in $jobs) {

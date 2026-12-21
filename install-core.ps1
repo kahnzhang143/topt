@@ -7,6 +7,12 @@
 
 $script:InstallMarkerName = '.topt-install.json'
 
+function Get-InstallDictionaryKeys {
+    param([Collections.IDictionary]$Dictionary)
+    if ($null -eq $Dictionary) { return @() }
+    return [Collections.IDictionary].GetProperty('Keys').GetValue($Dictionary, $null)
+}
+
 function Get-OcFileSha256 {
     # SHA256 as hex, without the Get-FileHash cmdlet: a Windows PowerShell child started
     # with Start-Process from a PowerShell 7 parent inherits the PS 7 module path, so the
@@ -158,7 +164,7 @@ function Get-InstallBackupKeepReason {
     if (-not $manifestComplete) { return 'the previous install recorded an incomplete file manifest, so it cannot be proven to be only the distribution' }
 
     # A recorded entry that is not a hash is not proof either.
-    foreach ($key in @($expected.Keys)) {
+    foreach ($key in @((Get-InstallDictionaryKeys -Dictionary $expected))) {
         if ([string]$expected[$key] -in @('unreadable', 'reparse-point')) {
             return ('the recorded manifest is incomplete (' + $key + '), so the backup cannot be proven to be only the distribution')
         }
@@ -178,7 +184,7 @@ function Get-InstallBackupKeepReason {
     $actual = $scan.files
 
     $changed = New-Object System.Collections.Generic.List[string]
-    foreach ($key in @($actual.Keys | Sort-Object)) {
+    foreach ($key in @((Get-InstallDictionaryKeys -Dictionary $actual) | Sort-Object)) {
         if ($legacyManifest -and [string]$actual[$key] -eq 'directory') { continue }
         if (-not $expected.ContainsKey($key)) {
             if ($changed.Count -lt 3) { [void]$changed.Add($key) }
@@ -191,7 +197,7 @@ function Get-InstallBackupKeepReason {
         }
     }
     # A file the manifest lists but the backup no longer has is a difference too.
-    foreach ($key in @($expected.Keys | Sort-Object)) {
+    foreach ($key in @((Get-InstallDictionaryKeys -Dictionary $expected) | Sort-Object)) {
         if (-not $actual.ContainsKey($key)) {
             if ($changed.Count -lt 3) { [void]$changed.Add($key + ' (missing)') }
             elseif ($changed.Count -eq 3) { [void]$changed.Add('...') }

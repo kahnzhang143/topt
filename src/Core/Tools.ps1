@@ -55,7 +55,7 @@ function Get-OcTool {
 
 function Get-OcToolNames {
     if (-not $script:ToolsInitialized) { Initialize-OcTools }
-    return @($script:Tools.Keys | Sort-Object)
+    return @((Get-OcDictionaryKeys -Dictionary $script:Tools) | Sort-Object)
 }
 
 function Get-OcAgentToolPolicy {
@@ -92,7 +92,7 @@ function Get-OcToolDefinitions {
 
     $policy = Get-OcAgentToolPolicy
     $definitions = @()
-    foreach ($name in ($script:Tools.Keys | Sort-Object)) {
+    foreach ($name in ((Get-OcDictionaryKeys -Dictionary $script:Tools) | Sort-Object)) {
         $tool = $script:Tools[$name]
         if ($tool.hidden) { continue }
         if ($policy.Restricted -and $name -notin $policy.Tools) { continue }
@@ -321,7 +321,7 @@ function Get-OcLogRedactionSecrets {
     try {
         $config = Get-OcConfig
         if ($config) {
-            foreach ($id in @($config.providers.Keys)) {
+            foreach ($id in @((Get-OcDictionaryKeys -Dictionary $config.providers))) {
                 $key = Get-OcProviderApiKey -Provider $config.providers[$id]
                 if ($key) { [void]$list.Add([string]$key) }
             }
@@ -445,6 +445,10 @@ function Invoke-OcToolCore {
             return "Permission denied by user for tool '$Name'."
         }
         if ($permission.EditedCommand) {
+            if ($Name -ne 'bash') {
+                [void](Set-OcLastToolStatus -ErrorCode 'ARGUMENT_ERROR' -Ok $false)
+                return 'Only the builtin bash tool supports command editing.'
+            }
             # The user rewrote the command. Approving the original is not approving the edit, so
             # the final command is evaluated again: an explicit deny covering it must still win,
             # exactly as if it had been requested directly. The user's confirmation is only
@@ -586,7 +590,7 @@ function Initialize-OcHostTools {
 
     $config = $null
     try { $config = Get-OcConfig } catch { $config = $null }
-    if ($null -eq $config -or $null -eq $config.mcp -or @($config.mcp.Keys).Count -eq 0) { return }
+    if ($null -eq $config -or $null -eq $config.mcp -or @((Get-OcDictionaryKeys -Dictionary $config.mcp)).Count -eq 0) { return }
 
     try { Initialize-OcMcpServers -Quiet }
     catch {
@@ -1747,7 +1751,8 @@ function ConvertFrom-OcDuckDuckGoHtml {
 
     # Each result has a result__a link, usually followed by a result__snippet block.
     $matches = [regex]::Matches($Html, '(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="(?<url>[^"]+)"[^>]*>(?<title>.*?)</a>')
-    foreach ($match in $matches) {
+    for ($matchIndex = 0; $matchIndex -lt $matches.Count; $matchIndex++) {
+        $match = $matches[$matchIndex]
         if ($results.Count -ge $Count) { break }
         $title = Convert-OcHtmlToText -Html $match.Groups['title'].Value
         $url = ConvertFrom-OcDuckDuckGoUrl -Url $match.Groups['url'].Value
@@ -1756,7 +1761,9 @@ function ConvertFrom-OcDuckDuckGoHtml {
         $snippet = ''
         $tailStart = $match.Index + $match.Length
         if ($tailStart -lt $Html.Length) {
-            $tail = $Html.Substring($tailStart)
+            $tailEnd = $Html.Length
+            if ($matchIndex + 1 -lt $matches.Count) { $tailEnd = $matches[$matchIndex + 1].Index }
+            $tail = $Html.Substring($tailStart, [Math]::Max(0, $tailEnd - $tailStart))
             $snippetMatch = [regex]::Match($tail, '(?is)<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(?<text>.*?)</(?:a|div)>')
             if ($snippetMatch.Success) {
                 $snippet = Convert-OcHtmlToText -Html $snippetMatch.Groups['text'].Value
@@ -1787,7 +1794,7 @@ function Invoke-OcBraveSearch {
     $encoded = [System.Uri]::EscapeDataString($Query)
     $headers = @{ 'Accept' = 'application/json'; 'X-Subscription-Token' = $key }
     $text = Invoke-OcSearchRequest -Url "https://api.search.brave.com/res/v1/web/search?q=$encoded&count=$Count" -Headers $headers
-    $json = ConvertFrom-Json -InputObject $text
+    $json = ConvertFrom-Json -InputObject $text -ErrorAction Stop
     $results = @()
     foreach ($item in @($json.web.results)) {
         if ($null -eq $item) { continue }
@@ -1804,7 +1811,7 @@ function Invoke-OcBingSearch {
     $encoded = [System.Uri]::EscapeDataString($Query)
     $headers = @{ 'Accept' = 'application/json'; 'Ocp-Apim-Subscription-Key' = $key }
     $text = Invoke-OcSearchRequest -Url "https://api.bing.microsoft.com/v7.0/search?q=$encoded&count=$Count" -Headers $headers
-    $json = ConvertFrom-Json -InputObject $text
+    $json = ConvertFrom-Json -InputObject $text -ErrorAction Stop
     $results = @()
     foreach ($item in @($json.webPages.value)) {
         if ($null -eq $item) { continue }
@@ -1823,7 +1830,7 @@ function Invoke-OcSearxngSearch {
     $encoded = [System.Uri]::EscapeDataString($Query)
     $headers = @{ 'Accept' = 'application/json' }
     $text = Invoke-OcSearchRequest -Url "$base/search?q=$encoded&format=json" -Headers $headers
-    $json = ConvertFrom-Json -InputObject $text
+    $json = ConvertFrom-Json -InputObject $text -ErrorAction Stop
     $results = @()
     foreach ($item in @($json.results)) {
         if ($null -eq $item) { continue }
@@ -2604,6 +2611,8 @@ function Invoke-OcParallelTasks {
     try {
         foreach ($item in $planned) {
             $powerShell = [powershell]::Create()
+            $job = @{ Description = $item.description; PowerShell = $powerShell; Handle = $null }
+            $jobs += $job
             [void]$powerShell.AddScript({
                     param($ModuleRoot, $ProjectRoot, $Description, $PromptText, $AgentName, $ReadOnly, $Yes, $NonInteractive, $ConfigPath, $ProductBudget)
                     # A worker returns a *structured* result. Returning only text lost the
@@ -2648,11 +2657,7 @@ function Invoke-OcParallelTasks {
             [void]$powerShell.AddArgument((Get-OcProductBudgetLedger))
 
             $handle = $powerShell.BeginInvoke()
-            $jobs += @{
-                Description = $item.description
-                PowerShell  = $powerShell
-                Handle      = $handle
-            }
+            $job.Handle = $handle
         }
 
         foreach ($job in $jobs) {

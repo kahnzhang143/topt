@@ -413,7 +413,7 @@ function Invoke-OcSlashCommand {
             $filter = ''
             if ($arguments -match '^(refresh|reload)$') {
                 $config = Get-OcConfig
-                foreach ($id in @($config.providers.Keys)) {
+                foreach ($id in @((Get-OcDictionaryKeys -Dictionary $config.providers))) {
                     $provider = $config.providers[$id]
                     if (-not (Test-OcProviderAvailable -Provider $provider)) { continue }
                     # Every reachable provider is queried. The old allow-list silently skipped
@@ -441,7 +441,7 @@ function Invoke-OcSlashCommand {
         '/agent' {
             $config = Get-OcConfig
             if (-not $arguments) {
-                Write-OcInfo (Get-OcText 'Agents: {0}' (($config.agents.Keys | Sort-Object) -join ', '))
+                Write-OcInfo (Get-OcText 'Agents: {0}' (((Get-OcDictionaryKeys -Dictionary $config.agents) | Sort-Object) -join ', '))
                 Write-OcInfo (Get-OcText 'Current agent: {0}' $script:CurrentAgent)
             }
             elseif ($config.agents.ContainsKey($arguments)) {

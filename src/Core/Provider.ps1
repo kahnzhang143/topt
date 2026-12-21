@@ -185,8 +185,8 @@ function Invoke-OcOpenAiChat {
     $body = Merge-OcChatBody -Base $body -Extra $Model.body
 
     $headers = @{}
-    foreach ($name in @($Provider.headers).Keys) { $headers[$name] = $Provider.headers[$name] }
-    foreach ($name in @($Model.headers).Keys) { $headers[$name] = $Model.headers[$name] }
+    foreach ($name in (Get-OcDictionaryKeys -Dictionary $Provider.headers)) { $headers[$name] = $Provider.headers[$name] }
+    foreach ($name in (Get-OcDictionaryKeys -Dictionary $Model.headers)) { $headers[$name] = $Model.headers[$name] }
     if ($key) { $headers['Authorization'] = "Bearer $key" }
 
     $state = @{
@@ -214,7 +214,7 @@ function Invoke-OcOpenAiChat {
         }
 
         try {
-            $chunk = $data | ConvertFrom-Json
+            $chunk = $data | ConvertFrom-Json -ErrorAction Stop
         }
         catch {
             return
@@ -337,7 +337,7 @@ function Invoke-OcOpenAiChat {
     }
 
     $toolCalls = @()
-    foreach ($index in @($state.ToolCalls.Keys | Sort-Object)) {
+    foreach ($index in @((Get-OcDictionaryKeys -Dictionary $state.ToolCalls) | Sort-Object)) {
         $slot = $state.ToolCalls[$index]
         if (-not $slot.name) { continue }
         $arguments = $slot.arguments
@@ -582,8 +582,8 @@ function Invoke-OcAnthropicChat {
         'x-api-key'         = $key
         'anthropic-version' = '2023-06-01'
     }
-    foreach ($name in @($Provider.headers).Keys) { $headers[$name] = $Provider.headers[$name] }
-    foreach ($name in @($Model.headers).Keys) { $headers[$name] = $Model.headers[$name] }
+    foreach ($name in (Get-OcDictionaryKeys -Dictionary $Provider.headers)) { $headers[$name] = $Provider.headers[$name] }
+    foreach ($name in (Get-OcDictionaryKeys -Dictionary $Model.headers)) { $headers[$name] = $Model.headers[$name] }
 
     $state = @{
         Emitted      = $false
@@ -603,7 +603,7 @@ function Invoke-OcAnthropicChat {
         if ([string]::IsNullOrWhiteSpace($data)) { return }
 
         try {
-            $chunk = $data | ConvertFrom-Json
+            $chunk = $data | ConvertFrom-Json -ErrorAction Stop
         }
         catch {
             return
@@ -729,7 +729,7 @@ function Invoke-OcAnthropicChat {
     }
 
     $toolCalls = @()
-    foreach ($index in @($state.ToolCalls.Keys | Sort-Object)) {
+    foreach ($index in @((Get-OcDictionaryKeys -Dictionary $state.ToolCalls) | Sort-Object)) {
         $slot = $state.ToolCalls[$index]
         if (-not $slot.name) { continue }
         $arguments = $slot.arguments

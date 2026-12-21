@@ -275,7 +275,7 @@ function Send-OcMcpHttpRequest {
         'Accept'       = 'application/json, text/event-stream'
         'Content-Type' = 'application/json'
     }
-    foreach ($key in @($Server.Headers).Keys) { $headers[$key] = $Server.Headers[$key] }
+    foreach ($key in (Get-OcDictionaryKeys -Dictionary $Server.Headers)) { $headers[$key] = $Server.Headers[$key] }
     if ($Server.SessionId) { $headers['Mcp-Session-Id'] = $Server.SessionId }
 
     $timeoutSeconds = [int][Math]::Max(5, [Math]::Ceiling([int]$Server.Timeout / 1000))
@@ -453,7 +453,7 @@ function Start-OcMcpHttpServer {
 
     $headers = @{}
     if ($Config.headers -is [System.Collections.IDictionary]) {
-        foreach ($key in $Config.headers.Keys) {
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $Config.headers)) {
             $headers[[string]$key] = (Expand-OcEnvTemplate -Value ([string]$Config.headers[$key]))
         }
     }
@@ -551,7 +551,7 @@ function Start-OcMcpServer {
     }
 
     if ($Config.env -is [System.Collections.IDictionary]) {
-        foreach ($key in $Config.env.Keys) {
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $Config.env)) {
             $startInfo.EnvironmentVariables[[string]$key] = [string]$Config.env[$key]
         }
     }
@@ -778,7 +778,7 @@ function Stop-OcMcpServer {
 }
 
 function Stop-OcMcpServers {
-    foreach ($name in @($script:McpServers.Keys)) {
+    foreach ($name in @((Get-OcDictionaryKeys -Dictionary $script:McpServers))) {
         Stop-OcMcpServer -Name $name
     }
 }
@@ -787,7 +787,7 @@ function Get-OcMcpProcessIds {
     # Live MCP child processes started in this runspace. The web turn runspace hands
     # these to the server runspace, which reaps anything left by an aborted turn.
     $result = @()
-    foreach ($name in @($script:McpServers.Keys)) {
+    foreach ($name in @((Get-OcDictionaryKeys -Dictionary $script:McpServers))) {
         $server = $script:McpServers[$name]
         if (-not $server.Process) { continue }
         try {
@@ -805,7 +805,7 @@ function Initialize-OcMcpServers {
 
     $config = Get-OcConfig
     if (-not $config.mcp) { return }
-    foreach ($name in @($config.mcp.Keys)) {
+    foreach ($name in @((Get-OcDictionaryKeys -Dictionary $config.mcp))) {
         $serverConfig = $config.mcp[$name]
         if ($serverConfig.enabled -eq $false) { continue }
         try {
@@ -822,7 +822,7 @@ function Initialize-OcMcpServers {
 
 function Get-OcMcpStatus {
     $result = @()
-    foreach ($name in @($script:McpServers.Keys | Sort-Object)) {
+    foreach ($name in @((Get-OcDictionaryKeys -Dictionary $script:McpServers) | Sort-Object)) {
         $server = $script:McpServers[$name]
         $running = $true
         if ($server.Process) { $running = -not $server.Process.HasExited }

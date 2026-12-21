@@ -16,6 +16,25 @@ $maxEntries=$MaxEntries
 $maxExpandedBytes=[long]$MaxExpandedMiB*1MB
 $maxManifestBytes=[long]$MaxManifestMiB*1MB
 
+function Read-OcArchiveEntryBudget {
+    # Read and validate before unpacking. Declared ZIP lengths are not themselves a byte budget.
+    # The caller owns Stream and disposes it even when this check fails.
+    param($Stream, [long]$ExpectedBytes, [long]$RemainingBytes, [byte[]]$Buffer = $null)
+    if ($ExpectedBytes -lt 0 -or $RemainingBytes -lt 0 -or $ExpectedBytes -gt $RemainingBytes) { throw 'Archive entry exceeds the expanded byte budget.' }
+    if ($null -eq $Buffer -or $Buffer.Length -lt 1) { $Buffer = New-Object byte[] 81920 }
+    $actual = 0L
+    while ($true) {
+        $remaining = [Math]::Min($ExpectedBytes - $actual, $RemainingBytes - $actual)
+        $wanted = [int][Math]::Min($Buffer.Length, $remaining + 1)
+        $read = $Stream.Read($Buffer, 0, $wanted)
+        if ($read -le 0) { break }
+        $actual += $read
+        if ($actual -gt $ExpectedBytes -or $actual -gt $RemainingBytes) { throw 'Archive entry actual bytes exceed its declared length or the expanded byte budget.' }
+    }
+    if ($actual -ne $ExpectedBytes) { throw 'Archive entry actual bytes do not match its declared length.' }
+    return $actual
+}
+
 function Get-OcPackageReadBudgetMs {
     # What a single read may wait for: never more than what is left of the whole-download budget.
     # Timeout and ReadWriteTimeout each limit one IO only, so without this a server that dribbles
@@ -138,7 +157,7 @@ try{
     if((Get-Item -LiteralPath $zipPath).Length -gt $maxCompressedBytes){throw ('Package exceeds the '+($maxCompressedBytes/1MB)+' MiB compressed limit.')}
     if((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $Sha256){throw 'Package hash mismatch.'}
     $extract=Join-Path $temp 'unpacked';[void](New-Item -ItemType Directory -Path $extract)
-    $zip=[IO.Compression.ZipFile]::OpenRead($zipPath);$names=@{};$bytes=0L;$count=0
+    $zip=[IO.Compression.ZipFile]::OpenRead($zipPath);$names=@{};$bytes=0L;$actualBytes=0L;$count=0;$scanBuffer=New-Object byte[] 81920
     try{
         foreach($entry in $zip.Entries){
             $count++;if($count -gt $maxEntries){throw ('Package has more than '+$maxEntries+' entries.')}
@@ -147,6 +166,8 @@ try{
             if($names.ContainsKey($name)){throw 'Duplicate archive entry.'};$names[$name]=$true
             if((($entry.ExternalAttributes -shr 16)-band 61440)-eq 40960){throw 'Linked archive entries are not allowed.'}
             $bytes+=$entry.Length;if($bytes -gt $maxExpandedBytes){throw ('Package exceeds '+($maxExpandedBytes/1MB)+' MiB expanded limit.')}
+            $entryStream=$entry.Open()
+            try{$actualBytes+=Read-OcArchiveEntryBudget -Stream $entryStream -ExpectedBytes $entry.Length -RemainingBytes ($maxExpandedBytes-$actualBytes) -Buffer $scanBuffer}finally{$entryStream.Dispose()}
         }
     }finally{$zip.Dispose()}
     [IO.Compression.ZipFile]::ExtractToDirectory($zipPath,$extract)

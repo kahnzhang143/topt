@@ -29,7 +29,7 @@ function Get-OcTextDictionary {
         try {
             $raw = Read-OcJsonFile -Path $path
             if ($raw -is [System.Collections.IDictionary]) {
-                foreach ($key in $raw.Keys) {
+                foreach ($key in (Get-OcDictionaryKeys -Dictionary $raw)) {
                     if ($null -eq $key) { continue }
                     $dictionary[[string]$key] = [string]$raw[$key]
                 }

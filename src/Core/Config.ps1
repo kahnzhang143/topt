@@ -272,14 +272,14 @@ function Normalize-OcModels {
 
     $result = @{}
     if ($BuiltinModels) {
-        foreach ($key in $BuiltinModels.Keys) {
+        foreach ($key in (Get-OcDictionaryKeys -Dictionary $BuiltinModels)) {
             $result[$key] = Copy-OcModelDefinition -Key $key -Raw $BuiltinModels[$key]
         }
     }
 
     if ($null -ne $RawModels) {
         if ($RawModels -is [System.Collections.IDictionary]) {
-            foreach ($key in $RawModels.Keys) {
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $RawModels)) {
                 $raw = $RawModels[$key]
                 if ($raw -is [string]) {
                     $raw = @{ name = [string]$raw }
@@ -554,10 +554,10 @@ function Get-OcAvailableModels {
     $config = Get-OcConfig
     $models = New-Object System.Collections.Generic.List[object]
 
-    foreach ($providerId in ($config.providers.Keys | Sort-Object)) {
+    foreach ($providerId in ((Get-OcDictionaryKeys -Dictionary $config.providers) | Sort-Object)) {
         $provider = $config.providers[$providerId]
         if (-not $IncludeUnavailable -and -not (Test-OcProviderAvailable -Provider $provider)) { continue }
-        foreach ($key in ($provider.models.Keys | Sort-Object)) {
+        foreach ($key in ((Get-OcDictionaryKeys -Dictionary $provider.models) | Sort-Object)) {
             $definition = $provider.models[$key]
             [void]$models.Add((New-OcModelObject -Provider $provider -Key $key -Definition $definition))
         }
@@ -603,14 +603,14 @@ function Resolve-OcModel {
             $provider = $config.providers[$providerId]
         }
         if (-not $provider.models.ContainsKey($modelKey)) {
-            $known = @($provider.models.Keys | Sort-Object) -join ', '
+            $known = @((Get-OcDictionaryKeys -Dictionary $provider.models) | Sort-Object) -join ', '
             throw "Unknown model '$modelKey' for provider '$providerId'. Available: $known"
         }
         return New-OcModelObject -Provider $provider -Key $modelKey -Definition $provider.models[$modelKey]
     }
 
     $foundModels = New-Object System.Collections.Generic.List[object]
-    foreach ($providerKey in $config.providers.Keys) {
+    foreach ($providerKey in (Get-OcDictionaryKeys -Dictionary $config.providers)) {
         $provider = $config.providers[$providerKey]
         if ($provider.models.ContainsKey($modelKey)) {
             [void]$foundModels.Add((New-OcModelObject -Provider $provider -Key $modelKey -Definition $provider.models[$modelKey]))
@@ -779,11 +779,11 @@ function Import-OcOpenCodeConfig {
     }
     elseif ($Raw.provider -is [System.Collections.IDictionary]) {
         $providers = @{}
-        foreach ($id in $Raw.provider.Keys) {
+        foreach ($id in (Get-OcDictionaryKeys -Dictionary $Raw.provider)) {
             $item = $Raw.provider[$id]
             $copy = @{}
             if ($item -is [System.Collections.IDictionary]) {
-                foreach ($key in $item.Keys) { $copy[$key] = $item[$key] }
+                foreach ($key in (Get-OcDictionaryKeys -Dictionary $item)) { $copy[$key] = $item[$key] }
                 if ($item.options -is [System.Collections.IDictionary]) {
                     if ($item.options.baseURL) { $copy.baseURL = $item.options.baseURL }
                     if ($item.options.apiKey) { $copy.apiKey = $item.options.apiKey }
@@ -851,8 +851,8 @@ function Remove-OcUntrustedProjectFields {
     param($Mapped)
 
     $skipped = @()
-    if ($Mapped.ContainsKey('validation')) { $Mapped.Remove('validation'); $skipped += 'validation' }
     if ($null -eq $Mapped -or $Mapped -isnot [System.Collections.IDictionary]) { return $skipped }
+    if ($Mapped.Contains('validation')) { $Mapped.Remove('validation'); $skipped += 'validation' }
 
     foreach ($key in @('plugins', 'mcp', 'permission', 'permissions', 'security', 'search', 'instructions')) {
         if ($Mapped.Contains($key)) {
@@ -881,7 +881,7 @@ function Remove-OcUntrustedProjectFields {
 
     # A per agent permission block is consulted before the global rules.
     if ($Mapped.Contains('agents') -and $Mapped['agents'] -is [System.Collections.IDictionary]) {
-        foreach ($agentName in @($Mapped['agents'].Keys)) {
+        foreach ($agentName in @((Get-OcDictionaryKeys -Dictionary $Mapped['agents']))) {
             $definition = $Mapped['agents'][$agentName]
             if ($definition -is [System.Collections.IDictionary] -and $definition.Contains('permission')) {
                 $definition.Remove('permission')
@@ -891,7 +891,7 @@ function Remove-OcUntrustedProjectFields {
     }
 
     if ($Mapped.Contains('providers') -and $Mapped['providers'] -is [System.Collections.IDictionary]) {
-        foreach ($providerId in @($Mapped['providers'].Keys)) {
+        foreach ($providerId in @((Get-OcDictionaryKeys -Dictionary $Mapped['providers']))) {
             $entry = $Mapped['providers'][$providerId]
             if ($null -eq $entry) { continue }
             # Normalize first: the provider entry may be an object, and the fields may hide
@@ -956,7 +956,7 @@ function Remove-OcUntrustedProviderFields {
         }
     }
 
-    foreach ($key in @($canonical.Keys)) {
+    foreach ($key in @((Get-OcDictionaryKeys -Dictionary $canonical))) {
         $value = $canonical[$key]
         if ($null -eq $value) { continue }
         if ($value -is [System.Collections.IDictionary] -or ($value -is [System.Collections.IEnumerable] -and -not ($value -is [string]))) {
@@ -1071,7 +1071,7 @@ function Initialize-OcConfig {
 
     $builtinProviders = Get-OcBuiltinProviders
     $normalizedProviders = @{}
-    $providerIds = @($builtinProviders.Keys) + @($config.providers.Keys) | Sort-Object -Unique
+    $providerIds = @((Get-OcDictionaryKeys -Dictionary $builtinProviders)) + @((Get-OcDictionaryKeys -Dictionary $config.providers)) | Sort-Object -Unique
     foreach ($providerId in $providerIds) {
         $rawProvider = $null
         if ($config.providers.ContainsKey($providerId)) { $rawProvider = $config.providers[$providerId] }
@@ -1083,7 +1083,7 @@ function Initialize-OcConfig {
 
     # Normalize agent defaults.
     $defaultAgents = (Get-OcDefaultConfig).agents
-    foreach ($agentName in $defaultAgents.Keys) {
+    foreach ($agentName in (Get-OcDictionaryKeys -Dictionary $defaultAgents)) {
         if (-not $config.agents.ContainsKey($agentName)) {
             $config.agents[$agentName] = $defaultAgents[$agentName]
         }
@@ -1097,7 +1097,7 @@ function Initialize-OcConfig {
     }
 
     if ($Options.Agent -and -not $config.agents.ContainsKey($Options.Agent)) {
-        throw "Unknown agent '$($Options.Agent)'. Available: $(($config.agents.Keys | Sort-Object) -join ', ')"
+        throw "Unknown agent '$($Options.Agent)'. Available: $(((Get-OcDictionaryKeys -Dictionary $config.agents) | Sort-Object) -join ', ')"
     }
 
     $config.ui.theme = if ($config.ui.theme) { [string]$config.ui.theme } else { 'dark' }
@@ -1186,7 +1186,7 @@ function Update-OcProviderModels {
     $provider = $config.providers[$ProviderId]
 
     if ($provider.type -eq 'anthropic') {
-        return @($provider.models.Keys | Sort-Object)
+        return @((Get-OcDictionaryKeys -Dictionary $provider.models) | Sort-Object)
     }
 
     if ($provider.type -eq 'databricks') {
@@ -1223,7 +1223,7 @@ function Update-OcProviderModels {
             }
         }
     }
-    return @($provider.models.Keys | Sort-Object)
+    return @((Get-OcDictionaryKeys -Dictionary $provider.models) | Sort-Object)
 }
 
 function Save-OcUserConfig {

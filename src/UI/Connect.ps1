@@ -40,7 +40,7 @@ function Get-OcProviderConnectStatus {
 
 function Select-OcProviderForConnect {
     $config = Get-OcConfig
-    $ids = @($config.providers.Keys | Sort-Object)
+    $ids = @((Get-OcDictionaryKeys -Dictionary $config.providers) | Sort-Object)
     $current = [string]$config.model
     if ($script:Session -and $script:Session.model) { $current = [string]$script:Session.model }
 
@@ -117,7 +117,7 @@ function Select-OcModelForProvider {
     $provider = $config.providers[$ProviderId]
     if ($null -eq $provider) { return $null }
 
-    $keys = @($provider.models.Keys | Sort-Object)
+    $keys = @((Get-OcDictionaryKeys -Dictionary $provider.models) | Sort-Object)
     $displayKeys = @($keys | Select-Object -First 50)
     if ($displayKeys.Count -gt 0) {
         Write-OcBlankLine
@@ -589,7 +589,7 @@ function Connect-OcCustomProvider {
     }
 
     $memoryPatch = @{}
-    foreach ($patchKey in $patch.Keys) { $memoryPatch[$patchKey] = $patch[$patchKey] }
+    foreach ($patchKey in (Get-OcDictionaryKeys -Dictionary $patch)) { $memoryPatch[$patchKey] = $patch[$patchKey] }
     if ($keyProvided -and -not $memoryPatch.ContainsKey('apiKey')) {
         $memoryPatch.apiKey = $key
     }

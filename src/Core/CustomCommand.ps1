@@ -67,7 +67,7 @@ function Get-OcCustomCommands {
         }
     }
 
-    $script:CustomCommandsCache = @($commands.Values | Sort-Object name)
+    $script:CustomCommandsCache = @((Get-OcDictionaryValues -Dictionary $commands) | Sort-Object name)
     return $script:CustomCommandsCache
 }
 

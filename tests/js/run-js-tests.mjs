@@ -1307,5 +1307,12 @@ auditRows.forEach(function (row) {
   console.log((row.ok ? "PASS  " : "FAIL  ") + row.name + (row.error ? ": " + row.error : ""));
 });
 
+const review4Regression = await import("./review4-regression.mjs");
+const review4Rows = await review4Regression.runReview4Tests();
+review4Rows.forEach(function (row) {
+  tests++;
+  if (!row.ok) { failures++; }
+  console.log((row.ok ? "PASS  " : "FAIL  ") + row.name + (row.error ? ": " + row.error : ""));
+});
 console.log('Final JS tests: '+tests+' Failed: '+failures);
 process.exit(failures === 0 ? 0 : 1);

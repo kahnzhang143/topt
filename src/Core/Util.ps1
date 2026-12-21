@@ -46,6 +46,37 @@ function Get-OcRandomId {
     return $id.Substring(0, $Length)
 }
 
+$script:OcDictionaryKeysProperty = [Collections.IDictionary].GetProperty('Keys')
+$script:OcDictionaryValuesProperty = [Collections.IDictionary].GetProperty('Values')
+$script:OcDictionaryCountProperty = [Collections.ICollection].GetProperty('Count')
+$script:OcDictionarySyncRootProperty = [Collections.ICollection].GetProperty('SyncRoot')
+
+function Get-OcDictionaryKeys {
+    param([Collections.IDictionary]$Dictionary)
+    if ($null -eq $Dictionary) { return @() }
+    $sync = $null
+    try { $sync = $script:OcDictionarySyncRootProperty.GetValue($Dictionary, $null) } catch { }
+    if ($sync) { [Threading.Monitor]::Enter($sync) }
+    try { return @($script:OcDictionaryKeysProperty.GetValue($Dictionary, $null)) }
+    finally { if ($sync) { [Threading.Monitor]::Exit($sync) } }
+}
+
+function Get-OcDictionaryValues {
+    param([Collections.IDictionary]$Dictionary)
+    if ($null -eq $Dictionary) { return @() }
+    $sync = $null
+    try { $sync = $script:OcDictionarySyncRootProperty.GetValue($Dictionary, $null) } catch { }
+    if ($sync) { [Threading.Monitor]::Enter($sync) }
+    try { return @($script:OcDictionaryValuesProperty.GetValue($Dictionary, $null)) }
+    finally { if ($sync) { [Threading.Monitor]::Exit($sync) } }
+}
+
+function Get-OcDictionaryCount {
+    param([Collections.IDictionary]$Dictionary)
+    if ($null -eq $Dictionary) { return 0 }
+    return [int]$script:OcDictionaryCountProperty.GetValue($Dictionary, $null)
+}
+
 function ConvertTo-OcHashtable {
     param([Parameter(ValueFromPipeline = $true)]$InputObject)
 
@@ -55,7 +86,7 @@ function ConvertTo-OcHashtable {
 
         if ($InputObject -is [System.Collections.IDictionary]) {
             $result = @{}
-            foreach ($key in $InputObject.Keys) {
+            foreach ($key in (Get-OcDictionaryKeys -Dictionary $InputObject)) {
                 $result[$key] = ConvertTo-OcHashtable -InputObject $InputObject[$key]
             }
             return $result
@@ -127,6 +158,7 @@ function Remove-OcJsonComments {
         if ($character -eq '/' -and $next -eq '*') {
             $index += 2
             while ($index + 1 -lt $Text.Length -and -not ($Text[$index] -eq '*' -and $Text[$index + 1] -eq '/')) { $index++ }
+            if ($index + 1 -ge $Text.Length) { throw 'Invalid JSON: unterminated block comment.' }
             $index += 2
             continue
         }
@@ -172,6 +204,11 @@ function Remove-OcJsonTrailingCommas {
             $lookahead = $index + 1
             while ($lookahead -lt $Text.Length -and [char]::IsWhiteSpace($Text[$lookahead])) { $lookahead++ }
             if ($lookahead -lt $Text.Length -and ($Text[$lookahead] -eq '}' -or $Text[$lookahead] -eq ']')) {
+                $previous = $index - 1
+                while ($previous -ge 0 -and [char]::IsWhiteSpace($Text[$previous])) { $previous-- }
+                if ($previous -lt 0 -or $Text[$previous] -in @('{','[',':',',')) {
+                    throw 'Invalid JSON: trailing comma has no preceding value.'
+                }
                 continue
             }
         }
@@ -191,7 +228,7 @@ function ConvertFrom-OcJsonc {
     if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
 
     try {
-        $object = $clean | ConvertFrom-Json
+        $object = $clean | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
         throw "Invalid JSON: $($_.Exception.Message)"
@@ -263,8 +300,8 @@ function Merge-OcConfig {
     }
 
     $result = @{}
-    foreach ($key in $Base.Keys) { $result[$key] = $Base[$key] }
-    foreach ($key in $Overlay.Keys) {
+    foreach ($key in (Get-OcDictionaryKeys -Dictionary $Base)) { $result[$key] = $Base[$key] }
+    foreach ($key in (Get-OcDictionaryKeys -Dictionary $Overlay)) {
         if ($result.ContainsKey($key) -and
             $result[$key] -is [System.Collections.IDictionary] -and
             $Overlay[$key] -is [System.Collections.IDictionary]) {
@@ -686,9 +723,12 @@ function Protect-OcJsonLogFields {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
     $keyPattern = '["''](?<key>(?:[^"''\\]|\\.)*)["'']\s*:\s*'
-    $secretPattern = '^(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)$'
+    $secretPattern = '^(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key|x[-_](?:[a-z0-9]+[-_])*api[-_]?key|(?:x[-_])?auth[-_]?token|proxy[-_]authorization|mcp[-_]session[-_]id|cookie|set[-_]cookie|x[-_]subscription[-_]token|ocp[-_]apim[-_]subscription[-_]key)$'
     $builder = New-Object System.Text.StringBuilder
     $cursor = 0
+    $headerStart = -1; $headerEnd = -1
+    $publicHeaders = @('accept','accept-language','accept-encoding','content-type','user-agent','content-length','content-encoding','date','server','retry-after','cache-control','expires','etag','last-modified','vary','connection','transfer-encoding','x-request-id','request-id','x-correlation-id','correlation-id')
+    $keyOptions = [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
     foreach ($match in [regex]::Matches($Text, $keyPattern)) {
         if ($match.Index -lt $cursor) { continue }
         $key = $match.Groups['key'].Value
@@ -696,8 +736,14 @@ function Protect-OcJsonLogFields {
             try { $key = ('"' + $key + '"') | ConvertFrom-Json -ErrorAction Stop }
             catch { continue }
         }
-        if ([string]$key -notmatch $secretPattern) { continue }
+        $keyName = ([string]$key).ToLowerInvariant()
         $start = $match.Index + $match.Length
+        $insideHeaders = ($match.Index -ge $headerStart -and $match.Index -lt $headerEnd)
+        $headerMap = (-not $insideHeaders -and $keyName -eq 'headers' -and $start -lt $Text.Length -and $Text[$start] -eq '{')
+        $secret = [regex]::IsMatch([string]$key, $secretPattern, $keyOptions)
+        if ($insideHeaders -and $keyName -notin $publicHeaders) { $secret = $true }
+        if ($keyName -eq 'headers' -and -not $headerMap) { $secret = $true }
+        if (-not $secret -and -not $headerMap) { continue }
         $end = $start
         if ($start -lt $Text.Length -and ($Text[$start] -eq '"' -or $Text[$start] -eq "'")) {
             $quote = $Text[$start]
@@ -741,6 +787,7 @@ function Protect-OcJsonLogFields {
         else {
             while ($end -lt $Text.Length -and $Text[$end] -notmatch '[,;}\]\s]') { $end++ }
         }
+        if ($headerMap) { $headerStart = $start; $headerEnd = $end; continue }
         [void]$builder.Append($Text, $cursor, $match.Index - $cursor)
         [void]$builder.Append('"[redacted]":"[redacted]"')
         $cursor = $end
@@ -772,6 +819,12 @@ function Protect-OcLogText {
     }
     catch { }
 
+    # HTTP credential header values can include spaces or semicolons (Basic / Cookie).
+    # The two Authorization headers keep their scheme word - "authorization: Bearer [redacted]" is
+    # how this log has always read, and the scheme is not the secret - while the rest are replaced
+    # whole, which deliberately prefers privacy over extra prose.
+    $safe = [regex]::Replace($safe, '(?im)(\b(?:authorization|proxy[-_]authorization)\s*:\s*(?:(?:basic|bearer|digest|negotiate|token|apikey)\s*)?)[^\r\n]*', '$1[redacted]', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $safe = [regex]::Replace($safe, '(?im)(\b(?:x[-_](?:[a-z0-9]+[-_])*api[-_]?key|(?:x[-_])?auth[-_]?token|mcp[-_]session[-_]id|x[-_]subscription[-_]token|ocp[-_]apim[-_]subscription[-_]key|cookie|set[-_]cookie)\s*:\s*)[^\r\n]*', '$1[redacted]', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     $safe = [regex]::Replace($safe, '(?i)\bBearer\s+\S+', 'Bearer [redacted]')
     $safe = [regex]::Replace($safe, '\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)', '[redacted]')
     # The value patterns below are escape aware: `[^"]*` stopped at a backslash-escaped quote, so
@@ -1643,7 +1696,7 @@ function Format-OcToolArgs {
         default {
             if ($Arguments -is [System.Collections.IDictionary]) {
                 $pairs = @()
-                foreach ($key in $Arguments.Keys) {
+                foreach ($key in (Get-OcDictionaryKeys -Dictionary $Arguments)) {
                     $value = [string]$Arguments[$key]
                     if ($value.Length -gt 40) { $value = $value.Substring(0, 40) + '...' }
                     $pairs += "$key=$value"

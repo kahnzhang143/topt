@@ -40,6 +40,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 
 新增这类断言时请照此办理：任何固定上限（"堆增长不得超过 8 MB"）在不同 runner 上都会失败，因为未回收的垃圾、GC 记账粒度与大对象堆的行为都随机器变化。
 
+### 测试与产品的"作用域"约定
+
+套件把 `src/Core`、`src/UI` 与各测试文件 **dot-source 到同一个脚本作用域**，所以那个作用域**就是模块状态**：测试里直接写 `$script:CurrentAgent`、`$script:Config.permissions`、`$script:PermissionAlways` 就是对被测代码生效的写法，既有测试一直这么做。**不要**用 `& (Get-Module OpenCodePS) { … }` 进模块作用域——套件（以及任何 dot-source 运行方式）都不会在主 runspace 里 `Import-Module`（唯一的 `Import-Module` 在某个测试的子 runspace 里），那样的写法在断言之前就崩（"& 后面的表达式生成了无效对象"，本仓库第二十四轮 23 处用例因此全部未跑）。同理，要**影子替换**一个函数用 `function script:名字 { … }` 并在 `finally` 里用 `Set-Item Function:script:名字 <原脚本块>` 还原。另外：PowerShell 变量名不区分大小写，`$home`/`$host`/`$error` 这类**只读自动变量**不能赋值（第二十四轮有一条用例因此跑不起来）。
+
 ## 前端测试
 
 前端模块（Markdown 渲染、i18n、图标、权限卡、turngate、命令面板 / 问答卡的输入法组合守卫、消息分页与工具分组决策、API 客户端的会话变更重试策略、主题对比度）用零依赖的 Node 运行器测试：

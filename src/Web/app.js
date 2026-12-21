@@ -105,6 +105,8 @@ const state = {
   buffered: []
 };
 
+let stateRefreshSequence = 0;
+
 hydrateIcons();
 
 /* ---------------- theme + accent ---------------- */
@@ -616,8 +618,10 @@ document.addEventListener("click", function (event) {
 /* ---------------- state ---------------- */
 
 async function refreshState() {
+  const sequence = ++stateRefreshSequence;
   try {
     const info = await getJson("/api/state");
+    if (sequence !== stateRefreshSequence) { return null; }
     state.snapshot = info;
     // The version of the session this view now shows (also bumped when a turn ends).
     // Session-changing requests send it back, so the server can refuse a change built on a
@@ -627,12 +631,13 @@ async function refreshState() {
     // of the conversation on screen; the transcript has to follow, or the new project
     // name is shown next to the old project's turns.
     const identity = String(info.project || "") + "|" + (info.session ? String(info.session.id) : "");
-    if (state.sessionIdentity && identity !== state.sessionIdentity) {
+    const identityChanged = state.sessionIdentity && identity !== state.sessionIdentity;
+    state.sessionIdentity = identity;
+    if (identityChanged) {
       loadCurrentSession();
       // The file panel shows workspace files, so a switch has to return it to the new root.
       if (!filesHidden()) { filesPanel.load(""); }
     }
-    state.sessionIdentity = identity;
     els.modelName.textContent = info.model || t("meta.none");
     els.modelName.title = info.model || "";
     els.agentName.textContent = info.agent || "—";
@@ -678,6 +683,7 @@ async function refreshState() {
     settings.refreshAbout(info);
     return info;
   } catch (err) {
+    if (sequence !== stateRefreshSequence) { return null; }
     // The session list still shows its placeholder rows, so the page reads as "loading"
     // forever. Only replace them if nothing arrived: a failed background refresh must not wipe
     // a list that is already on screen.
