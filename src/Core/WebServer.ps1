@@ -1810,8 +1810,9 @@ function Invoke-OcWebRequest {
             if ($format -eq 'md') { $file = [IO.Path]::ChangeExtension($file,'.md') }
             if (-not (Test-OcPathWithin -Path $file -Root (Get-OcDataDir))) { throw 'Artifact escaped its data root.' }
             if ((Get-Item -LiteralPath $file).Length -gt 8MB) { throw 'Artifact is too large.' }
+            $bytes = Read-OcBoundedFileBytes -Path $file -MaxBytes 8MB
             $Context.Response.Headers['Content-Disposition'] = 'attachment; filename="topt-' + $id + '.' + $format + '"'
-            Send-OcWebBytes -Context $Context -StatusCode 200 -ContentType 'application/octet-stream' -Bytes ([IO.File]::ReadAllBytes($file))
+            Send-OcWebBytes -Context $Context -StatusCode 200 -ContentType 'application/octet-stream' -Bytes $bytes
         } catch { Send-OcWebJson -Context $Context -StatusCode 400 -Object @{error='Artifact unavailable or not allowed.'} }
         return
     }

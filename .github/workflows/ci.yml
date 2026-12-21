@@ -21,6 +21,14 @@ jobs:
         shell: powershell
         run: .\tests\run-tests.ps1
 
+      # The frontend guard links the web modules through the Node VM, so it needs a Node whose
+      # module linker is known to us. Pinned by commit (v7) instead of a floating tag: the runner
+      # image's own Node would otherwise change under the test.
+      - name: Pin Node 22 for the frontend module-link guard
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+
       - name: Run frontend tests
         shell: pwsh
         run: node tests\js\run-js-tests.mjs

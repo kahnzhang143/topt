@@ -30,7 +30,7 @@ function Read-OcProductObject {
     $path = Get-OcProductFile -Kind $Kind -Id $Id
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Artifact not found.' }
     if ((Get-Item -LiteralPath $path).Length -gt 8MB) { throw 'Artifact exceeds the 8 MiB limit.' }
-    $obj = Read-OcJsonFile -Path $path
+    $obj = ConvertFrom-OcJsonc -Text (Read-OcBoundedFileText -Path $path -MaxBytes 8MB)
     if ($obj -isnot [Collections.IDictionary]) { throw 'Artifact root must be an object.' }
     if ($obj.projectHash -ne (Get-OcProjectHash -Path (Get-OcProjectRoot))) { throw 'Artifact belongs to a different workspace.' }
     return $obj

@@ -49,6 +49,20 @@ function Test-OcHttpPrivateHeaders {
     return (@(Get-OcHttpPrivateHeaderNames -Headers $Headers).Count -gt 0)
 }
 
+function Get-OcHttpDiagnosticUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return '' }
+    $uri = $null
+    $candidate = $Url.Trim()
+    if ($candidate.StartsWith('//')) { $candidate = 'https:' + $candidate }
+    if (-not [Uri]::TryCreate($candidate, [UriKind]::RelativeOrAbsolute, [ref]$uri)) { return '[invalid URL]' }
+    if (-not $uri.IsAbsoluteUri) { return (($candidate -split '[?#]', 2)[0]) }
+    if ($uri.Scheme -notin @('http','https')) { return '[non-HTTP URL]' }
+    $builder = [UriBuilder]::new($uri)
+    $builder.UserName = ''; $builder.Password = ''; $builder.Query = ''; $builder.Fragment = ''
+    return $builder.Uri.AbsoluteUri
+}
+
 function New-OcHttpError {
     param(
         [int]$StatusCode,
@@ -57,15 +71,19 @@ function New-OcHttpError {
         [string]$Url
     )
 
+    $diagnosticUrl = Get-OcHttpDiagnosticUrl -Url $Url
+    $safeStatusText = [string]$StatusText
+    if ($Url) { $safeStatusText = $safeStatusText.Replace($Url, $diagnosticUrl) }
     $preview = ''
     if ($Body) {
         $preview = $Body
+        if ($Url) { $preview = $preview.Replace($Url, $diagnosticUrl) }
         if ($preview.Length -gt 2000) { $preview = $preview.Substring(0, 2000) + '...' }
     }
 
     $message = "HTTP $StatusCode"
-    if ($StatusText) { $message += " $StatusText" }
-    if ($Url) { $message += " ($Url)" }
+    if ($safeStatusText) { $message += " $safeStatusText" }
+    if ($Url) { $message += " ($diagnosticUrl)" }
     if ($preview) { $message += ": $preview" }
 
     $exception = New-Object System.Exception($message)
@@ -85,6 +103,7 @@ function Invoke-OcHttp {
         [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
     )
 
+    $diagnosticUrl = Get-OcHttpDiagnosticUrl -Url $Url
     $privateHeaders = Test-OcHttpPrivateHeaders -Headers $Headers
     $client = Get-OcHttpClient -NoRedirect:$privateHeaders
     $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Url)
@@ -109,7 +128,7 @@ function Invoke-OcHttp {
             $inner = $_.Exception
             while ($inner.InnerException) { $inner = $inner.InnerException }
             if ($inner -is [System.OperationCanceledException]) { throw $inner }
-            throw ("Unable to connect to " + $Url + ": " + $inner.Message)
+            throw ("Unable to connect to " + $diagnosticUrl + ": " + ([string]$inner.Message).Replace($Url, $diagnosticUrl))
         }
         if (-not $completed) {
             $linked.Cancel()
@@ -122,7 +141,7 @@ function Invoke-OcHttp {
         catch {
             $inner = $_.Exception
             while ($inner.InnerException) { $inner = $inner.InnerException }
-            throw "Request failed: $($inner.Message)"
+            throw ("Request failed: " + ([string]$inner.Message).Replace($Url, $diagnosticUrl))
         }
 
         $statusCode = [int]$response.StatusCode
@@ -132,7 +151,7 @@ function Invoke-OcHttp {
             $target = ''
             try { if ($response.Headers.Location) { $target = [string]$response.Headers.Location } } catch { }
             $carried = (@(Get-OcHttpPrivateHeaderNames -Headers $Headers) | Select-Object -First 5) -join ', '
-            $where = $(if ($target) { "'" + $target + "'" } else { 'another URL' })
+            $where = $(if ($target) { "'" + (Get-OcHttpDiagnosticUrl -Url $target) + "'" } else { 'another URL' })
             $response.Dispose()
             $statusText = 'Redirect refused: this request carries ' + $carried + ' and following a ' + $statusCode + ' to ' + $where + ' would hand it to a different origin. Configure the final endpoint URL.'
             $exception = New-OcHttpError -StatusCode $statusCode -StatusText $statusText -Url $Url

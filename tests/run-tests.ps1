@@ -7841,6 +7841,7 @@ Run-Test 'grep: a tool that hangs silently is stopped at the deadline' {
 . (Join-Path $PSScriptRoot 'product-tests.ps1')
 . (Join-Path $PSScriptRoot 'static-review-tests.ps1')
 . (Join-Path $PSScriptRoot 'review2-regression-tests.ps1')
+. (Join-Path $PSScriptRoot 'review3-regression-tests.ps1')
 
 Write-Host ''
 Write-Host ("Tests: {0}  Failed: {1}" -f $script:Tests, $script:Failures)

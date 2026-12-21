@@ -1205,28 +1205,20 @@ test("i18n: every key the web code asks for exists in the dictionary", () => {
 });
 
 function collectModuleImportIssues(source, namespaces, name) {
-  const broken = [];
-  // app.js is not imported in Node. Its missing module targets must still fail the check.
-  const pattern = /import\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\*\s+as\s+([A-Za-z_$][\w$]*)|(\{[^}]*\}))?\s*from\s*["'](\.\/[^"']+)["']/g;
-  let match = pattern.exec(source);
-  while (match) {
-    const target = match[4].slice(2);
-    const ns = namespaces.get(target);
-    if (!ns) { broken.push(name + " imports a missing or unloadable module " + target); }
-    else {
-      if (match[1] && !("default" in ns)) { broken.push(name + " imports a default that " + target + " does not export"); }
-      if (match[3]) {
-        const wanted = match[3].replace(/[{}]/g, "").split(",")
-          .map(function (part) { return part.trim().split(/\s+as\s+/)[0].trim(); })
-          .filter(function (part) { return part; });
-        wanted.forEach(function (item) {
-          if (!(item in ns)) { broken.push(name + " imports " + item + " which " + target + " does not export"); }
-        });
-      }
-    }
-    match = pattern.exec(source);
+  const exportsByTarget = Object.create(null);
+  namespaces.forEach(function (ns, target) { exportsByTarget[target] = Object.keys(ns); });
+  const input = JSON.stringify({ source: source, name: name, exportsByTarget: exportsByTarget });
+  // CI explicitly pins Node 22. VM linking validates named/default, side-effect,
+  // and re-export dependencies without executing app.js; comments and string literals are not imports.
+  const program = "import fs from \"node:fs\";\nimport { SourceTextModule, SyntheticModule } from \"node:vm\";\nconst input = JSON.parse(fs.readFileSync(0, \"utf8\"));\nconst errors = [];\ntry {\n  const root = new SourceTextModule(input.source, { identifier: input.name });\n  const cache = new Map();\n  await root.link(function (specifier) {\n    let target = specifier;\n    if (specifier.startsWith(\".\")) {\n      const resolved = new URL(specifier, \"file:///topt/web/\");\n      const prefix = \"/topt/web/\";\n      if (resolved.pathname.startsWith(prefix)) { target = decodeURIComponent(resolved.pathname.slice(prefix.length)); }\n    }\n    if (!Object.prototype.hasOwnProperty.call(input.exportsByTarget, target)) {\n      throw new Error(\"imports a missing or unloadable module \" + target);\n    }\n    if (!cache.has(target)) {\n      // Link names only: do not evaluate app.js or run code from the source being checked.\n      cache.set(target, new SyntheticModule(input.exportsByTarget[target], function () {}));\n    }\n    return cache.get(target);\n  });\n} catch (err) { errors.push(String(err.message || err)); }\nprocess.stdout.write(JSON.stringify(errors));";
+  try {
+    const output = execFileSync(process.execPath,
+      ["--experimental-vm-modules", "--input-type=module", "--eval", program],
+      { input: input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], timeout: 10000 });
+    return JSON.parse(output).map(function (message) { return name + " " + message; });
+  } catch (err) {
+    return [name + " module-link check failed: " + String(err.message || err).split("\n")[0]];
   }
-  return broken;
 }
 
 test("module guard: app bootstrap cannot import a missing target", () => {
@@ -1239,8 +1231,26 @@ test("module guard: app bootstrap cannot import a missing target", () => {
 test("module guard: exports, aliases and default imports are checked", () => {
   const ns = new Map([["known.js", {known: function () {}}]]);
   assertEqual(0, collectModuleImportIssues('import { known as local } from "./known.js";', ns, "app.js").length);
+  assertEqual(0, collectModuleImportIssues('import { known } from "./known.js?version=1";', ns, "app.js").length);
   assertEqual(1, collectModuleImportIssues('import { absent } from "./known.js";', ns, "app.js").length);
   assertEqual(1, collectModuleImportIssues('import missingDefault from "./known.js";', ns, "app.js").length);
+});
+
+test("module guard: side-effect and re-export dependencies must exist", () => {
+  const ns = new Map([["known.js", {known: function () {}}]]);
+  assertEqual(1, collectModuleImportIssues('import "./missing.js";', ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues("import './missing.js';", ns, "app.js").length);
+  assertEqual(0, collectModuleImportIssues('import "./known.js";', ns, "app.js").length);
+  assertEqual(1, collectModuleImportIssues('export { ghost } from "./missing.js";', ns, "app.js").length);
+});
+
+test("module guard: comments and strings are not static imports", () => {
+  const ns = new Map([["known.js", {known: function () {}}]]);
+  const source = '/* import { ghost } from "./missing.js"; */\n' +
+    'const example = \'import { ghost } from "./missing.js";\';\n' +
+    'const lazy = () => import("./missing.js");\n' +
+    'import { known } from "./known.js";';
+  assertEqual(0, collectModuleImportIssues(source, ns, "app.js").length);
 });
 
 await testAsync("web modules: every source file parses, and every import resolves", async () => {

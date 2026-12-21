@@ -199,6 +199,46 @@ function ConvertFrom-OcJsonc {
     return ConvertTo-OcHashtable -InputObject $object
 }
 
+function Read-OcBoundedFileBytes {
+    param([string]$Path, [ValidateRange(1,67108864)][int]$MaxBytes = 8388608)
+    $stream = $null
+    $memory = New-Object System.IO.MemoryStream
+    try {
+        # Pin a read-only file handle. On Windows this does not grant write/delete sharing.
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        if ($stream.Length -gt $MaxBytes) { throw 'File exceeds the byte limit.' }
+        $buffer = New-Object byte[] 65536
+        while ($true) {
+            # Read at most one byte past the remaining budget; never grow the memory past the cap.
+            $wanted = [Math]::Min($buffer.Length, ($MaxBytes - [int]$memory.Length) + 1)
+            $read = $stream.Read($buffer, 0, $wanted)
+            if ($read -le 0) { break }
+            if ($memory.Length + $read -gt $MaxBytes) { throw 'File exceeds the byte limit.' }
+            $memory.Write($buffer, 0, $read)
+        }
+        return ,($memory.ToArray())
+    }
+    finally {
+        if ($stream) { $stream.Dispose() }
+        $memory.Dispose()
+    }
+}
+
+function Read-OcBoundedFileText {
+    param([string]$Path, [ValidateRange(1,67108864)][int]$MaxBytes = 8388608)
+    $bytes = Read-OcBoundedFileBytes -Path $Path -MaxBytes $MaxBytes
+    $memory = [IO.MemoryStream]::new([byte[]]$bytes)
+    $reader = $null
+    try {
+        $reader = [IO.StreamReader]::new($memory, [Text.Encoding]::UTF8, $true)
+        return $reader.ReadToEnd()
+    }
+    finally {
+        if ($reader) { $reader.Dispose() }
+        $memory.Dispose()
+    }
+}
+
 function Read-OcJsonFile {
     param([string]$Path)
     $raw = Read-OcTextFile -Path $Path
@@ -659,27 +699,36 @@ function Protect-OcJsonLogFields {
         if ([string]$key -notmatch $secretPattern) { continue }
         $start = $match.Index + $match.Length
         $end = $start
-        if ($start -lt $Text.Length -and $Text[$start] -eq '"') {
+        if ($start -lt $Text.Length -and ($Text[$start] -eq '"' -or $Text[$start] -eq "'")) {
+            $quote = $Text[$start]
             $end++; $escaped = $false
             while ($end -lt $Text.Length) {
                 $character = $Text[$end]; $end++
                 if ($escaped) { $escaped = $false; continue }
                 if ($character -eq '\') { $escaped = $true; continue }
-                if ($character -eq '"') { break }
+                if ($character -eq $quote) {
+                    # PowerShell-style doubled single quotes and JS-style backslash escapes both
+                    # belong to the same value, not to a new unprotected tail.
+                    if ($quote -eq "'" -and $end -lt $Text.Length -and $Text[$end] -eq $quote) { $end++; continue }
+                    break
+                }
             }
         }
         elseif ($start -lt $Text.Length -and ($Text[$start] -eq '[' -or $Text[$start] -eq '{')) {
             $stack = New-Object 'System.Collections.Generic.List[char]'
-            $inString = $false; $escaped = $false
+            $inString = $false; $escaped = $false; $quote = [char]0
             while ($end -lt $Text.Length) {
                 $character = $Text[$end]; $end++
                 if ($inString) {
                     if ($escaped) { $escaped = $false; continue }
                     if ($character -eq '\') { $escaped = $true; continue }
-                    if ($character -eq '"') { $inString = $false }
+                    if ($character -eq $quote) {
+                        if ($quote -eq "'" -and $end -lt $Text.Length -and $Text[$end] -eq $quote) { $end++; continue }
+                        $inString = $false
+                    }
                     continue
                 }
-                if ($character -eq '"') { $inString = $true; continue }
+                if ($character -eq '"' -or $character -eq "'") { $inString = $true; $quote = $character; continue }
                 if ($character -eq '[' -or $character -eq '{') { [void]$stack.Add($character); continue }
                 if ($character -eq ']' -or $character -eq '}') {
                     $expected = $(if ($character -eq ']') { '[' } else { '{' })
@@ -729,6 +778,7 @@ function Protect-OcLogText {
     # {"token":"prefix\"SECRET_TAIL"} kept everything after the escaped quote in the log (D02).
     # `(?:[^"\\]|\\.)*` is a whole JSON string, escapes included.
     $quoted = '"(?:[^"\\]|\\.)*"'
+    $singleQuoted = "'(?:[^'\\]|\\.|'')*'"
     $secretKey = '(?:api[_-]?key|apikey|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)'
     # JSON-shaped credentials: {"token":"opaque-value"} is not a `name: value` pair in the text sense,
     # so the assignment pattern below never reached it and an unknown opaque value stayed in the log
@@ -738,7 +788,7 @@ function Protect-OcLogText {
     # A quoted value may contain spaces, and may contain escaped quotes; the old pattern stopped at the
     # first space or escaped quote, so password="correct horse battery staple" - and any value with a
     # \" in it - kept everything after that point (T11/D02).
-    $safe = [regex]::Replace($safe, ('(?i)((?:api[_-]?key|apikey|password|passwd|secret|token)\s*[:=]\s*)(?:' + $quoted + '|''[^'']*''|[^,;\s]+)'), '$1[redacted]')
+    $safe = [regex]::Replace($safe, ('(?i)((?:api[_-]?key|apikey|password|passwd|secret|token)\s*[:=]\s*)(?:' + $quoted + '|' + $singleQuoted + '|[^,;\s]+)'), '$1[redacted]')
     # One log line per record, and a huge value (an MCP error body, a stack trace) is capped.
     $safe = $safe -replace '[\r\n]+', ' '
     if ($Limit -gt 0 -and $safe.Length -gt $Limit) { $safe = $safe.Substring(0, $Limit) + '...' }

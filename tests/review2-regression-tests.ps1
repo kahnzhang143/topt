@@ -185,18 +185,29 @@ Run-Test 'review2: a single-quoted credential key is redacted like a double-quot
 function Start-OcReview2Redirect {
     # Two origins in one helper process: the first answers 302 to the second, which records what it
     # received. A separate process is what makes the two hops observable from a blocking client.
+    # The ports below are only a preference - a process-id-derived port can collide with a listener an
+    # earlier run has not released - so the helper reports the ports it really bound in the ready file.
     param([int]$Offset = 0)
     $stamp = [guid]::NewGuid().ToString('N')
     $ready = Join-Path ([System.IO.Path]::GetTempPath()) "topt-redirect-$stamp.ready"
     $out = Join-Path ([System.IO.Path]::GetTempPath()) "topt-redirect-$stamp.json"
-    $port1 = 19100 + (($PID + ($Offset * 37)) % 240)
+    $preferred = 19100 + (($PID + ($Offset * 37)) % 240)
     $parameters = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'redirect-target.ps1'),
-        '-Port1', "$port1", '-Port2', "$($port1 + 50)", '-ReadyPath', $ready, '-OutPath', $out
+        '-Port1', "$preferred", '-Port2', "$($preferred + 50)", '-ReadyPath', $ready, '-OutPath', $out
     )
     $engine = (Get-Process -Id $PID).Path
     $process = Start-Process -FilePath $engine -ArgumentList $parameters -PassThru -WindowStyle Hidden
-    return @{ Process = $process; Port1 = $port1; Ready = $ready; Out = $out }
+    $target = @{ Process = $process; Port1 = $preferred; Port2 = $preferred + 50; Ready = $ready; Out = $out }
+    if (Wait-OcReview2File -Path $ready -TimeoutMs 20000) {
+        try {
+            $bound = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json
+            if ($bound.port1) { $target.Port1 = [int]$bound.port1 }
+            if ($bound.port2) { $target.Port2 = [int]$bound.port2 }
+        }
+        catch { }
+    }
+    return $target
 }
 
 function Wait-OcReview2File {
